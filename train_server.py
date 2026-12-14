@@ -53,7 +53,14 @@ def emit(obj):
 # ======================================================================
 
 def probe_hw():
-    info = {"torch": None, "cuda_available": False}
+    # 键必须始终齐全：C# 端按固定键取值，缺键会抛 KeyNotFoundException
+    info = {
+        "torch": None,
+        "cuda_available": False,
+        "cuda_version": None,
+        "gpu_count": 0,
+        "gpus": [],
+    }
     try:
         import torch
         info["torch"] = torch.__version__
@@ -61,7 +68,6 @@ def probe_hw():
         if info["cuda_available"]:
             info["cuda_version"] = torch.version.cuda
             info["gpu_count"] = torch.cuda.device_count()
-            info["gpus"] = []
             for i in range(info["gpu_count"]):
                 p = torch.cuda.get_device_properties(i)
                 info["gpus"].append({
@@ -78,17 +84,44 @@ def probe_hw():
 # 自动推荐（根据硬件 + 模型规模给出 batch/imgsz/workers 默认值）
 # ======================================================================
 
-# 模型规模对应的"基础显存系数"，单位 MB/(batch × imgsz²)
+# 模型规模对应的"基础显存系数"，单位 MB/(batch × (imgsz/640)²)
+# 注意：ultralytics 的 YOLO11 权重名是 yolo11n.pt（不是 yolov11n.pt）
 _MODEL_BASE_MEM_MB = {
-    "yolov8n": 1.0,   # 3.2M 参数，最快
-    "yolov8s": 2.2,   # 11M
-    "yolov8m": 5.0,   # 26M
-    "yolov8l": 8.0,   # 43M
-    "yolov8x": 13.0,  # 68M
-    "yolov11n": 1.0,
-    "yolov11s": 2.2,
-    "yolov11m": 5.0,
+    # YOLOv8
+    "yolov8n": 1.0,
+    "yolov8s": 2.2,
+    "yolov8m": 5.0,
+    "yolov8l": 8.0,
+    "yolov8x": 13.0,
+    # YOLO11
+    "yolo11n": 1.0,
+    "yolo11s": 2.4,
+    "yolo11m": 5.4,
+    "yolo11l": 8.6,
+    "yolo11x": 14.0,
 }
+
+_SCALE_SUFFIX = (("x", 13.0), ("l", 8.0), ("m", 5.0), ("s", 2.2), ("n", 1.0))
+
+
+def model_base_mem(model):
+    """取模型显存系数；不在表里就按 n/s/m/l/x 后缀推断（兼容 yolov11n 等写法）。"""
+    m = (model or "").strip().lower()
+    if m in _MODEL_BASE_MEM_MB:
+        return _MODEL_BASE_MEM_MB[m]
+    for suf, base in _SCALE_SUFFIX:
+        if m.endswith(suf):
+            return base
+    return 3.0
+
+
+def model_scale(model):
+    """返回模型规模后缀：n / s / m / l / x。"""
+    m = (model or "").strip().lower()
+    for suf, _ in _SCALE_SUFFIX:
+        if m.endswith(suf):
+            return suf
+    return "m"
 
 
 def auto_preset(hw, model="yolov8n"):
@@ -101,7 +134,7 @@ def auto_preset(hw, model="yolov8n"):
         # --- GPU 路径 ---
         gpu = gpus[0]
         mem_gb = gpu["mem_gb"]
-        base = _MODEL_BASE_MEM_MB.get(model, 3.0)
+        base = model_base_mem(model)
 
         # 想塞进去的显存 ≈ base * batch * imgsz² (MB)
         # 我们把目标显存设到 70%，留 30% 给 CUDA context / 碎片
@@ -152,10 +185,11 @@ def auto_preset(hw, model="yolov8n"):
     else:
         # --- CPU / 无 CUDA 路径 ---
         reason = "未检测到 CUDA，CPU 训练保守配置"
-        # 简单按模型规模给不同默认
-        if "l" in model or "x" in model:
+        # 按模型规模给不同默认（后缀判断，兼容 yolo11n / yolov8x 等）
+        scale = model_scale(model)
+        if scale in ("l", "x"):
             imgsz, batch, workers = 640, 2, 4
-        elif "m" in model:
+        elif scale == "m":
             imgsz, batch, workers = 640, 4, 4
         else:
             imgsz, batch, workers = 640, 8, 4
@@ -423,7 +457,11 @@ def main():
         try:
             req = json.loads(line)
             cmd = req.get("cmd")
-            if cmd == "scan":
+            if cmd == "probe":
+                # 重新探测：用户可能在服务启动后新装了 CUDA 版 torch，重启服务前先试这里
+                hw = probe_hw()
+                emit({"stage": "hw", "hw": hw})
+            elif cmd == "scan":
                 do_scan(req)
             elif cmd == "preset":
                 do_preset(req, hw)

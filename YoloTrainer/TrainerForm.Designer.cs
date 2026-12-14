@@ -30,6 +30,7 @@ namespace YoloTrainer
             this.btnCancel = new YoloTrainer.UiButton();
             this.btnStart = new YoloTrainer.UiButton();
             this.btnScan = new YoloTrainer.UiButton();
+            this.btnProbe = new YoloTrainer.UiButton();
             this.numPatience = new System.Windows.Forms.NumericUpDown();
             this.lblPatience = new System.Windows.Forms.Label();
             this.numBatch = new System.Windows.Forms.NumericUpDown();
@@ -158,6 +159,7 @@ namespace YoloTrainer
             this.cardParam.Controls.Add(this.btnCancel);
             this.cardParam.Controls.Add(this.btnStart);
             this.cardParam.Controls.Add(this.btnScan);
+            this.cardParam.Controls.Add(this.btnProbe);
             this.cardParam.Controls.Add(this.numPatience);
             this.cardParam.Controls.Add(this.lblPatience);
             this.cardParam.Controls.Add(this.numBatch);
@@ -216,7 +218,7 @@ namespace YoloTrainer
             this.cboModel.FlatStyle = System.Windows.Forms.FlatStyle.Flat;
             this.cboModel.Font = YoloTrainer.Ui.Font(9F);
             this.cboModel.FormattingEnabled = true;
-            this.cboModel.Items.AddRange(new object[] { "yolov8n", "yolov8s", "yolov8m" });
+            this.cboModel.Items.AddRange(new object[] { "yolov8n", "yolov8s", "yolov8m", "yolov8l", "yolov8x", "yolo11n", "yolo11s", "yolo11m", "yolo11l", "yolo11x" });
             this.cboModel.Location = new System.Drawing.Point(176, 45);
             this.cboModel.Name = "cboModel";
             this.cboModel.Size = new System.Drawing.Size(96, 25);
@@ -262,6 +264,17 @@ namespace YoloTrainer
             this.numPatience.Size = new System.Drawing.Size(60, 23);
             this.numPatience.TabIndex = 7;
             this.numPatience.Value = new decimal(new int[] { 20, 0, 0, 0 });
+            //
+            // btnProbe
+            //
+            this.btnProbe.Anchor = ((System.Windows.Forms.AnchorStyles)((System.Windows.Forms.AnchorStyles.Top | System.Windows.Forms.AnchorStyles.Right)));
+            this.btnProbe.Kind = YoloTrainer.UiButtonKind.Secondary;
+            this.btnProbe.Location = new System.Drawing.Point(444, 42);
+            this.btnProbe.Name = "btnProbe";
+            this.btnProbe.Size = new System.Drawing.Size(96, 32);
+            this.btnProbe.TabIndex = 11;
+            this.btnProbe.Text = "检测设备";
+            this.btnProbe.Click += new System.EventHandler(this.btnProbe_Click);
             //
             // btnScan
             //
@@ -519,6 +532,7 @@ namespace YoloTrainer
         private YoloTrainer.UiButton btnCancel;
         private YoloTrainer.UiButton btnStart;
         private YoloTrainer.UiButton btnScan;
+        private YoloTrainer.UiButton btnProbe;
         private System.Windows.Forms.NumericUpDown numPatience;
         private System.Windows.Forms.Label lblPatience;
         private System.Windows.Forms.NumericUpDown numBatch;

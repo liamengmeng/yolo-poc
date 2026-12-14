@@ -33,6 +33,24 @@ namespace YoloTrainer
         private CheckBox _chkCosAnneal;
         private Label _lblHw, _lblImgsz, _lblDevice, _lblOpt, _lblWorkers, _lblLr0;
         private UiButton _btnPreset;
+        private Label _lblModelDesc, _lblParamTip;
+        private ToolTip _tip;
+
+        /// <summary>各模型的规模/速度/显存特点，选中时显示在参数卡底部。</summary>
+        private static readonly Dictionary<string, string> ModelDesc =
+            new Dictionary<string, string>
+            {
+                { "yolov8n", "YOLOv8n · 3.2M 参数 · 速度最快、精度最低，K230 等边缘设备首选" },
+                { "yolov8s", "YOLOv8s · 11.2M 参数 · 速度与精度平衡，GPU 上的通用选择" },
+                { "yolov8m", "YOLOv8m · 25.9M 参数 · 精度更高，建议 8GB+ 显存" },
+                { "yolov8l", "YOLOv8l · 43.7M 参数 · 高精度，建议 12GB+ 显存" },
+                { "yolov8x", "YOLOv8x · 68.2M 参数 · 最高精度，建议 16GB+ 显存" },
+                { "yolo11n", "YOLO11n · 2.6M 参数 · 同级别精度优于 v8n，K230 可部署" },
+                { "yolo11s", "YOLO11s · 9.4M 参数 · 速度与精度平衡，4070 这类卡起步推荐" },
+                { "yolo11m", "YOLO11m · 20.1M 参数 · 精度高，建议 8GB+ 显存" },
+                { "yolo11l", "YOLO11l · 25.3M 参数 · 高精度，建议 12GB+ 显存" },
+                { "yolo11x", "YOLO11x · 56.9M 参数 · 最高精度，建议 16GB+ 显存" },
+            };
 
         public TrainerForm()
         {
@@ -194,6 +212,63 @@ namespace YoloTrainer
                 Text = "点击“开始训练”将自动探测硬件…"
             };
             this.Controls.Add(_lblHw);
+
+            // ---- 参数卡底部常驻说明：左边跟着模型变，右边是固定要点 ----
+            _lblModelDesc = new Label
+            {
+                AutoSize = false,
+                Size = new Size(516, 16),
+                Location = new Point(16, 108),
+                ForeColor = Ui.Muted,
+                BackColor = Color.Transparent,
+                Font = Ui.Font(8F),
+                AutoEllipsis = true,
+            };
+            _lblParamTip = new Label
+            {
+                AutoSize = false,
+                Size = new Size(400, 16),
+                Location = new Point(538, 108),
+                ForeColor = Ui.Muted,
+                BackColor = Color.Transparent,
+                Font = Ui.Font(8F),
+                AutoEllipsis = true,
+                Text = "尺寸 = 训练时把图缩放到的边长，越大越准越慢 · 余弦退火 = 学习率平滑衰减",
+            };
+            cardParam.Controls.AddRange(new Control[] { _lblModelDesc, _lblParamTip });
+
+            cboModel.SelectedIndexChanged += (s, e) => UpdateModelDesc();
+            UpdateModelDesc();
+
+            // ---- 悬停说明 ----
+            _tip = new ToolTip { AutoPopDelay = 20000, InitialDelay = 200, ReshowDelay = 100 };
+            _tip.SetToolTip(cboModel,
+                "n / s = 小模型，速度快，适合 K230 等边缘设备\n" +
+                "m = 中等，精度与速度平衡\n" +
+                "l / x = 大模型，精度最高，但需要大显存\n" +
+                "YOLO11 与 YOLOv8 用法相同，同规模下 YOLO11 精度通常更好");
+            _tip.SetToolTip(_cboImgsz,
+                "尺寸 imgsz：训练/推理时把图像缩放到的边长（像素）。\n" +
+                "图像会先等比缩放到 imgsz×imgsz 再送进网络。\n" +
+                "640：最快，小目标容易糊\n" +
+                "960 / 1280：针脚这类小目标更清晰，推荐\n" +
+                "1920 / 2560：细节最全，但速度慢、显存占用成倍增加");
+            _tip.SetToolTip(_chkCosAnneal,
+                "余弦退火 cos_lr：学习率按余弦曲线从 lr0 平滑衰减到很小。\n" +
+                "训练前期步子大、收敛快；后期步子小、更精细。\n" +
+                "一般比阶梯式衰减收敛更稳，建议勾选。");
+            _tip.SetToolTip(_numLr0,
+                "初始学习率 lr0：控制每步更新幅度。\n" +
+                "0.01 = 常用起点；太大容易发散，太小收敛很慢。");
+            _tip.SetToolTip(numBatch,
+                "批大小 batch：一次喂给网络多少张图。\n" +
+                "显存越大可以设越大，吞吐更高；显存不足时先降它。");
+            _tip.SetToolTip(_numWorkers,
+                "数据加载进程数 workers。Windows 上 GPU 训练 8 左右够用，CPU 训练建议 4。");
+            _tip.SetToolTip(_btnPreset,
+                "根据本机显卡/CPU 自动推荐 batch、尺寸、进程数和学习率");
+            _tip.SetToolTip(btnProbe,
+                "重新探测本机是否可用 CUDA、显卡型号与显存，结果会显示在标题下方");
         }
 
         private void ApplyResponsiveLayout()
@@ -323,6 +398,16 @@ namespace YoloTrainer
             string stage = S(stageObj);
             switch (stage)
             {
+                case "hw":
+                {
+                    // 「检测设备」按钮的返回
+                    _hw = m.ContainsKey("hw") ? m["hw"] as Dictionary<string, object> : null;
+                    _lblHw.Text = FormatHw(_hw);
+                    PopulateDeviceCombo(_hw);
+                    AppendLog("设备检测：" + FormatHw(_hw));
+                    break;
+                }
+
                 case "ready":
                 {
                     _hw = m["hw"] as Dictionary<string, object>;
@@ -424,18 +509,37 @@ namespace YoloTrainer
             }
         }
 
+        /// <summary>
+        /// 把后端探测结果格式化成一行文字。所有字段都按"可能缺失"处理：
+        /// 早期版本 probe_hw 在 CPU 机器上不返回 gpus，直接取键会抛 KeyNotFoundException。
+        /// </summary>
         private string FormatHw(Dictionary<string, object> hw)
         {
             if (hw == null) return "未知硬件";
-            if (hw.ContainsKey("torch_error")) return "PyTorch 未安装：" + S(hw["torch_error"]);
-            var gpus = hw["gpus"] as List<object>;
-            if ((bool)hw["cuda_available"] && gpus != null && gpus.Count > 0)
+
+            object err;
+            if (hw.TryGetValue("torch_error", out err) && err != null)
+                return "PyTorch 未安装：" + S(err);
+
+            bool cuda = false;
+            object cv;
+            if (hw.TryGetValue("cuda_available", out cv) && cv is bool) cuda = (bool)cv;
+
+            List<object> gpus = null;
+            object gv;
+            if (hw.TryGetValue("gpus", out gv)) gpus = gv as List<object>;
+
+            string torch = S(hw.ContainsKey("torch") ? hw["torch"] : "?");
+
+            if (cuda && gpus != null && gpus.Count > 0)
             {
                 var g = gpus[0] as Dictionary<string, object>;
-                return string.Format("CUDA ✓ | {0} | {1} | Torch {2}",
-                    S(g["name"]), S(g["mem_gb"]) + "GB", S(hw["torch"]));
+                string name = g != null && g.ContainsKey("name") ? S(g["name"]) : "GPU";
+                string mem = g != null && g.ContainsKey("mem_gb") ? S(g["mem_gb"]) : "?";
+                string more = gpus.Count > 1 ? "（共 " + gpus.Count + " 块）" : "";
+                return "CUDA ✓ | " + name + " | " + mem + "GB" + more + " | Torch " + torch;
             }
-            return "CPU 模式 | Torch " + S(hw["torch"]);
+            return "CPU 模式（未检测到 CUDA） | Torch " + torch;
         }
 
         private void PopulateDeviceCombo(Dictionary<string, object> hw)
@@ -443,18 +547,39 @@ namespace YoloTrainer
             _cboDevice.Items.Clear();
             _cboDevice.Items.Add("auto");
             _cboDevice.Items.Add("CPU");
-            if (hw != null && (bool)hw["cuda_available"])
+
+            bool cuda = false;
+            object cv;
+            if (hw != null && hw.TryGetValue("cuda_available", out cv) && cv is bool)
+                cuda = (bool)cv;
+
+            if (cuda)
             {
-                var gpus = hw["gpus"] as List<object>;
+                object gv;
+                var gpus = (hw != null && hw.TryGetValue("gpus", out gv)) ? gv as List<object> : null;
                 if (gpus != null)
                     for (int i = 0; i < gpus.Count; i++)
                     {
                         var g = gpus[i] as Dictionary<string, object>;
+                        if (g == null) continue;
                         _cboDevice.Items.Add(string.Format("GPU {0}: {1} ({2}GB)",
-                            i, S(g["name"]), S(g["mem_gb"])));
+                            i,
+                            g.ContainsKey("name") ? S(g["name"]) : "GPU",
+                            g.ContainsKey("mem_gb") ? S(g["mem_gb"]) : "?"));
                     }
             }
             _cboDevice.SelectedIndex = 0;
+        }
+
+        /// <summary>模型下拉变化时更新底部说明文字。</summary>
+        private void UpdateModelDesc()
+        {
+            string m = S(cboModel.SelectedItem);
+            if (m == null || _lblModelDesc == null) return;
+            string desc;
+            _lblModelDesc.Text = ModelDesc.TryGetValue(m, out desc)
+                ? desc
+                : m + " · 自定义模型";
         }
 
         private void ApplyPreset(Dictionary<string, object> p)
@@ -545,6 +670,7 @@ namespace YoloTrainer
             _chkCosAnneal.Enabled = !busy;
             _cboOptimizer.Enabled = !busy;
             _btnPreset.Enabled = !busy;
+            btnProbe.Enabled = !busy;
         }
 
         private void btnPickImages_Click(object sender, EventArgs e)
@@ -579,6 +705,13 @@ namespace YoloTrainer
                 { "images", txtImages.Text },
                 { "labels", txtLabels.Text },
             });
+        }
+
+        private void btnProbe_Click(object sender, EventArgs e)
+        {
+            if (!EnsureProc()) return;
+            AppendLog("正在检测设备（CUDA / 显卡 / 显存）…");
+            Send(new Dictionary<string, object> { { "cmd", "probe" } });
         }
 
         private void RequestPreset()
