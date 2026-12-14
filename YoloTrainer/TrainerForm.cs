@@ -441,7 +441,7 @@ namespace YoloTrainer
             numBatch.Value = Clamp(D(p["batch"]), numBatch.Minimum, numBatch.Maximum);
             _cboImgsz.Text = S(p["imgsz"]);
             _numWorkers.Value = Clamp(D(p["workers"]), _numWorkers.Minimum, _numWorkers.Maximum);
-            _numLr0.Value = Clamp((decimal)D(p["lr0"]), _numLr0.Minimum, _numLr0.Maximum);
+            _numLr0.Value = Clamp(D(p["lr0"]), _numLr0.Minimum, _numLr0.Maximum);
 
             if (p.ContainsKey("device") && S(p["device"]) == "cpu")
             {
