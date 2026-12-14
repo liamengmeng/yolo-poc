@@ -42,6 +42,27 @@ namespace YoloTrainer
 
             cboModel.SelectedIndex = 0;
             FormClosing += (s, e) => KillProc();
+            PlaceOnPrimaryScreen();
+        }
+
+        /// <summary>
+        /// 主屏工作区居中；放不下时退到左上角，保证标题栏始终可拖动。
+        /// 避免 CenterScreen 在多屏 / 已断开副屏的情况下把窗口算到屏幕外。
+        /// </summary>
+        private void PlaceOnPrimaryScreen()
+        {
+            Rectangle wa = Screen.PrimaryScreen.WorkingArea;
+            WindowState = FormWindowState.Normal;
+            StartPosition = FormStartPosition.Manual;
+
+            int w = Math.Min(Width, wa.Width);
+            int h = Math.Min(Height, wa.Height);
+            Size = new Size(w, h);
+
+            if (Width <= wa.Width && Height <= wa.Height)
+                Location = new Point(wa.Left + (wa.Width - w) / 2, wa.Top + (wa.Height - h) / 2);
+            else
+                Location = new Point(wa.Left, wa.Top);
         }
 
         // ============================================================
@@ -193,7 +214,8 @@ namespace YoloTrainer
 
             // Form 整体加高
             this.ClientSize = new Size(this.ClientSize.Width, this.ClientSize.Height + 48);
-            this.MinimumSize = new Size(1000, 828);
+            // 最小尺寸放宽到 1366x768 也能打开（原 1000x828 在低分屏会超出工作区）
+            this.MinimumSize = new Size(880, 600);
         }
 
         // ============================================================
