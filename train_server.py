@@ -1,0 +1,441 @@
+# -*- coding: utf-8 -*-
+"""训练服务：供 YoloTrainer 界面调用。stdin 收一行 JSON 请求，stdout 回多行 JSON 进度。
+
+协议（stdout 每行一个 JSON，其余日志全部吞掉，保证协议干净）：
+  <- {"cmd":"scan",  "images":..., "labels":...}
+  <- {"cmd":"preset","model":"yolov8n"}        # 可选：让 Python 根据硬件推荐
+  <- {"cmd":"train", "images":..., "labels":..., "work":..., "epochs":60,
+      "model":"yolov8n", "batch":8, "patience":20,
+      "device":"auto"|"cpu"|"0"|"1"|...,
+      "imgsz":640, "workers":4, "amp":"auto"|"on"|"off",
+      "optimizer":"auto"|"SGD"|"AdamW"|"Adam"|"RMSProp",
+      "lr0":0.01, "lrf":0.01, "weight_decay":0.0005,
+      "warmup_epochs":3, "close_mosaic":10,
+      "cos_lr":false, "rect":false,
+      "names":[...] 或 null}
+  <- {"cmd":"export","weights":..., "imgsz":640}
+  -> {"stage":"ready","hw":{torch,cuda_available,cuda_version,gpus:[{idx,name,mem_gb}],...}}
+  -> {"stage":"preset","model":..., "device":..., "batch":..., "imgsz":...,
+        "workers":..., "amp":..., "optimizer":..., "reason":"..."}
+  -> {"stage":"device","device":..., "amp":..., "imgsz":..., "workers":...,
+        "optimizer":..., "lr0":..., "close_mosaic":..., "cos_lr":...}
+  -> {"stage":"scan","report":{...}}
+  -> {"stage":"split","train":n,"val":m}
+  -> {"stage":"tile","tiles":..,"pos":..,"neg":..,"boxes":..}
+  -> {"stage":"train_start","epochs":N}
+  -> {"stage":"epoch","epoch":i,"total":N,"box_loss":..,"map50":..,"seconds":..,"eta_min":..}
+  -> {"stage":"done","best":..,"metrics":{...},"device":...}
+  -> {"stage":"exported","onnx":..,"openvino":..}
+  -> {"stage":"error","error":..}
+"""
+import json
+import os
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+# 协议通道 = 真正的 stdout；库的打印全部改道 devnull，避免污染 JSON 行
+_REAL_OUT = os.fdopen(os.dup(sys.stdout.fileno()), "w", encoding="utf-8")
+sys.stdout = open(os.devnull, "w", encoding="utf-8")
+
+import tiling as T
+
+
+def emit(obj):
+    _REAL_OUT.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    _REAL_OUT.flush()
+
+
+# ======================================================================
+# 硬件探测
+# ======================================================================
+
+def probe_hw():
+    info = {"torch": None, "cuda_available": False}
+    try:
+        import torch
+        info["torch"] = torch.__version__
+        info["cuda_available"] = bool(torch.cuda.is_available())
+        if info["cuda_available"]:
+            info["cuda_version"] = torch.version.cuda
+            info["gpu_count"] = torch.cuda.device_count()
+            info["gpus"] = []
+            for i in range(info["gpu_count"]):
+                p = torch.cuda.get_device_properties(i)
+                info["gpus"].append({
+                    "idx": i,
+                    "name": p.name,
+                    "mem_gb": round(p.total_memory / 1024 ** 3, 1),
+                })
+    except Exception as ex:
+        info["torch_error"] = str(ex)
+    return info
+
+
+# ======================================================================
+# 自动推荐（根据硬件 + 模型规模给出 batch/imgsz/workers 默认值）
+# ======================================================================
+
+# 模型规模对应的"基础显存系数"，单位 MB/(batch × imgsz²)
+_MODEL_BASE_MEM_MB = {
+    "yolov8n": 1.0,   # 3.2M 参数，最快
+    "yolov8s": 2.2,   # 11M
+    "yolov8m": 5.0,   # 26M
+    "yolov8l": 8.0,   # 43M
+    "yolov8x": 13.0,  # 68M
+    "yolov11n": 1.0,
+    "yolov11s": 2.2,
+    "yolov11m": 5.0,
+}
+
+
+def auto_preset(hw, model="yolov8n"):
+    """根据硬件 + 模型规模给出一组实用的默认值。"""
+    model = (model or "yolov8n").strip().lower()
+    reason = ""
+
+    gpus = hw.get("gpus") or []
+    if hw.get("cuda_available") and gpus:
+        # --- GPU 路径 ---
+        gpu = gpus[0]
+        mem_gb = gpu["mem_gb"]
+        base = _MODEL_BASE_MEM_MB.get(model, 3.0)
+
+        # 想塞进去的显存 ≈ base * batch * imgsz² (MB)
+        # 我们把目标显存设到 70%，留 30% 给 CUDA context / 碎片
+        budget_mb = mem_gb * 1024 * 0.70
+        reason = f"按 {gpu['name']} {mem_gb}GB，留 30% 余量（预算 {int(budget_mb)}MB）"
+
+        # 从常见组合里选最大的那个 fit 的
+        #   imgsz ∈ {640, 960, 1280, 1920}
+        #   batch ∈ {1, 2, 4, 8, 16, 24, 32, 48, 64}
+        for imgsz in (1920, 1280, 960, 640):
+            per_sample_mb = base * (imgsz / 640) ** 2  # 以 640 为基准
+            max_batch = int(budget_mb / per_sample_mb)
+            # 向下对齐到 2 的幂附近，但最多 64
+            for b in (64, 48, 32, 24, 16, 8, 4, 2, 1):
+                if b <= max_batch:
+                    batch = b
+                    break
+            else:
+                batch = 1
+            if batch >= 4:
+                break  # 找到一个合理的组合就停，别把 imgsz 压太小
+
+        # workers：GPU 路径 CPU 不是瓶颈，Windows 上 8 够了
+        workers = 8
+
+        # 显存 < 6GB 的 GPU（比如 MX150 2GB）imgsz 要保守
+        if mem_gb < 4 and imgsz > 640:
+            imgsz = 640
+            reason += "；显存 < 4GB，imgsz 保守到 640"
+
+        return {
+            "device": "0",
+            "batch": batch,
+            "imgsz": imgsz,
+            "workers": workers,
+            "amp": "on",
+            "optimizer": "auto",
+            "lr0": 0.01,
+            "lrf": 0.01,
+            "weight_decay": 0.0005,
+            "close_mosaic": 10,
+            "cos_lr": False,
+            "rect": False,
+            "warmup_epochs": 3,
+            "reason": reason,
+        }
+
+    else:
+        # --- CPU / 无 CUDA 路径 ---
+        reason = "未检测到 CUDA，CPU 训练保守配置"
+        # 简单按模型规模给不同默认
+        if "l" in model or "x" in model:
+            imgsz, batch, workers = 640, 2, 4
+        elif "m" in model:
+            imgsz, batch, workers = 640, 4, 4
+        else:
+            imgsz, batch, workers = 640, 8, 4
+
+        return {
+            "device": "cpu",
+            "batch": batch,
+            "imgsz": imgsz,
+            "workers": workers,
+            "amp": "off",
+            "optimizer": "auto",
+            "lr0": 0.01,
+            "lrf": 0.01,
+            "weight_decay": 0.0005,
+            "close_mosaic": 10,
+            "cos_lr": False,
+            "rect": False,
+            "warmup_epochs": 3,
+            "reason": reason,
+        }
+
+
+# ======================================================================
+# 参数解析（device / amp / 超参）
+# ======================================================================
+
+def resolve_device_and_amp(req):
+    """解析 device + amp 强制开关。auto 时 GPU 自动选 AMP=on。"""
+    import torch
+
+    # device
+    raw_dev = (req.get("device") or "auto").strip().lower()
+    if raw_dev in ("auto", ""):
+        device = "0" if torch.cuda.is_available() else "cpu"
+    elif raw_dev in ("cpu", "cuda"):
+        device = "0" if raw_dev == "cuda" else "cpu"
+    else:
+        try:
+            idx = int(raw_dev.replace("cuda:", ""))
+            device = str(idx)
+        except Exception:
+            device = "0" if torch.cuda.is_available() else "cpu"
+
+    # amp：auto / on / off / True / False
+    raw_amp = req.get("amp", "auto")
+    if isinstance(raw_amp, bool):
+        amp = raw_amp
+    else:
+        raw_amp = (str(raw_amp) or "auto").strip().lower()
+        if raw_amp in ("auto", ""):
+            amp = device != "cpu"
+        elif raw_amp in ("on", "true", "1"):
+            amp = True
+        else:
+            amp = False
+
+    # workers：请求里给了就用，否则根据 device 默认
+    workers = req.get("workers")
+    if workers is None:
+        workers = 8 if device != "cpu" else 4
+    workers = int(workers)
+
+    return device, amp, workers
+
+
+def _get_float(req, key, default=None):
+    v = req.get(key)
+    if v is None or v == "":
+        return default
+    try:
+        return float(v)
+    except Exception:
+        return default
+
+
+def _get_int(req, key, default=None):
+    v = req.get(key)
+    if v is None or v == "":
+        return default
+    try:
+        return int(v)
+    except Exception:
+        return default
+
+
+def _get_bool(req, key, default=False):
+    v = req.get(key)
+    if v is None or v == "":
+        return default
+    if isinstance(v, bool):
+        return v
+    return str(v).strip().lower() in ("1", "true", "yes", "y", "on")
+
+
+def resolve_hparams(req):
+    """从请求中抽取所有超参，None 表示用 ultralytics 默认值。"""
+    optimizer = req.get("optimizer")
+    if optimizer is None or str(optimizer).strip().lower() in ("auto", ""):
+        optimizer = None   # 交给 ultralytics 自动选
+
+    return {
+        "lr0": _get_float(req, "lr0"),
+        "lrf": _get_float(req, "lrf"),
+        "weight_decay": _get_float(req, "weight_decay"),
+        "warmup_epochs": _get_float(req, "warmup_epochs"),
+        "close_mosaic": _get_int(req, "close_mosaic"),
+        "cos_lr": _get_bool(req, "cos_lr"),
+        "rect": _get_bool(req, "rect"),
+        "optimizer": optimizer,
+    }
+
+
+# ======================================================================
+# 命令处理
+# ======================================================================
+
+def do_scan(req):
+    report = T.scan_dataset(req["images"], req["labels"])
+    emit({"stage": "scan", "report": report})
+    return report
+
+
+def do_preset(req, hw):
+    p = auto_preset(hw, req.get("model") or "yolov8n")
+    p["stage"] = "preset"
+    p["model"] = req.get("model") or "yolov8n"
+    emit(p)
+
+
+def do_train(req, hw):
+    from ultralytics import YOLO
+
+    device, amp, workers = resolve_device_and_amp(req)
+    imgsz = int(req.get("imgsz") or 640)
+    batch = int(req.get("batch") or 8)
+    patience = int(req.get("patience") or 20)
+    hparams = resolve_hparams(req)
+
+    emit({
+        "stage": "device",
+        "device": device, "amp": amp,
+        "imgsz": imgsz, "batch": batch, "workers": workers,
+        "patience": patience,
+        "optimizer": hparams["optimizer"] or "auto",
+        "lr0": hparams["lr0"], "lrf": hparams["lrf"],
+        "weight_decay": hparams["weight_decay"],
+        "warmup_epochs": hparams["warmup_epochs"],
+        "close_mosaic": hparams["close_mosaic"],
+        "cos_lr": hparams["cos_lr"],
+        "rect": hparams["rect"],
+    })
+
+    report = T.scan_dataset(req["images"], req["labels"])
+    emit({"stage": "scan", "report": report})
+    if not report["labeled"]:
+        raise RuntimeError("没有可用标注：labels 目录里找不到带框且图片存在的样本")
+
+    n_cls = (max(report["classes"]) + 1) if report["classes"] else 0
+    names = req.get("names") or [f"class{i}" for i in range(n_cls)]
+
+    train_imgs, val_imgs = T.split_train_val(req["labels"], req["images"])
+    emit({"stage": "split", "train": len(train_imgs), "val": len(val_imgs)})
+
+    work = req["work"]
+    tiled = os.path.join(work, "tiled")
+    stats = T.tile_dataset(req["images"], req["labels"], tiled, names,
+                           val_images=val_imgs)
+    emit({"stage": "tile", "tiles": stats["tiles"], "pos": stats["pos"],
+          "neg": stats["neg"], "boxes": stats["boxes"]})
+
+    model_name = req.get("model") or "yolov8n"
+    weights = os.path.join(HERE, model_name + ".pt")
+    if not os.path.exists(weights):
+        weights = model_name + ".pt"
+
+    model = YOLO(weights)
+    state = {"last": None}
+
+    def on_epoch(trainer):
+        now = time.time()
+        sec = round(now - state["last"], 1) if state["last"] else 0
+        state["last"] = now
+        ep = int(trainer.epoch) + 1
+        loss = map50 = None
+        for attr in ("loss_items", "tloss"):
+            try:
+                v = getattr(trainer, attr)
+                loss = round(float(v[0]) if hasattr(v, "__getitem__") else float(v), 4)
+                break
+            except Exception:
+                continue
+        try:
+            map50 = round(float(trainer.metrics.get("metrics/mAP50(B)")), 4)
+        except Exception:
+            pass
+        left = max(0, req["epochs"] - ep)
+        eta = round(left * sec / 60.0, 1) if sec else None
+        emit({"stage": "epoch", "epoch": ep, "total": req["epochs"],
+              "box_loss": loss, "map50": map50, "seconds": sec, "eta_min": eta})
+
+    model.add_callback("on_train_epoch_end", on_epoch)
+    emit({"stage": "train_start", "epochs": req["epochs"]})
+    state["last"] = time.time()
+
+    # 组装 train() 参数：超参 None 表示 ultralytics 默认，跳过不传
+    train_kwargs = dict(
+        data=os.path.join(tiled, "data.yaml"),
+        epochs=int(req["epochs"]), imgsz=imgsz, batch=batch,
+        device=device, workers=workers, amp=amp, patience=patience,
+        seed=42, plots=True, project=os.path.join(work, "runs"),
+        name="train", exist_ok=True, verbose=False,
+    )
+    for k, v in hparams.items():
+        if v is not None:
+            train_kwargs[k] = v
+
+    model.train(**train_kwargs)
+
+    best = os.path.join(work, "runs", "train", "weights", "best.pt")
+    metrics = {"map50": None, "map50_95": None, "per_class": []}
+    try:
+        m = YOLO(best)
+        res = m.val(data=os.path.join(tiled, "data.yaml"), device=device, verbose=False)
+        metrics["map50"] = round(float(res.box.map50), 4)
+        metrics["map50_95"] = round(float(res.box.map), 4)
+        idx = getattr(res.box, "ap_class_index", None)
+        all_ap = getattr(res.box, "all_ap", None)
+        if idx is not None and all_ap is not None:
+            for row, ci in enumerate(idx):
+                ci = int(ci)
+                metrics["per_class"].append({
+                    "name": names[ci] if ci < len(names) else f"class{ci}",
+                    "map50": round(float(all_ap[row][0]), 4),
+                })
+    except Exception as ex:
+        metrics["val_error"] = str(ex)
+    emit({"stage": "done", "best": best, "metrics": metrics, "device": device})
+
+
+def do_export(req):
+    from ultralytics import YOLO
+    imgsz = int(req.get("imgsz") or 640)
+    m = YOLO(req["weights"])
+    onnx = m.export(format="onnx", imgsz=imgsz, simplify=True)
+    ov = None
+    try:
+        ov = m.export(format="openvino", imgsz=imgsz)
+    except Exception:
+        pass
+    emit({"stage": "exported", "onnx": str(onnx), "openvino": str(ov) if ov else None})
+
+
+# ======================================================================
+# 主循环
+# ======================================================================
+
+def main():
+    hw = probe_hw()
+    emit({"stage": "ready", "hw": hw})
+
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+            cmd = req.get("cmd")
+            if cmd == "scan":
+                do_scan(req)
+            elif cmd == "preset":
+                do_preset(req, hw)
+            elif cmd == "train":
+                do_train(req, hw)
+            elif cmd == "export":
+                do_export(req)
+            else:
+                emit({"stage": "error", "error": f"未知命令: {cmd}"})
+        except Exception as ex:
+            emit({"stage": "error", "error": f"{type(ex).__name__}: {ex}"})
+
+
+if __name__ == "__main__":
+    main()

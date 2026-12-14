@@ -1,0 +1,37 @@
+# 虚拟环境
+.venv/
+venv/
+
+# Python 缓存
+__pycache__/
+*.pyc
+*.pyo
+
+# 训练产物
+runs/
+train_runs/
+tiled/
+crops/
+vis/
+检测结果/
+
+# 权重文件（体积大，用户自行下载/训练）
+*.pt
+*.onnx
+*.engine
+*.openvino_model/
+
+# 运行时临时
+roi.json
+data.yaml
+*.cache
+
+# YoloTrainer C# 编译产物
+YoloTrainer/bin/
+YoloTrainer/obj/
+*.user
+*.suo
+
+# 系统
+.DS_Store
+Thumbs.db
