@@ -23,7 +23,7 @@ namespace YoloTrainer
         private ListView _list;
         private TextBox _log;
         private Label _lblTitle, _lblSub, _lblLogTitle, _lblStatus;
-        private UiButton _btnInstall, _btnRefresh, _btnClose, _btnSelectMissing;
+        private UiButton _btnInstall, _btnRefresh, _btnClose, _btnSelectMissing, _btnDownload;
         private ProgressBar _bar;
         private Label _lblElapsed;
         private System.Windows.Forms.Timer _timer;
@@ -77,7 +77,7 @@ namespace YoloTrainer
             };
             _lblSub = new Label
             {
-                Text = "勾选需要安装的组件，点「安装勾选项」逐项安装；已安装项默认不勾选，勾上可升级/重装。",
+                Text = "勾选要安装的组件逐项安装；选中某行点「浏览器下载」可直接下载安装包（浏览器通道通常比 pip 快）。",
                 Font = Ui.Font(9F),
                 ForeColor = Ui.Muted,
                 BackColor = Color.Transparent,
@@ -114,6 +114,8 @@ namespace YoloTrainer
             _list.Columns.Add("说明", 348, HorizontalAlignment.Left);
             card.Controls.Add(_list);
             _list.ItemChecked += (s, e) => UpdateInstallButton();
+            _list.SelectedIndexChanged += (s, e) => UpdateDownloadButton();
+            _list.DoubleClick += (s, e) => OpenDownloadForSelected();
 
             _lblLogTitle = new Label
             {
@@ -205,6 +207,17 @@ namespace YoloTrainer
             };
             _btnSelectMissing.Click += (s, e) => SelectMissing();
 
+            _btnDownload = new UiButton
+            {
+                Kind = UiButtonKind.Secondary,
+                Text = "浏览器下载",
+                Location = new Point(432, 599),
+                Size = new Size(124, 34),
+                Enabled = false,
+                Anchor = AnchorStyles.Bottom | AnchorStyles.Left,
+            };
+            _btnDownload.Click += (s, e) => OpenDownloadForSelected();
+
             _btnRefresh = new UiButton
             {
                 Kind = UiButtonKind.Secondary,
@@ -228,7 +241,7 @@ namespace YoloTrainer
             Controls.AddRange(new Control[]
             {
                 _lblTitle, _lblSub, card, _lblLogTitle, _log, _bar, _lblStatus, _lblElapsed,
-                _btnInstall, _btnSelectMissing, _btnRefresh, _btnClose,
+                _btnInstall, _btnSelectMissing, _btnRefresh, _btnDownload, _btnClose,
             });
         }
 
@@ -400,6 +413,48 @@ namespace YoloTrainer
             int n = _list.CheckedItems.Count;
             _btnInstall.Text = n > 0 ? "安装勾选项 (" + n + ")" : "安装勾选项";
             _btnInstall.Enabled = n > 0 && !_busy;
+        }
+
+        /// <summary>选中行若有下载地址，「浏览器下载」才可用。</summary>
+        private bool SelectedDownloadable()
+        {
+            if (_list.SelectedItems.Count == 0) return false;
+            var p = _list.SelectedItems[0].Tag as Dictionary<string, object>;
+            return p != null && S(p, "download_url").Length > 0;
+        }
+
+        private void UpdateDownloadButton()
+        {
+            bool ok = SelectedDownloadable();
+            _btnDownload.Enabled = ok && !_busy;
+            if (ok)
+            {
+                var p = _list.SelectedItems[0].Tag as Dictionary<string, object>;
+                SetStatus("下载地址：" + S(p, "download_url") + "   （双击该行可直接打开浏览器）");
+            }
+        }
+
+        /// <summary>用默认浏览器打开该组件的安装包地址（浏览器通道通常比 pip 快得多）。</summary>
+        private void OpenDownloadForSelected()
+        {
+            if (_list.SelectedItems.Count == 0) return;
+            var p = _list.SelectedItems[0].Tag as Dictionary<string, object>;
+            string url = p == null ? "" : S(p, "download_url");
+            if (url.Length == 0)
+            {
+                AppendLog("这一行是状态显示（Python / GPU 加速），没有下载地址。");
+                return;
+            }
+            try
+            {
+                Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+                AppendLog("已用浏览器打开：" + url);
+            }
+            catch (Exception ex)
+            {
+                AppendLog("打开浏览器失败：" + ex.Message);
+                AppendLog("请手动复制该地址到浏览器：" + url);
+            }
         }
 
         /// <summary>把所有缺失项（含可选）一次性勾上，用户仍可取消其中任意项。</summary>
@@ -869,7 +924,15 @@ namespace YoloTrainer
             _btnRefresh.Enabled = !busy;
             _btnClose.Enabled = !busy;
             _btnSelectMissing.Enabled = !busy;
-            if (busy) _btnInstall.Enabled = false;
+            if (busy)
+            {
+                _btnInstall.Enabled = false;
+                _btnDownload.Enabled = false;
+            }
+            else
+            {
+                _btnDownload.Enabled = SelectedDownloadable();
+            }
 
             _bar.Visible = busy;
             if (busy)

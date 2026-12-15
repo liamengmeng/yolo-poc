@@ -25,6 +25,19 @@ PACKAGES = [
     ("onnxruntime", "onnxruntime",   "ONNX 推理（可选）",       False, "最新稳定版"),
 ]
 
+# 下载地址：浏览器通道实测可达 8MB/s，远快于 pip/命令行（公司网络对命令行限速）
+_PYTAG = "cp%d%d" % (sys.version_info[0], sys.version_info[1])
+DOWNLOAD_URL = {
+    "torch": "https://mirror.sjtu.edu.cn/pytorch-wheels/cu126/torch-2.8.0%%2Bcu126-%s-%s-win_amd64.whl" % (_PYTAG, _PYTAG),
+    "torchvision": "https://mirror.sjtu.edu.cn/pytorch-wheels/cu126/torchvision-0.23.0%%2Bcu126-%s-%s-win_amd64.whl" % (_PYTAG, _PYTAG),
+    "ultralytics": "https://mirrors.aliyun.com/pypi/simple/ultralytics/",
+    "cv2": "https://mirrors.aliyun.com/pypi/simple/opencv-python/",
+    "numpy": "https://mirrors.aliyun.com/pypi/simple/numpy/",
+    "PIL": "https://mirrors.aliyun.com/pypi/simple/pillow/",
+    "openvino": "https://mirrors.aliyun.com/pypi/simple/openvino/",
+    "onnxruntime": "https://mirrors.aliyun.com/pypi/simple/onnxruntime/",
+}
+
 # 安装时传给 pip 的规格；None 表示特殊处理（如 torch 要按显卡选 index-url）
 PIP_SPEC = {
     "torch": None,
@@ -80,6 +93,7 @@ def main():
         p["required"] = required
         p["recommend"] = recommend
         p["pip_spec"] = PIP_SPEC.get(module)
+        p["download_url"] = DOWNLOAD_URL.get(module, "")
         result["packages"].append(p)
 
     try:
