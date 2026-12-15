@@ -108,22 +108,36 @@ a{color:#2f6fed;font-weight:600;text-decoration:none}
 a:hover{text-decoration:underline}
 .tip{background:#fff8e6;border-left:4px solid #f0b429;padding:12px 16px;margin:16px 0;color:#7a5c00;line-height:1.9}
 .big{background:#eef7ee;border-left:4px solid #3aa15a;padding:12px 16px;margin:16px 0;color:#1d6b36}
+.stat{font-size:15px}
+.ok{color:#1d6b36}
+.no{color:#c0392b}
+.st.ok{color:#1d6b36;font-weight:700}
+.st.no{color:#c0392b;font-weight:700}
+.st.warn{color:#b57300;font-weight:700}
 #all{background:#2f6fed;color:#fff;border:0;border-radius:6px;padding:12px 22px;font-size:15px;
      font-family:inherit;font-weight:700;cursor:pointer;box-shadow:0 2px 6px rgba(47,111,237,.35)}
 #all:hover{background:#1f5bd8}
 #all:disabled{background:#9db8e8;cursor:default}
+.f{background:#fff;border:1px solid #cbd7e8;color:#3a4a63;border-radius:5px;padding:7px 14px;
+   font-size:14px;font-family:inherit;cursor:pointer;margin-right:8px}
+.f.on{background:#e8f0ff;border-color:#2f6fed;color:#1f4fbf;font-weight:700}
 </style></head><body>
 <h2>YOLO Trainer 离线安装包清单</h2>
 <p>共 <b>{{COUNT}}</b> 个包（对应 Python {{PYTAG}}）。<b>这些是一个完整的依赖闭包</b>：ultralytics 依赖 torch，
 torch 又依赖 sympy、networkx、jinja2 等，所以选 2 个会带出一整串，缺任何一个都装不上。</p>
+<p class="stat">已下载 <b class="ok">{{DONE}}</b> 个，还缺 <b class="no">{{TODO}}</b> 个。</p>
+<p>
+  <button class="f on" data-f="all">全部 {{COUNT}}</button>
+  <button class="f" data-f="missing">只看未下载 {{TODO}}</button>
+</p>
 <p><button id="all">一键下载全部 {{COUNT}} 个</button>
 <span style="color:#5b6b82;margin-left:14px">浏览器会询问「是否允许本站下载多个文件」，选<b>允许</b>。</span></p>
 <div class="tip">
-不想一键下载，也可以按住 <b>Ctrl 逐个点击</b>下表的「下载」。<br>
-全部下完后，把文件全选拖进训练工具的「环境检查」窗口虚线框，再点 <b>安装拖入文件</b>（纯本地安装，不联网）。
+「状态」列是程序扫你电脑上的下载目录算出来的，不是猜的；下完再点一次「下载清单」就会变成 ✓。<br>
+全部变成 ✓ 后，把文件全选拖进训练工具的「环境检查」窗口虚线框，再点 <b>安装拖入文件</b>（纯本地安装，不联网）。
 </div>
 <div class="big">只有 torch / torchvision 比较大（合计约 2.7 GB），其余加起来不到 100 MB，先让它们慢慢下。</div>
-<table><tr><th>#</th><th>包名</th><th>版本</th><th>说明</th><th>操作</th></tr>
+<table><tr><th>#</th><th>包名</th><th>版本</th><th>状态</th><th>说明</th><th>操作</th></tr>
 {{ROWS}}
 </table>
 <script>
@@ -137,6 +151,17 @@ document.getElementById("all").onclick = function () {
     setTimeout(next, 1200);
   })();
 };
+[].slice.call(document.querySelectorAll("button.f")).forEach(function (b) {
+  b.onclick = function () {
+    var mode = b.getAttribute("data-f");
+    [].slice.call(document.querySelectorAll("button.f")).forEach(function (x) {
+      x.className = x === b ? "f on" : "f";
+    });
+    [].slice.call(document.querySelectorAll("tr[data-done]")).forEach(function (tr) {
+      tr.style.display = (mode === "missing" && tr.getAttribute("data-done") === "1") ? "none" : "";
+    });
+  };
+});
 </script>
 </body></html>"""
 
@@ -223,11 +248,60 @@ def _page_links(name):
     return out
 
 
-def gen_download_list():
+def _scan_local_wheels(extra_dirs):
+    """扫常见下载目录，返回 (扫了的目录, {包名: [(文件名, 路径)]})。"""
+    import os
+    import string
+
+    dirs = []
+
+    def add(p):
+        if not p:
+            return
+        try:
+            p = os.path.abspath(p)
+            if os.path.isdir(p) and p not in dirs:
+                dirs.append(p)
+        except Exception:
+            pass
+
+    home = os.path.expanduser("~")
+    add(os.path.join(home, "Downloads"))
+    add(os.path.join(home, "Desktop"))
+    add(os.getcwd())
+    add(os.path.join(os.getcwd(), "wheels"))
+    for d in (extra_dirs or []):
+        add(d)
+    # 浏览器/下载工具常把文件丢在某个盘根目录下的这些文件夹里
+    for ch in string.ascii_uppercase:
+        if ch in "AB":
+            continue
+        root = ch + ":\\"
+        if not os.path.isdir(root):
+            continue
+        for n in ("QMDownload", "Downloads", "下载"):
+            add(os.path.join(root, n))
+
+    idx = {}
+    for d in dirs:
+        try:
+            names = os.listdir(d)
+        except Exception:
+            continue
+        for n in names:
+            if not n.lower().endswith(".whl"):
+                continue
+            key = n.split("-")[0].lower().replace("_", "-")
+            idx.setdefault(key, []).append((n, os.path.join(d, n)))
+    return dirs, idx
+
+
+def gen_download_list(extra_dirs=None):
     """按固定依赖闭包生成带直链的 HTML 清单（不做 pip 解析，避免下载 2.8GB 包体）。"""
     import os
     import tempfile
     from concurrent.futures import ThreadPoolExecutor, as_completed
+    from urllib.parse import unquote
 
     # torch / torchvision：pip 解析会拖 2.8GB 包体，直接用固定 CUDA 直链
     fixed = {"torch": "2.8.0+cu126", "torchvision": "0.23.0+cu126"}
@@ -245,40 +319,63 @@ def gen_download_list():
                 pages[n] = None
                 print("[警告] %s 读取失败：%s" % (n, ex2))
 
+    # items: (包名, 版本, 直链, 说明, 期望文件名)
     items = []
     for name, desc in DOWNLOAD_PLAN:
         if name in fixed:
-            items.append((name, fixed[name], DOWNLOAD_URL[name], desc))
+            url = DOWNLOAD_URL[name]
+            items.append((name, fixed[name], url, desc, unquote(url.rsplit("/", 1)[-1])))
             print("[%d] %s %s（固定直链）" % (len(items), name, fixed[name]))
             continue
         links = pages.get(name)
         if links is None:
             print("[跳过] %s 页面读取失败，需手动下载" % name)
             items.append((name, "手动选择", MIRROR_PYPI + name + "/",
-                          desc + "（页面读取失败，点链接自行选）"))
+                          desc + "（页面读取失败，点链接自行选）", ""))
             continue
         if not links:
             print("[跳过] %s 没有适配 Python %d.%d 的 wheel" %
                   (name, sys.version_info[0], sys.version_info[1]))
             continue
-        ver, _fn, url = max(links, key=lambda x: _ver_key(x[0]))
-        items.append((name, ver, url, desc))
+        ver, fn, url = max(links, key=lambda x: _ver_key(x[0]))
+        items.append((name, ver, url, desc, fn))
         print("[%d] %s %s" % (len(items), name, ver))
 
+    dirs, idx = _scan_local_wheels(extra_dirs)
+    print("正在 %d 个下载目录里核对哪些已经下好了…" % len(dirs))
+
     rows = []
-    for i, (n, v, u, d) in enumerate(items, 1):
-        rows.append('<tr><td>%d</td><td>%s</td><td>%s</td><td>%s</td>'
-                    '<td><a class="dl" href="%s" target="_blank">下载</a></td></tr>' % (i, n, v, d, u))
+    done = 0
+    for i, (n, v, u, d, fn) in enumerate(items, 1):
+        key = n.lower().replace("_", "-")
+        candidates = idx.get(key, [])
+        state, cls, have, is_done = "未下载", "no", "", 0
+        for fname, path in candidates:
+            if fn and fname.lower() == fn.lower():
+                state, cls, have, is_done = "✓ 已下载", "ok", path, 1
+                break
+        else:
+            if candidates:
+                state, cls, have, is_done = "✓ 已有其他版本", "warn", candidates[0][1], 1
+        done += is_done
+        title = (' title="%s"' % have.replace('"', "")) if have else ""
+        rows.append(
+            '<tr data-done="%d"><td>%d</td><td>%s</td><td>%s</td>'
+            '<td class="st %s"%s>%s</td><td>%s</td>'
+            '<td><a class="dl" href="%s" target="_blank">下载</a></td></tr>'
+            % (is_done, i, n, v, cls, title, state, d, u))
 
     pytag = "cp%d%d（%d.%d）" % (sys.version_info[0], sys.version_info[1],
                                sys.version_info[0], sys.version_info[1])
     html = (_HTML.replace("{{COUNT}}", str(len(items)))
+                 .replace("{{DONE}}", str(done))
+                 .replace("{{TODO}}", str(len(items) - done))
                  .replace("{{PYTAG}}", pytag)
                  .replace("{{ROWS}}", "\n".join(rows)))
     out = os.path.join(tempfile.gettempdir(), "yolo_wheels.html")
     with open(out, "w", encoding="utf-8") as f:
         f.write(html)
-    print("共 %d 个包，已生成清单：" % len(items))
+    print("共 %d 个包，已下载 %d 个，还缺 %d 个" % (len(items), done, len(items) - done))
     print(out)
     return 0
 
@@ -328,7 +425,11 @@ def pkg_info(module, dist):
 def main():
     args = sys.argv[1:]
     if "--wheel-list" in args:
-        sys.exit(gen_download_list())
+        extra = []
+        for i, a in enumerate(args):
+            if a == "--extra-dir" and i + 1 < len(args):
+                extra.append(args[i + 1])
+        sys.exit(gen_download_list(extra))
     if "--wheel-url" in args:
         i = args.index("--wheel-url")
         if i + 1 >= len(args):

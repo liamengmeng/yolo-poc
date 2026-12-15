@@ -677,7 +677,8 @@ namespace YoloTrainer
                 catch (Exception ex)
                 {
                     AppendLog("安装失败：" + ex.Message);
-                    AppendLog("若提示缺少依赖，请点「下载清单」补齐后再拖入重装。");
+                    AppendLog("这是离线安装：清单里 35 个包缺一个都装不上（--no-index 不联网）。");
+                    AppendLog("点「下载清单」看还剩哪些是红色的「未下载」，补齐后重新拖入。");
                 }
                 UiInvoke(() => { SetBusy(false); StartCheck(); });
             });
@@ -700,15 +701,23 @@ namespace YoloTrainer
                 return;
             }
 
+            // 把已拖入文件所在的目录也交给脚本，好让它核对"哪些已经下好了"
+            var sbArgs = new StringBuilder("\"" + script + "\" --wheel-list");
+            foreach (var dir in _droppedWheels.Select(Path.GetDirectoryName)
+                                            .Where(d => !string.IsNullOrEmpty(d))
+                                            .Distinct())
+                sbArgs.Append(" --extra-dir \"").Append(dir).Append("\"");
+            string listArgs = sbArgs.ToString();
+
             SetBusy(true);
-            SetStatus("正在读取镜像上的可用版本（约 1 分钟）…");
-            AppendLog("正在并行读取镜像上各依赖包的版本信息，请稍候…");
+            SetStatus("正在核对下载情况（约 15 秒）…");
+            AppendLog("正在读取镜像版本信息，并核对本机已下载的安装包，请稍候…");
             Task.Run(() =>
             {
                 string html = null;
                 try
                 {
-                    string o = RunCaptureStream(venvPy, "\"" + script + "\" --wheel-list", 600000);
+                    string o = RunCaptureStream(venvPy, listArgs, 600000);
                     foreach (var line in (o ?? "").Split('\n'))
                     {
                         string t = line.Trim();
@@ -719,8 +728,8 @@ namespace YoloTrainer
 
                 if (html != null && File.Exists(html))
                 {
-                    AppendLog("清单已生成，正在用浏览器打开…");
-                    AppendLog("下载完成后把所有文件拖进虚线框，再点「安装拖入文件」。");
+                    AppendLog("清单已生成，正在用浏览器打开（状态列会标出哪些已下载）。");
+                    AppendLog("把「未下载」的全部下完，再拖进虚线框点「安装拖入文件」。");
                     try { Process.Start(new ProcessStartInfo(html) { UseShellExecute = true }); }
                     catch (Exception ex) { AppendLog("打开浏览器失败：" + ex.Message + "，路径：" + html); }
                 }
