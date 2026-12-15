@@ -314,7 +314,20 @@ namespace YoloTrainer
         {
             try
             {
-                if (_proc != null && !_proc.HasExited) _proc.Kill();
+                if (_proc != null && !_proc.HasExited)
+                {
+                    // 训练时 ultralytics 会派生多个 worker 子进程，只 Kill 父进程会留下孤儿
+                    using (var k = Process.Start(new ProcessStartInfo(
+                        "taskkill", "/PID " + _proc.Id + " /T /F")
+                    {
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                    }))
+                    {
+                        if (k != null) k.WaitForExit(5000);
+                    }
+                    _proc.WaitForExit(3000);
+                }
             }
             catch { }
         }
