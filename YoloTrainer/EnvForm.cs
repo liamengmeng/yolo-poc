@@ -23,6 +23,10 @@ namespace YoloTrainer
         private TextBox _log;
         private Label _lblTitle, _lblSub, _lblLogTitle, _lblStatus;
         private UiButton _btnInstall, _btnRefresh, _btnClose, _btnSelectMissing;
+        private ProgressBar _bar;
+        private Label _lblElapsed;
+        private System.Windows.Forms.Timer _timer;
+        private DateTime _busyStart;
 
         private string _pyExe;              // 用于检查/安装的解释器
         private string _pyPre = "";         // py launcher 需要 "-3"
@@ -47,7 +51,7 @@ namespace YoloTrainer
             Text = "运行环境检查";
             BackColor = Ui.Bg;
             Font = Ui.Font(9F);
-            ClientSize = new Size(900, 664);
+            ClientSize = new Size(900, 660);
             StartPosition = FormStartPosition.CenterParent;
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
@@ -123,8 +127,27 @@ namespace YoloTrainer
                 ForeColor = Ui.Text,
                 Font = new Font("Consolas", 8.5F),
                 Location = new Point(16, 382),
-                Size = new Size(868, 186),
+                Size = new Size(868, 168),
                 Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Bottom,
+            };
+
+            // 不确定进度条：只要有动画就说明进程还活着，避免用户以为卡死
+            _bar = new ProgressBar
+            {
+                Style = ProgressBarStyle.Marquee,
+                MarqueeAnimationSpeed = 28,
+                Location = new Point(16, 556),
+                Size = new Size(868, 8),
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+                Visible = false,
+            };
+
+            _timer = new System.Windows.Forms.Timer { Interval = 1000 };
+            _timer.Tick += (s, e) =>
+            {
+                if (!_busy) return;
+                TimeSpan ts = DateTime.Now - _busyStart;
+                _lblElapsed.Text = string.Format("已用时 {0:00}:{1:00}", (int)ts.TotalMinutes, ts.Seconds);
             };
 
             _lblStatus = new Label
@@ -134,16 +157,28 @@ namespace YoloTrainer
                 ForeColor = Ui.Muted,
                 BackColor = Color.Transparent,
                 AutoSize = false,
-                Size = new Size(520, 20),
-                Location = new Point(24, 578),
+                Size = new Size(600, 20),
+                Location = new Point(24, 572),
                 Anchor = AnchorStyles.Bottom | AnchorStyles.Left,
+            };
+            _lblElapsed = new Label
+            {
+                Text = "",
+                Font = Ui.Font(9F),
+                ForeColor = Ui.Muted,
+                BackColor = Color.Transparent,
+                AutoSize = false,
+                Size = new Size(200, 20),
+                TextAlign = ContentAlignment.TopRight,
+                Location = new Point(680, 572),
+                Anchor = AnchorStyles.Bottom | AnchorStyles.Right,
             };
 
             _btnInstall = new UiButton
             {
                 Kind = UiButtonKind.Primary,
                 Text = "安装勾选项",
-                Location = new Point(16, 604),
+                Location = new Point(16, 598),
                 Size = new Size(150, 36),
                 Enabled = false,
                 Anchor = AnchorStyles.Bottom | AnchorStyles.Left,
@@ -154,7 +189,7 @@ namespace YoloTrainer
             {
                 Kind = UiButtonKind.Secondary,
                 Text = "全选缺失项",
-                Location = new Point(178, 605),
+                Location = new Point(178, 599),
                 Size = new Size(120, 34),
                 Anchor = AnchorStyles.Bottom | AnchorStyles.Left,
             };
@@ -164,7 +199,7 @@ namespace YoloTrainer
             {
                 Kind = UiButtonKind.Secondary,
                 Text = "重新检查",
-                Location = new Point(310, 605),
+                Location = new Point(310, 599),
                 Size = new Size(110, 34),
                 Anchor = AnchorStyles.Bottom | AnchorStyles.Left,
             };
@@ -182,7 +217,7 @@ namespace YoloTrainer
 
             Controls.AddRange(new Control[]
             {
-                _lblTitle, _lblSub, card, _lblLogTitle, _log, _lblStatus,
+                _lblTitle, _lblSub, card, _lblLogTitle, _log, _bar, _lblStatus, _lblElapsed,
                 _btnInstall, _btnSelectMissing, _btnRefresh, _btnClose,
             });
         }
@@ -523,8 +558,18 @@ namespace YoloTrainer
                 WorkingDirectory = TrainerForm.AppRoot,
             };
             var p = new Process { StartInfo = psi };
-            p.OutputDataReceived += (s, e) => { if (!string.IsNullOrEmpty(e.Data)) AppendLog("  " + e.Data); };
-            p.ErrorDataReceived += (s, e) => { if (!string.IsNullOrEmpty(e.Data)) AppendLog("  " + e.Data); };
+            p.OutputDataReceived += (s, e) =>
+            {
+                if (string.IsNullOrEmpty(e.Data)) return;
+                AppendLog("  " + e.Data);
+                StageFromPip(e.Data);
+            };
+            p.ErrorDataReceived += (s, e) =>
+            {
+                if (string.IsNullOrEmpty(e.Data)) return;
+                AppendLog("  " + e.Data);
+                StageFromPip(e.Data);
+            };
             _proc = p;
             p.Start();
             p.BeginOutputReadLine();
@@ -670,6 +715,62 @@ namespace YoloTrainer
             _btnClose.Enabled = !busy;
             _btnSelectMissing.Enabled = !busy;
             if (busy) _btnInstall.Enabled = false;
+
+            _bar.Visible = busy;
+            if (busy)
+            {
+                _busyStart = DateTime.Now;
+                _lblElapsed.Text = "已用时 00:00";
+                _timer.Start();
+            }
+            else
+            {
+                _timer.Stop();
+                _lblElapsed.Text = "";
+            }
+        }
+
+        /// <summary>从 pip 输出里提取当前动作，让用户知道程序在动。</summary>
+        private void StageFromPip(string line)
+        {
+            string t = line.Trim();
+            if (t.StartsWith("Collecting "))
+            {
+                SetStatus("正在准备 " + ShortPkg(t.Substring(11)));
+            }
+            else if (t.StartsWith("Downloading "))
+            {
+                SetStatus("正在下载 " + ShortPkg(t.Substring(12)) + "（pip 不显示百分比，请稍候）");
+            }
+            else if (t.StartsWith("Installing collected"))
+            {
+                SetStatus("正在解压安装（此步较慢，别关窗口）…");
+            }
+            else if (t.StartsWith("Successfully installed"))
+            {
+                SetStatus("安装完成，继续下一项…");
+            }
+        }
+
+        private static string ShortPkg(string s)
+        {
+            s = s.Trim();
+            int i = s.LastIndexOf('/');
+            if (i >= 0 && i < s.Length - 1) s = s.Substring(i + 1);
+            if (s.Length > 78) s = s.Substring(0, 78) + "…";
+            return s;
+        }
+
+        private void SetStatus(string text)
+        {
+            if (IsDisposed) return;
+            if (InvokeRequired)
+            {
+                try { BeginInvoke((Action)(() => SetStatus(text))); } catch { }
+                return;
+            }
+            _lblStatus.Text = text;
+            _lblStatus.ForeColor = Ui.Muted;
         }
 
         private void KillProc()
