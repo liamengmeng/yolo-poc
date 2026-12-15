@@ -218,7 +218,7 @@ namespace YoloTrainer
             this.cboModel.FlatStyle = System.Windows.Forms.FlatStyle.Flat;
             this.cboModel.Font = YoloTrainer.Ui.Font(9F);
             this.cboModel.FormattingEnabled = true;
-            this.cboModel.Items.AddRange(new object[] { "yolov8n", "yolov8s", "yolov8m", "yolov8l", "yolov8x", "yolo11n", "yolo11s", "yolo11m", "yolo11l", "yolo11x" });
+            this.cboModel.Items.AddRange(new object[] { "yolov8n", "yolov8s", "yolov8m", "yolov8l", "yolov8x", "yolo11n", "yolo11s", "yolo11m", "yolo11l", "yolo11x", "yolo26n", "yolo26s", "yolo26m", "yolo26l", "yolo26x" });
             this.cboModel.Location = new System.Drawing.Point(176, 45);
             this.cboModel.Name = "cboModel";
             this.cboModel.Size = new System.Drawing.Size(96, 25);

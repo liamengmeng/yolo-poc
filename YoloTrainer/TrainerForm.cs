@@ -50,6 +50,11 @@ namespace YoloTrainer
                 { "yolo11m", "YOLO11m · 20.1M 参数 · 精度高，建议 8GB+ 显存" },
                 { "yolo11l", "YOLO11l · 25.3M 参数 · 高精度，建议 12GB+ 显存" },
                 { "yolo11x", "YOLO11x · 56.9M 参数 · 最高精度，建议 16GB+ 显存" },
+                { "yolo26n", "YOLO26n · NMS-Free 端到端 · 最快；K230 工具链尚未跑通，量产先用 yolo11n" },
+                { "yolo26s", "YOLO26s · NMS-Free 端到端 · 速度与精度平衡，CPU 上比 v8s 快" },
+                { "yolo26m", "YOLO26m · NMS-Free 端到端 · 精度更高，建议 8GB+ 显存" },
+                { "yolo26l", "YOLO26l · NMS-Free 端到端 · 高精度，建议 12GB+ 显存" },
+                { "yolo26x", "YOLO26x · NMS-Free 端到端 · 最高精度，建议 16GB+ 显存" },
             };
 
         public TrainerForm()

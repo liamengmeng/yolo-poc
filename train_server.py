@@ -99,6 +99,12 @@ _MODEL_BASE_MEM_MB = {
     "yolo11m": 5.4,
     "yolo11l": 8.6,
     "yolo11x": 14.0,
+    # YOLO26（NMS-Free 端到端，同规模显存略省）
+    "yolo26n": 1.0,
+    "yolo26s": 2.3,
+    "yolo26m": 5.2,
+    "yolo26l": 8.4,
+    "yolo26x": 13.6,
 }
 
 _SCALE_SUFFIX = (("x", 13.0), ("l", 8.0), ("m", 5.0), ("s", 2.2), ("n", 1.0))
