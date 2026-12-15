@@ -23,6 +23,9 @@ namespace YoloTrainer
         private ListView _list;
         private TextBox _log;
         private Label _lblTitle, _lblSub, _lblLogTitle, _lblStatus;
+        private Panel _dropZone;
+        private Label _lblDrop;
+        private readonly List<string> _droppedWheels = new List<string>();
         private UiButton _btnInstall, _btnRefresh, _btnClose, _btnSelectMissing, _btnDownload;
         private ProgressBar _bar;
         private Label _lblElapsed;
@@ -88,7 +91,7 @@ namespace YoloTrainer
             var card = new UiCard
             {
                 Location = new Point(16, 82),
-                Size = new Size(868, 262),
+                Size = new Size(868, 236),
                 Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
             };
 
@@ -104,7 +107,7 @@ namespace YoloTrainer
                 ForeColor = Ui.Text,
                 Font = Ui.Font(9F),
                 Location = new Point(12, 12),
-                Size = new Size(844, 238),
+                Size = new Size(844, 212),
                 Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
             };
             _list.Columns.Add("组件", 128, HorizontalAlignment.Left);
@@ -117,6 +120,44 @@ namespace YoloTrainer
             _list.SelectedIndexChanged += (s, e) => UpdateDownloadButton();
             _list.DoubleClick += (s, e) => OpenDownloadForSelected();
 
+            // 拖放区：把浏览器下载好的 .whl 拖进来，安装时优先使用
+            _dropZone = new Panel
+            {
+                Location = new Point(16, 326),
+                Size = new Size(868, 52),
+                BackColor = Color.FromArgb(246, 250, 255),
+                AllowDrop = true,
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+            };
+            _dropZone.Paint += (s, e) =>
+            {
+                using (var pen = new Pen(Color.FromArgb(170, 195, 225), 1.4f))
+                {
+                    pen.DashStyle = System.Drawing.Drawing2D.DashStyle.Dash;
+                    e.Graphics.DrawRectangle(pen, 1, 1,
+                        Math.Max(0, _dropZone.Width - 3), Math.Max(0, _dropZone.Height - 3));
+                }
+            };
+            _lblDrop = new Label
+            {
+                Text = "把浏览器下载好的 .whl 安装包拖到这里（可多选，拖入后安装时自动使用）",
+                Font = Ui.Font(9F),
+                ForeColor = Ui.Muted,
+                BackColor = Color.Transparent,
+                AutoSize = false,
+                TextAlign = ContentAlignment.MiddleCenter,
+                Dock = DockStyle.Fill,
+                AllowDrop = true,
+            };
+            _lblDrop.DragEnter += DropDragEnter;
+            _lblDrop.DragDrop += DropDragDrop;
+            _dropZone.Controls.Add(_lblDrop);
+            _dropZone.DragEnter += DropDragEnter;
+            _dropZone.DragDrop += DropDragDrop;
+            AllowDrop = true;
+            DragEnter += DropDragEnter;
+            DragDrop += DropDragDrop;
+
             _lblLogTitle = new Label
             {
                 Text = "安装日志",
@@ -124,7 +165,7 @@ namespace YoloTrainer
                 ForeColor = Ui.Text,
                 BackColor = Color.Transparent,
                 AutoSize = true,
-                Location = new Point(24, 358),
+                Location = new Point(24, 386),
             };
 
             _log = new TextBox
@@ -136,8 +177,8 @@ namespace YoloTrainer
                 BackColor = Color.FromArgb(250, 251, 253),
                 ForeColor = Ui.Text,
                 Font = new Font("Consolas", 8.5F),
-                Location = new Point(16, 382),
-                Size = new Size(868, 168),
+                Location = new Point(16, 406),
+                Size = new Size(868, 142),
                 Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Bottom,
             };
 
@@ -240,7 +281,7 @@ namespace YoloTrainer
 
             Controls.AddRange(new Control[]
             {
-                _lblTitle, _lblSub, card, _lblLogTitle, _log, _bar, _lblStatus, _lblElapsed,
+                _lblTitle, _lblSub, card, _dropZone, _lblLogTitle, _log, _bar, _lblStatus, _lblElapsed,
                 _btnInstall, _btnSelectMissing, _btnRefresh, _btnDownload, _btnClose,
             });
         }
@@ -585,8 +626,8 @@ namespace YoloTrainer
                             if (hasNv)
                             {
                                 string tag = GetPyTag(venvPy);
-                                string lTorch = FindLocalWheel("torch", tag);
-                                string lTv = FindLocalWheel("torchvision", tag);
+                                string lTorch = FindWheel("torch", tag);
+                                string lTv = FindWheel("torchvision", tag);
                                 string whl = lTorch;
 
                                 if (lTorch != null)
@@ -636,7 +677,7 @@ namespace YoloTrainer
                         string spec = S(pkg, "pip_spec");
                         if (string.IsNullOrEmpty(spec)) spec = dist;
                         AppendLog(head + dist + "（" + rec + "）…");
-                        string lw = FindLocalWheel(dist, null);
+                        string lw = FindWheel(dist, null);
                         if (lw != null)
                         {
                             AppendLog("  发现已下载：" + Path.GetFileName(lw) + "，用本地文件安装…");
@@ -782,6 +823,56 @@ namespace YoloTrainer
                 catch { }
             }
             return null;
+        }
+
+        /// <summary>拖入 .whl 时给出"复制"光标，其他文件不接收。</summary>
+        private void DropDragEnter(object sender, DragEventArgs e)
+        {
+            if (!e.Data.GetDataPresent(DataFormats.FileDrop)) return;
+            var files = (string[])e.Data.GetData(DataFormats.FileDrop);
+            if (files != null && files.Any(f => f.EndsWith(".whl", StringComparison.OrdinalIgnoreCase)))
+                e.Effect = DragDropEffects.Copy;
+        }
+
+        private void DropDragDrop(object sender, DragEventArgs e)
+        {
+            if (!e.Data.GetDataPresent(DataFormats.FileDrop)) return;
+            var files = (string[])e.Data.GetData(DataFormats.FileDrop);
+            if (files == null) return;
+
+            int added = 0;
+            foreach (var f in files)
+            {
+                if (!f.EndsWith(".whl", StringComparison.OrdinalIgnoreCase)) continue;
+                if (_droppedWheels.Contains(f)) continue;
+                _droppedWheels.Add(f);
+                added++;
+            }
+            if (added == 0) return;
+
+            var names = _droppedWheels.Select(Path.GetFileName).ToList();
+            string preview = string.Join("、", names.Take(2));
+            if (names.Count > 2) preview += " 等 " + names.Count + " 个";
+            _lblDrop.Text = "已载入：" + preview + "   （点「安装勾选项」会优先用这些文件）";
+            _lblDrop.ForeColor = Ui.Accent;
+            AppendLog("已载入本地安装包 " + added + " 个，安装时将优先使用。");
+        }
+
+        /// <summary>优先用拖入的 wheel，其次扫描常见下载目录。</summary>
+        private string FindWheel(string dist, string tag)
+        {
+            foreach (var f in _droppedWheels)
+            {
+                try
+                {
+                    string name = Path.GetFileName(f);
+                    if (!name.StartsWith(dist + "-", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (tag != null && !name.Contains(tag) && !name.Contains("none-any")) continue;
+                    if (File.Exists(f)) return f;
+                }
+                catch { }
+            }
+            return FindLocalWheel(dist, tag);
         }
 
         /// <summary>直接下载 torch wheel（带进度）；返回本地路径，失败返回 null。</summary>
