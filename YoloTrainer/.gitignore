@@ -1,4 +1,9 @@
-bin/
+# 编译产物：只放行可直接运行的 exe 与其配置，其余（pdb/缓存）不入库
+bin/*
+!bin/Debug/
+bin/Debug/*
+!bin/Debug/YoloTrainer.exe
+!bin/Debug/YoloTrainer.exe.config
 obj/
 *.user
 *.suo

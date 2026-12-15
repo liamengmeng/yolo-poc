@@ -28,8 +28,12 @@ data.yaml
 *.part
 *.tmp
 
-# YoloTrainer C# 编译产物
-YoloTrainer/bin/
+# YoloTrainer C# 编译产物：只放行可直接运行的 exe 与其配置，方便另一台机器 clone 后直接双击
+YoloTrainer/bin/*
+!YoloTrainer/bin/Debug/
+YoloTrainer/bin/Debug/*
+!YoloTrainer/bin/Debug/YoloTrainer.exe
+!YoloTrainer/bin/Debug/YoloTrainer.exe.config
 YoloTrainer/obj/
 *.user
 *.suo

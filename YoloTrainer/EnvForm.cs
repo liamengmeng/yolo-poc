@@ -254,29 +254,40 @@ namespace YoloTrainer
                     if (p == null) continue;
                     bool ok = p.ContainsKey("ok") && p["ok"] is bool && (bool)p["ok"];
                     bool required = p.ContainsKey("required") && p["required"] is bool && (bool)p["required"];
+                    string dist = S(p, "dist");
+                    // ultralytics 低于 8.4 不认 YOLO11 / YOLO26，视为需升级
+                    bool outdated = ok && dist == "ultralytics"
+                                    && VersionLess(S(p, "version"), "8.4");
 
-                    string mark = ok ? "✓ 已安装" : (required ? "✗ 缺失" : "○ 可选缺失");
+                    string mark = ok
+                        ? (outdated ? "⚠ 版本过旧" : "✓ 已安装")
+                        : (required ? "✗ 缺失" : "○ 可选缺失");
                     if (!ok) { if (required) missingRequired++; else missingOptional++; }
 
                     var item = new ListViewItem(new[]
                     {
-                        S(p, "dist"),
+                        dist,
                         mark,
                         ok ? S(p, "version") : "-",
                         S(p, "recommend"),
                         S(p, "desc"),
                     });
-                    item.ForeColor = ok ? Ui.Text : (required ? Ui.Danger : Ui.Muted);
+                    item.ForeColor = ok ? (outdated ? Color.FromArgb(200, 120, 0) : Ui.Text)
+                                        : (required ? Ui.Danger : Ui.Muted);
                     item.Tag = p;
                     _list.Items.Add(item);
                     // 必须在加入 ListView 之后再设 Checked，否则状态会错位到相邻行
-                    item.Checked = !ok && required;
+                    item.Checked = (!ok && required) || outdated;
                 }
             }
 
             string py = S(result, "python");
             bool hasNv = GpuCount(result) > 0;
             bool cuda = result.ContainsKey("torch_cuda") && result["torch_cuda"] is bool && (bool)result["torch_cuda"];
+            // null 表示没查到（当作未知，不误报）；false 表示这个 torch 不含当前显卡的算力架构
+            bool archOk = !(result.ContainsKey("arch_supported")
+                            && result["arch_supported"] is bool
+                            && !(bool)result["arch_supported"]);
 
             // 清单末尾补两条"非包"信息，让用户看到 Python 与显卡
             var pyItem = new ListViewItem(new[]
@@ -290,19 +301,32 @@ namespace YoloTrainer
             pyItem.ForeColor = fromVenv ? Ui.Text : Ui.Muted;
             _list.Items.Add(pyItem);
 
+            string gpuState, gpuDesc;
+            if (!hasNv) { gpuState = "○ 无独显"; gpuDesc = "未检测到 NVIDIA 显卡，使用 CPU 训练"; }
+            else if (!cuda) { gpuState = "✗ 未启用"; gpuDesc = "检测到 N 卡，但当前 torch 是 CPU 版（勾选 torch 重装）"; }
+            else if (!archOk) { gpuState = "⚠ 版本过旧"; gpuDesc = "当前 torch 不含此显卡架构，训练会报错（勾选 torch 重装 CUDA 版）"; }
+            else { gpuState = "✓ 已启用"; gpuDesc = "已启用 GPU 加速"; }
+
             _list.Items.Add(new ListViewItem(new[]
             {
                 "GPU 加速",
-                hasNv ? (cuda ? "✓ 已启用" : "✗ 未启用") : "○ 无独显",
-                "-",
+                gpuState,
+                S(result, "device_arch"),
                 hasNv ? "CUDA 12.6" : "-",
-                hasNv ? (cuda ? "已启用 GPU 加速" : "检测到 N 卡，但当前 torch 是 CPU 版（勾选 torch 重装）")
-                      : "未检测到 NVIDIA 显卡，使用 CPU 训练",
+                gpuDesc,
             }));
 
             SetBusy(false);
 
-            if (missingRequired == 0 && fromVenv)
+            bool gpuBad = hasNv && (!cuda || !archOk);
+            if (gpuBad)
+            {
+                _lblStatus.Text = cuda
+                    ? "PyTorch 版本与显卡不匹配（缺算力架构），勾选 torch 重装 CUDA 12.6 版。"
+                    : "检测到 NVIDIA 显卡，但 PyTorch 是 CPU 版，勾选 torch 重装 CUDA 12.6 版。";
+                _lblStatus.ForeColor = Ui.Danger;
+            }
+            else if (missingRequired == 0 && fromVenv)
             {
                 _lblStatus.Text = missingOptional == 0
                     ? "环境完整，可以开始训练。"
@@ -316,9 +340,10 @@ namespace YoloTrainer
                 _lblStatus.ForeColor = Ui.Danger;
             }
 
-            if (hasNv && !cuda)
-                AppendLog("提示：检测到 NVIDIA 显卡，但当前 PyTorch 是 CPU 版。" +
-                          "勾选 torch 可重装 CUDA 版（约 2.5GB）。");
+            if (hasNv && (!cuda || !archOk))
+                AppendLog("提示：这台机器有 NVIDIA 显卡，但当前 PyTorch 版本不适配（" +
+                          (cuda ? "缺少对应算力架构" : "是 CPU 版") + "）。" +
+                          "勾选 torch 后点「安装勾选项」，会自动装 CUDA 12.6 版（约 2.5GB）。");
 
             UpdateInstallButton();
         }
@@ -446,7 +471,9 @@ namespace YoloTrainer
                                 continue;
                             }
                             torchDone = true;
-                            if (hasNv && !cuda)
+                            // 只要机器有 N 卡就装 CUDA 版：即使当前 is_available()==true，
+                            // 也可能是 cu116 这类不含新架构的旧版本（40 系需 cu118+）
+                            if (hasNv)
                             {
                                 AppendLog(head + "torch + torchvision（CUDA 12.6 版，约 2.5GB，耗时较长）…");
                                 RunCmd(venvPy, "-m pip install torch torchvision --index-url https://download.pytorch.org/whl/cu126");
@@ -604,6 +631,25 @@ namespace YoloTrainer
         {
             if (d == null || !d.ContainsKey(k) || d[k] == null) return "";
             return d[k].ToString();
+        }
+
+        /// <summary>版本比较：8.0.169 &lt; 8.4 → true。无法解析时返回 false（不误判）。</summary>
+        private static bool VersionLess(string v, string target)
+        {
+            Version a = ParseVer(v), b = ParseVer(target);
+            return a != null && b != null && a < b;
+        }
+
+        private static Version ParseVer(string v)
+        {
+            if (string.IsNullOrEmpty(v)) return null;
+            var m = System.Text.RegularExpressions.Regex.Match(v, @"\d+(\.\d+){0,3}");
+            if (!m.Success) return null;
+            string s = m.Value;
+            // Version 至少要两段
+            if (s.IndexOf('.') < 0) s += ".0";
+            Version ver;
+            return Version.TryParse(s, out ver) ? ver : null;
         }
 
         private void AppendLog(string s)

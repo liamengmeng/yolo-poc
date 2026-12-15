@@ -87,6 +87,19 @@ def main():
         result["torch_cuda"] = bool(torch.cuda.is_available())
         result["cuda_version"] = torch.version.cuda
         result["torch_build"] = "cuda" if torch.version.cuda else "cpu"
+        result["arch_supported"] = None
+        # is_available() 只说明驱动在，不代表这个 torch 编译进了当前显卡的算力架构。
+        # 例如 cu116 的 wheel 不含 sm_89，跑 40 系会直接报 no kernel image。
+        if torch.cuda.is_available():
+            try:
+                cap = torch.cuda.get_device_capability(0)
+                target = "sm_%d%d" % (cap[0], cap[1])
+                archs = torch.cuda.get_arch_list()
+                result["device_arch"] = target
+                result["arch_supported"] = target in archs
+                result["torch_archs"] = archs[-6:]
+            except Exception:
+                pass
     except Exception:
         result["torch_build"] = None
 
