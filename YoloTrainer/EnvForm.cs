@@ -38,6 +38,11 @@ namespace YoloTrainer
 
         private const string VenvRel = @".venv\Scripts\python.exe";
 
+        // 国内镜像：官方源实测常只有 0.2 Mbps，2.8GB 的 torch 要下几十小时
+        private const string MirrorTorch = "https://mirrors.aliyun.com/pytorch-wheels/cu126/";
+        private const string MirrorPyPI = "https://mirrors.aliyun.com/pypi/simple/";
+        private const string OfficialTorch = "https://download.pytorch.org/whl/cu126";
+
         public EnvForm()
         {
             InitUi();
@@ -497,7 +502,8 @@ namespace YoloTrainer
                         if (!File.Exists(venvPy)) throw new Exception("虚拟环境创建失败");
                         AppendLog("虚拟环境创建完成。");
                         AppendLog("准备：升级 pip …");
-                        RunCmd(venvPy, "-m pip install -U pip");
+                        try { RunCmd(venvPy, "-m pip install -U pip -i " + MirrorPyPI); }
+                        catch { RunCmd(venvPy, "-m pip install -U pip"); }
                     }
 
                     int idx = 0;
@@ -522,13 +528,22 @@ namespace YoloTrainer
                             // 也可能是 cu116 这类不含新架构的旧版本（40 系需 cu118+）
                             if (hasNv)
                             {
-                                AppendLog(head + "torch + torchvision（CUDA 12.6 版，约 2.5GB，耗时较长）…");
-                                RunCmd(venvPy, "-m pip install torch torchvision --index-url https://download.pytorch.org/whl/cu126");
+                                AppendLog(head + "torch + torchvision（CUDA 12.6，约 2.8GB，走阿里云镜像）…");
+                                try
+                                {
+                                    RunCmd(venvPy,
+                                        "-m pip install \"torch==2.8.0+cu126\" \"torchvision==0.23.0+cu126\" -f " + MirrorTorch);
+                                }
+                                catch (Exception mxe)
+                                {
+                                    AppendLog("  镜像不可用（" + mxe.Message + "），回退官方源重试…");
+                                    RunCmd(venvPy, "-m pip install torch torchvision --index-url " + OfficialTorch);
+                                }
                             }
                             else
                             {
                                 AppendLog(head + "torch + torchvision（CPU 版）…");
-                                RunCmd(venvPy, "-m pip install torch torchvision");
+                                RunCmd(venvPy, "-m pip install torch torchvision -i " + MirrorPyPI);
                             }
                             continue;
                         }
@@ -536,7 +551,15 @@ namespace YoloTrainer
                         string spec = S(pkg, "pip_spec");
                         if (string.IsNullOrEmpty(spec)) spec = dist;
                         AppendLog(head + dist + "（" + rec + "）…");
-                        RunCmd(venvPy, "-m pip install -U \"" + spec + "\"");
+                        try
+                        {
+                            RunCmd(venvPy, "-m pip install -U \"" + spec + "\" -i " + MirrorPyPI);
+                        }
+                        catch
+                        {
+                            AppendLog("  镜像不可用，改用默认源重试…");
+                            RunCmd(venvPy, "-m pip install -U \"" + spec + "\"");
+                        }
                     }
 
                     if (_closing) return;
