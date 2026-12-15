@@ -33,13 +33,14 @@ namespace YoloTrainer
         private Dictionary<string, object> _last;
         private Process _proc;
         private bool _busy;
+        private volatile bool _closing;
 
         private const string VenvRel = @".venv\Scripts\python.exe";
 
         public EnvForm()
         {
             InitUi();
-            FormClosing += (s, e) => KillProc();
+            FormClosing += (s, e) => { _closing = true; KillProc(); };
         }
 
         // ============================================================
@@ -260,7 +261,7 @@ namespace YoloTrainer
                     if (line == null) { ShowError("检查脚本没有返回结果：\n" + output); return; }
 
                     var result = _json.Deserialize<Dictionary<string, object>>(line);
-                    Invoke((Action)(() => ShowResult(result)));
+                    UiInvoke(() => ShowResult(result));
                 }
                 catch (Exception ex)
                 {
@@ -406,10 +407,18 @@ namespace YoloTrainer
             UpdateInstallButton();
         }
 
+        /// <summary>安全回到 UI 线程：窗口已关闭/销毁时静默丢弃，避免 ObjectDisposedException。</summary>
+        private void UiInvoke(Action a)
+        {
+            if (_closing || IsDisposed || !IsHandleCreated) return;
+            try { Invoke(a); }
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException) { }
+        }
+
         private void ShowNoPython()
         {
-            if (IsDisposed) return;
-            Invoke((Action)(() =>
+            UiInvoke(() =>
             {
                 _list.Items.Clear();
                 _list.Items.Add(new ListViewItem(new[]
@@ -422,19 +431,18 @@ namespace YoloTrainer
                 SetBusy(false);
                 AppendLog("未检测到 Python。请到 https://www.python.org/downloads/ 安装 3.10~3.12，");
                 AppendLog("安装时务必勾选 “Add Python to PATH”，装完点「重新检查」。");
-            }));
+            });
         }
 
         private void ShowError(string msg)
         {
-            if (IsDisposed) return;
-            Invoke((Action)(() =>
+            UiInvoke(() =>
             {
                 _lblStatus.Text = "检查失败：" + msg;
                 _lblStatus.ForeColor = Ui.Danger;
                 SetBusy(false);
                 AppendLog("检查失败：" + msg);
-            }));
+            });
         }
 
         // ============================================================
@@ -527,19 +535,22 @@ namespace YoloTrainer
                         RunCmd(venvPy, "-m pip install -U \"" + spec + "\"");
                     }
 
+                    if (_closing) return;
                     AppendLog("所选组件安装完成，重新检查…");
                     _busy = false;
-                    StartCheck();
+                    // StartCheck 会操作控件与 Timer，必须回到 UI 线程执行
+                    UiInvoke(StartCheck);
                 }
                 catch (Exception ex)
                 {
                     AppendLog("安装中断：" + ex.Message);
-                    Invoke((Action)(() =>
+                    if (_closing) return;
+                    UiInvoke(() =>
                     {
                         _lblStatus.Text = "安装失败：" + ex.Message;
                         _lblStatus.ForeColor = Ui.Danger;
                         SetBusy(false);
-                    }));
+                    });
                 }
             }) { IsBackground = true };
             t.Start();
@@ -777,7 +788,19 @@ namespace YoloTrainer
         {
             try
             {
-                if (_proc != null && !_proc.HasExited) _proc.Kill();
+                if (_proc != null && !_proc.HasExited)
+                {
+                    // 杀进程树：pip 会有子进程，只 Kill 父进程会残留并锁住 .venv
+                    using (var k = Process.Start(new ProcessStartInfo(
+                        "taskkill", "/PID " + _proc.Id + " /T /F")
+                    {
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                    }))
+                    {
+                        if (k != null) k.WaitForExit(5000);
+                    }
+                }
             }
             catch { }
         }
