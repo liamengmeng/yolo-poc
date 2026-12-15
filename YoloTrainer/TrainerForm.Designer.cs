@@ -22,6 +22,7 @@ namespace YoloTrainer
             this.cardData = new YoloTrainer.UiCard();
             this.lblDataTitle = new System.Windows.Forms.Label();
             this.btnPickImages = new YoloTrainer.UiButton();
+            this.btnEnv = new YoloTrainer.UiButton();
             this.txtImages = new YoloTrainer.UiTextBox();
             this.btnPickLabels = new YoloTrainer.UiButton();
             this.txtLabels = new YoloTrainer.UiTextBox();
@@ -93,6 +94,7 @@ namespace YoloTrainer
             | System.Windows.Forms.AnchorStyles.Right)));
             this.cardData.Controls.Add(this.lblDataTitle);
             this.cardData.Controls.Add(this.btnPickImages);
+            this.cardData.Controls.Add(this.btnEnv);
             this.cardData.Controls.Add(this.txtImages);
             this.cardData.Controls.Add(this.btnPickLabels);
             this.cardData.Controls.Add(this.txtLabels);
@@ -120,6 +122,17 @@ namespace YoloTrainer
             this.btnPickImages.TabIndex = 0;
             this.btnPickImages.Text = "选择图片";
             this.btnPickImages.Click += new System.EventHandler(this.btnPickImages_Click);
+            //
+            // btnEnv
+            //
+            this.btnEnv.Anchor = ((System.Windows.Forms.AnchorStyles)((System.Windows.Forms.AnchorStyles.Top | System.Windows.Forms.AnchorStyles.Right)));
+            this.btnEnv.Kind = YoloTrainer.UiButtonKind.Secondary;
+            this.btnEnv.Location = new System.Drawing.Point(816, 8);
+            this.btnEnv.Name = "btnEnv";
+            this.btnEnv.Size = new System.Drawing.Size(104, 28);
+            this.btnEnv.TabIndex = 12;
+            this.btnEnv.Text = "环境检查";
+            this.btnEnv.Click += new System.EventHandler(this.btnEnv_Click);
             //
             // txtImages
             //
@@ -524,6 +537,7 @@ namespace YoloTrainer
         private YoloTrainer.UiCard cardData;
         private System.Windows.Forms.Label lblDataTitle;
         private YoloTrainer.UiButton btnPickImages;
+        private YoloTrainer.UiButton btnEnv;
         private YoloTrainer.UiTextBox txtImages;
         private YoloTrainer.UiButton btnPickLabels;
         private YoloTrainer.UiTextBox txtLabels;

@@ -1,0 +1,684 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Threading;
+using System.Web.Script.Serialization;
+using System.Windows.Forms;
+
+namespace YoloTrainer
+{
+    /// <summary>
+    /// 运行环境检查与一键安装。
+    /// 清单列出每个依赖的状态，缺什么装什么，安装过程实时滚动输出。
+    /// </summary>
+    internal class EnvForm : Form
+    {
+        private readonly JavaScriptSerializer _json = new JavaScriptSerializer();
+
+        private ListView _list;
+        private TextBox _log;
+        private Label _lblTitle, _lblSub, _lblLogTitle, _lblStatus;
+        private UiButton _btnInstall, _btnRefresh, _btnClose, _btnSelectMissing;
+
+        private string _pyExe;              // 用于检查/安装的解释器
+        private string _pyPre = "";         // py launcher 需要 "-3"
+        private Dictionary<string, object> _last;
+        private Process _proc;
+        private bool _busy;
+
+        private const string VenvRel = @".venv\Scripts\python.exe";
+
+        public EnvForm()
+        {
+            InitUi();
+            FormClosing += (s, e) => KillProc();
+        }
+
+        // ============================================================
+        // 界面
+        // ============================================================
+
+        private void InitUi()
+        {
+            Text = "运行环境检查";
+            BackColor = Ui.Bg;
+            Font = Ui.Font(9F);
+            ClientSize = new Size(900, 664);
+            StartPosition = FormStartPosition.CenterParent;
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            ShowInTaskbar = false;
+
+            _lblTitle = new Label
+            {
+                Text = "运行环境检查",
+                Font = Ui.Font(16F, FontStyle.Bold),
+                ForeColor = Ui.Text,
+                BackColor = Color.Transparent,
+                AutoSize = true,
+                Location = new Point(24, 18),
+            };
+            _lblSub = new Label
+            {
+                Text = "勾选需要安装的组件，点「安装勾选项」逐项安装；已安装项默认不勾选，勾上可升级/重装。",
+                Font = Ui.Font(9F),
+                ForeColor = Ui.Muted,
+                BackColor = Color.Transparent,
+                AutoSize = true,
+                Location = new Point(26, 54),
+            };
+
+            var card = new UiCard
+            {
+                Location = new Point(16, 82),
+                Size = new Size(868, 262),
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+            };
+
+            _list = new ListView
+            {
+                View = View.Details,
+                CheckBoxes = true,
+                FullRowSelect = true,
+                GridLines = false,
+                HeaderStyle = ColumnHeaderStyle.Nonclickable,
+                BorderStyle = BorderStyle.None,
+                BackColor = Color.White,
+                ForeColor = Ui.Text,
+                Font = Ui.Font(9F),
+                Location = new Point(12, 12),
+                Size = new Size(844, 238),
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+            };
+            _list.Columns.Add("组件", 128, HorizontalAlignment.Left);
+            _list.Columns.Add("状态", 86, HorizontalAlignment.Left);
+            _list.Columns.Add("当前版本", 108, HorizontalAlignment.Left);
+            _list.Columns.Add("建议版本", 152, HorizontalAlignment.Left);
+            _list.Columns.Add("说明", 348, HorizontalAlignment.Left);
+            card.Controls.Add(_list);
+            _list.ItemChecked += (s, e) => UpdateInstallButton();
+
+            _lblLogTitle = new Label
+            {
+                Text = "安装日志",
+                Font = Ui.Font(9F, FontStyle.Bold),
+                ForeColor = Ui.Text,
+                BackColor = Color.Transparent,
+                AutoSize = true,
+                Location = new Point(24, 358),
+            };
+
+            _log = new TextBox
+            {
+                Multiline = true,
+                ReadOnly = true,
+                ScrollBars = ScrollBars.Vertical,
+                BorderStyle = BorderStyle.FixedSingle,
+                BackColor = Color.FromArgb(250, 251, 253),
+                ForeColor = Ui.Text,
+                Font = new Font("Consolas", 8.5F),
+                Location = new Point(16, 382),
+                Size = new Size(868, 186),
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Bottom,
+            };
+
+            _lblStatus = new Label
+            {
+                Text = "正在检查…",
+                Font = Ui.Font(9F),
+                ForeColor = Ui.Muted,
+                BackColor = Color.Transparent,
+                AutoSize = false,
+                Size = new Size(520, 20),
+                Location = new Point(24, 578),
+                Anchor = AnchorStyles.Bottom | AnchorStyles.Left,
+            };
+
+            _btnInstall = new UiButton
+            {
+                Kind = UiButtonKind.Primary,
+                Text = "安装勾选项",
+                Location = new Point(16, 604),
+                Size = new Size(150, 36),
+                Enabled = false,
+                Anchor = AnchorStyles.Bottom | AnchorStyles.Left,
+            };
+            _btnInstall.Click += (s, e) => StartInstall();
+
+            _btnSelectMissing = new UiButton
+            {
+                Kind = UiButtonKind.Secondary,
+                Text = "全选缺失项",
+                Location = new Point(178, 605),
+                Size = new Size(120, 34),
+                Anchor = AnchorStyles.Bottom | AnchorStyles.Left,
+            };
+            _btnSelectMissing.Click += (s, e) => SelectMissing();
+
+            _btnRefresh = new UiButton
+            {
+                Kind = UiButtonKind.Secondary,
+                Text = "重新检查",
+                Location = new Point(310, 605),
+                Size = new Size(110, 34),
+                Anchor = AnchorStyles.Bottom | AnchorStyles.Left,
+            };
+            _btnRefresh.Click += (s, e) => StartCheck();
+
+            _btnClose = new UiButton
+            {
+                Kind = UiButtonKind.Secondary,
+                Text = "关闭",
+                Location = new Point(764, 605),
+                Size = new Size(120, 34),
+                Anchor = AnchorStyles.Bottom | AnchorStyles.Right,
+            };
+            _btnClose.Click += (s, e) => Close();
+
+            Controls.AddRange(new Control[]
+            {
+                _lblTitle, _lblSub, card, _lblLogTitle, _log, _lblStatus,
+                _btnInstall, _btnSelectMissing, _btnRefresh, _btnClose,
+            });
+        }
+
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
+            StartCheck();
+        }
+
+        // ============================================================
+        // 检查
+        // ============================================================
+
+        private void StartCheck()
+        {
+            if (_busy) return;
+            SetBusy(true);
+            _lblStatus.Text = "正在检查环境…";
+            _lblStatus.ForeColor = Ui.Muted;
+
+            Thread t = new Thread(() =>
+            {
+                try
+                {
+                    LocatePython();
+                    if (_pyExe == null)
+                    {
+                        ShowNoPython();
+                        return;
+                    }
+                    string script = Path.Combine(TrainerForm.AppRoot, "env_check.py");
+                    if (!File.Exists(script))
+                    {
+                        ShowError("找不到 env_check.py：" + script);
+                        return;
+                    }
+                    string output = RunCapture(_pyExe, _pyPre + " -X utf8 \"" + script + "\"", 180000);
+                    string line = LastJsonLine(output);
+                    if (line == null) { ShowError("检查脚本没有返回结果：\n" + output); return; }
+
+                    var result = _json.Deserialize<Dictionary<string, object>>(line);
+                    Invoke((Action)(() => ShowResult(result)));
+                }
+                catch (Exception ex)
+                {
+                    ShowError(ex.Message);
+                }
+            }) { IsBackground = true };
+            t.Start();
+        }
+
+        private void ShowResult(Dictionary<string, object> result)
+        {
+            _last = result;
+            _list.Items.Clear();
+
+            bool fromVenv = _pyExe != null &&
+                _pyExe.EndsWith(VenvRel, StringComparison.OrdinalIgnoreCase);
+
+            var pkgs = result.ContainsKey("packages") ? TrainerForm.AsList(result["packages"]) : null;
+            int missingRequired = 0, missingOptional = 0;
+
+            if (pkgs != null)
+            {
+                foreach (var o in pkgs)
+                {
+                    var p = o as Dictionary<string, object>;
+                    if (p == null) continue;
+                    bool ok = p.ContainsKey("ok") && p["ok"] is bool && (bool)p["ok"];
+                    bool required = p.ContainsKey("required") && p["required"] is bool && (bool)p["required"];
+
+                    string mark = ok ? "✓ 已安装" : (required ? "✗ 缺失" : "○ 可选缺失");
+                    if (!ok) { if (required) missingRequired++; else missingOptional++; }
+
+                    var item = new ListViewItem(new[]
+                    {
+                        S(p, "dist"),
+                        mark,
+                        ok ? S(p, "version") : "-",
+                        S(p, "recommend"),
+                        S(p, "desc"),
+                    });
+                    item.ForeColor = ok ? Ui.Text : (required ? Ui.Danger : Ui.Muted);
+                    item.Tag = p;
+                    _list.Items.Add(item);
+                    // 必须在加入 ListView 之后再设 Checked，否则状态会错位到相邻行
+                    item.Checked = !ok && required;
+                }
+            }
+
+            string py = S(result, "python");
+            bool hasNv = GpuCount(result) > 0;
+            bool cuda = result.ContainsKey("torch_cuda") && result["torch_cuda"] is bool && (bool)result["torch_cuda"];
+
+            // 清单末尾补两条"非包"信息，让用户看到 Python 与显卡
+            var pyItem = new ListViewItem(new[]
+            {
+                "Python",
+                "✓ 已找到",
+                py,
+                "3.10 ~ 3.12",
+                fromVenv ? "使用 .venv 虚拟环境" : "系统 Python（安装时会自动创建 .venv）",
+            });
+            pyItem.ForeColor = fromVenv ? Ui.Text : Ui.Muted;
+            _list.Items.Add(pyItem);
+
+            _list.Items.Add(new ListViewItem(new[]
+            {
+                "GPU 加速",
+                hasNv ? (cuda ? "✓ 已启用" : "✗ 未启用") : "○ 无独显",
+                "-",
+                hasNv ? "CUDA 12.6" : "-",
+                hasNv ? (cuda ? "已启用 GPU 加速" : "检测到 N 卡，但当前 torch 是 CPU 版（勾选 torch 重装）")
+                      : "未检测到 NVIDIA 显卡，使用 CPU 训练",
+            }));
+
+            SetBusy(false);
+
+            if (missingRequired == 0 && fromVenv)
+            {
+                _lblStatus.Text = missingOptional == 0
+                    ? "环境完整，可以开始训练。"
+                    : "必需组件齐全（可选加速组件 " + missingOptional + " 项未装，不影响训练）。";
+                _lblStatus.ForeColor = Ui.Accent;
+            }
+            else
+            {
+                _lblStatus.Text = "缺少 " + missingRequired + " 项必需组件" +
+                    (fromVenv ? "" : "，且虚拟环境未创建") + "；勾选后点「安装勾选项」。";
+                _lblStatus.ForeColor = Ui.Danger;
+            }
+
+            if (hasNv && !cuda)
+                AppendLog("提示：检测到 NVIDIA 显卡，但当前 PyTorch 是 CPU 版。" +
+                          "勾选 torch 可重装 CUDA 版（约 2.5GB）。");
+
+            UpdateInstallButton();
+        }
+
+        /// <summary>按勾选数量刷新安装按钮文字与可用状态。</summary>
+        private void UpdateInstallButton()
+        {
+            int n = _list.CheckedItems.Count;
+            _btnInstall.Text = n > 0 ? "安装勾选项 (" + n + ")" : "安装勾选项";
+            _btnInstall.Enabled = n > 0 && !_busy;
+        }
+
+        /// <summary>把所有缺失项（含可选）一次性勾上，用户仍可取消其中任意项。</summary>
+        private void SelectMissing()
+        {
+            int n = 0;
+            foreach (ListViewItem it in _list.Items)
+            {
+                var p = it.Tag as Dictionary<string, object>;
+                if (p == null) continue;
+                bool ok = p.ContainsKey("ok") && p["ok"] is bool && (bool)p["ok"];
+                if (!ok) { it.Checked = true; n++; }
+            }
+            AppendLog(n == 0 ? "没有缺失项。" : "已勾选 " + n + " 个待安装组件。");
+            UpdateInstallButton();
+        }
+
+        private void ShowNoPython()
+        {
+            if (IsDisposed) return;
+            Invoke((Action)(() =>
+            {
+                _list.Items.Clear();
+                _list.Items.Add(new ListViewItem(new[]
+                {
+                    "Python", "✗ 缺失", "-", "3.10 ~ 3.12", "未找到 Python，无法继续",
+                }));
+                _lblStatus.Text = "未找到 Python，请先安装 Python 3.10 ~ 3.12。";
+                _lblStatus.ForeColor = Ui.Danger;
+                _btnInstall.Enabled = false;
+                SetBusy(false);
+                AppendLog("未检测到 Python。请到 https://www.python.org/downloads/ 安装 3.10~3.12，");
+                AppendLog("安装时务必勾选 “Add Python to PATH”，装完点「重新检查」。");
+            }));
+        }
+
+        private void ShowError(string msg)
+        {
+            if (IsDisposed) return;
+            Invoke((Action)(() =>
+            {
+                _lblStatus.Text = "检查失败：" + msg;
+                _lblStatus.ForeColor = Ui.Danger;
+                SetBusy(false);
+                AppendLog("检查失败：" + msg);
+            }));
+        }
+
+        // ============================================================
+        // 一键安装
+        // ============================================================
+
+        private void StartInstall()
+        {
+            if (_busy || _pyExe == null) return;
+            SetBusy(true);
+            _log.Clear();
+            _lblStatus.Text = "正在安装，请勿关闭窗口…";
+            _lblStatus.ForeColor = Ui.Muted;
+
+            string py = _pyExe;
+            string pre = _pyPre;
+            string root = TrainerForm.AppRoot;
+            string venvDir = Path.Combine(root, ".venv");
+            string venvPy = Path.Combine(root, VenvRel);
+            bool hasNv = _last != null && GpuCount(_last) > 0;
+            bool cuda = _last != null && _last.ContainsKey("torch_cuda")
+                        && _last["torch_cuda"] is bool && (bool)_last["torch_cuda"];
+
+            // 只装用户勾选的项
+            var tasks = new List<Dictionary<string, object>>();
+            foreach (ListViewItem it in _list.CheckedItems)
+            {
+                var pkg = it.Tag as Dictionary<string, object>;
+                if (pkg != null) tasks.Add(pkg);
+            }
+            if (tasks.Count == 0)
+            {
+                AppendLog("请先勾选要安装的组件。");
+                SetBusy(false);
+                return;
+            }
+
+            Thread t = new Thread(() =>
+            {
+                bool torchDone = false;
+                try
+                {
+                    // 前置：虚拟环境（只有不存在时才建）
+                    if (!File.Exists(venvPy))
+                    {
+                        AppendLog("准备：创建虚拟环境 .venv …");
+                        RunCmd(py, pre + " -m venv \"" + venvDir + "\"");
+                        if (!File.Exists(venvPy)) throw new Exception("虚拟环境创建失败");
+                        AppendLog("虚拟环境创建完成。");
+                        AppendLog("准备：升级 pip …");
+                        RunCmd(venvPy, "-m pip install -U pip");
+                    }
+
+                    int idx = 0;
+                    foreach (var pkg in tasks)
+                    {
+                        idx++;
+                        string module = S(pkg, "module");
+                        string dist = S(pkg, "dist");
+                        string rec = S(pkg, "recommend");
+                        string head = "【" + idx + "/" + tasks.Count + "】";
+
+                        // torch 与 torchvision 必须一起装，且按显卡选 CPU / CUDA
+                        if (module == "torch" || module == "torchvision")
+                        {
+                            if (torchDone)
+                            {
+                                AppendLog(head + dist + " 已随 torch 一并安装，跳过。");
+                                continue;
+                            }
+                            torchDone = true;
+                            if (hasNv && !cuda)
+                            {
+                                AppendLog(head + "torch + torchvision（CUDA 12.6 版，约 2.5GB，耗时较长）…");
+                                RunCmd(venvPy, "-m pip install torch torchvision --index-url https://download.pytorch.org/whl/cu126");
+                            }
+                            else
+                            {
+                                AppendLog(head + "torch + torchvision（CPU 版）…");
+                                RunCmd(venvPy, "-m pip install torch torchvision");
+                            }
+                            continue;
+                        }
+
+                        string spec = S(pkg, "pip_spec");
+                        if (string.IsNullOrEmpty(spec)) spec = dist;
+                        AppendLog(head + dist + "（" + rec + "）…");
+                        RunCmd(venvPy, "-m pip install -U \"" + spec + "\"");
+                    }
+
+                    AppendLog("所选组件安装完成，重新检查…");
+                    _busy = false;
+                    StartCheck();
+                }
+                catch (Exception ex)
+                {
+                    AppendLog("安装中断：" + ex.Message);
+                    Invoke((Action)(() =>
+                    {
+                        _lblStatus.Text = "安装失败：" + ex.Message;
+                        _lblStatus.ForeColor = Ui.Danger;
+                        SetBusy(false);
+                    }));
+                }
+            }) { IsBackground = true };
+            t.Start();
+        }
+
+        private void RunCmd(string exe, string args)
+        {
+            var psi = new ProcessStartInfo(exe, args)
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8,
+                WorkingDirectory = TrainerForm.AppRoot,
+            };
+            var p = new Process { StartInfo = psi };
+            p.OutputDataReceived += (s, e) => { if (!string.IsNullOrEmpty(e.Data)) AppendLog("  " + e.Data); };
+            p.ErrorDataReceived += (s, e) => { if (!string.IsNullOrEmpty(e.Data)) AppendLog("  " + e.Data); };
+            _proc = p;
+            p.Start();
+            p.BeginOutputReadLine();
+            p.BeginErrorReadLine();
+            p.WaitForExit();
+            if (p.ExitCode != 0)
+                throw new Exception(exe + " 退出码 " + p.ExitCode);
+        }
+
+        // ============================================================
+        // 工具
+        // ============================================================
+
+        private void LocatePython()
+        {
+            _pyExe = null;
+            _pyPre = "";
+            string venv = Path.Combine(TrainerForm.AppRoot, VenvRel);
+            if (File.Exists(venv)) { _pyExe = venv; return; }
+
+            var candidates = new[]
+            {
+                new[] { "py", "-3" },
+                new[] { "python", "" },
+                new[] { "python3", "" },
+            };
+            foreach (var c in candidates)
+            {
+                if (CanRun(c[0], c[1]))
+                {
+                    _pyExe = c[0];
+                    _pyPre = c[1];
+                    return;
+                }
+            }
+        }
+
+        private static bool CanRun(string exe, string pre)
+        {
+            try
+            {
+                var psi = new ProcessStartInfo(exe, pre + " -c \"import sys;print(sys.version_info[0])\"")
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                };
+                using (var p = Process.Start(psi))
+                {
+                    string o = p.StandardOutput.ReadToEnd();
+                    p.WaitForExit(6000);
+                    return p.HasExited && p.ExitCode == 0 && o.Trim().StartsWith("3");
+                }
+            }
+            catch { return false; }
+        }
+
+        private static string RunCapture(string exe, string args, int timeoutMs)
+        {
+            var psi = new ProcessStartInfo(exe, args)
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8,
+                WorkingDirectory = TrainerForm.AppRoot,
+            };
+            using (var p = Process.Start(psi))
+            {
+                var sb = new StringBuilder();
+                p.OutputDataReceived += (s, e) => { if (e.Data != null) sb.AppendLine(e.Data); };
+                p.ErrorDataReceived += (s, e) => { };
+                p.BeginOutputReadLine();
+                p.BeginErrorReadLine();
+                if (!p.WaitForExit(timeoutMs))
+                {
+                    try { p.Kill(); } catch { }
+                    throw new Exception("检查超时（" + (timeoutMs / 1000) + " 秒）");
+                }
+                return sb.ToString();
+            }
+        }
+
+        private static string LastJsonLine(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return null;
+            var lines = text.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+            for (int i = lines.Length - 1; i >= 0; i--)
+                if (lines[i].TrimStart().StartsWith("{")) return lines[i];
+            return null;
+        }
+
+        private static int GpuCount(Dictionary<string, object> r)
+        {
+            if (r == null || !r.ContainsKey("gpus")) return 0;
+            var g = TrainerForm.AsList(r["gpus"]);
+            return g == null ? 0 : g.Count;
+        }
+
+        private static string S(Dictionary<string, object> d, string k)
+        {
+            if (d == null || !d.ContainsKey(k) || d[k] == null) return "";
+            return d[k].ToString();
+        }
+
+        private void AppendLog(string s)
+        {
+            if (IsDisposed) return;
+            if (InvokeRequired)
+            {
+                try { BeginInvoke((Action)(() => AppendLog(s))); } catch { }
+                return;
+            }
+            _log.AppendText(s + Environment.NewLine);
+        }
+
+        private void SetBusy(bool busy)
+        {
+            _busy = busy;
+            _btnRefresh.Enabled = !busy;
+            _btnClose.Enabled = !busy;
+            _btnSelectMissing.Enabled = !busy;
+            if (busy) _btnInstall.Enabled = false;
+        }
+
+        private void KillProc()
+        {
+            try
+            {
+                if (_proc != null && !_proc.HasExited) _proc.Kill();
+            }
+            catch { }
+        }
+
+        // ============================================================
+        // 启动时自动检测（供 TrainerForm 调用）
+        // ============================================================
+
+        /// <summary>静默探测：是否缺少必需组件（含"完全没有 Python"）。</summary>
+        public static bool MissingRequired()
+        {
+            try
+            {
+                string root = TrainerForm.AppRoot;
+                string venv = Path.Combine(root, VenvRel);
+                string exe = null, pre = "";
+
+                if (File.Exists(venv)) exe = venv;
+                else
+                {
+                    var cands = new[] { new[] { "py", "-3" }, new[] { "python", "" }, new[] { "python3", "" } };
+                    foreach (var c in cands)
+                        if (CanRun(c[0], c[1])) { exe = c[0]; pre = c[1]; break; }
+                }
+                if (exe == null) return true;
+
+                string script = Path.Combine(root, "env_check.py");
+                if (!File.Exists(script)) return true;
+
+                string output = RunCapture(exe, pre + " -X utf8 \"" + script + "\"", 180000);
+                string line = LastJsonLine(output);
+                if (line == null) return true;
+
+                var r = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(line);
+                var pkgs = r.ContainsKey("packages") ? TrainerForm.AsList(r["packages"]) : null;
+                if (pkgs == null) return true;
+                foreach (var o in pkgs)
+                {
+                    var p = o as Dictionary<string, object>;
+                    if (p == null) continue;
+                    bool ok = p.ContainsKey("ok") && p["ok"] is bool && (bool)p["ok"];
+                    bool req = p.ContainsKey("required") && p["required"] is bool && (bool)p["required"];
+                    if (req && !ok) return true;
+                }
+                // 用系统 Python（还没建 .venv）也算需要引导
+                return !File.Exists(venv);
+            }
+            catch { return true; }
+        }
+    }
+}

@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Text;
 using System.Threading;
 using System.Web.Script.Serialization;
@@ -393,12 +394,18 @@ namespace YoloTrainer
         /// 项目根目录：从 exe 所在目录向上查找包含 train_server.py 的目录。
         /// 这样整个 yolo-poc 目录可以随意搬迁/改名，无需改配置。
         /// </summary>
-        private static string AppRoot
+        internal static string AppRoot
         {
             get
             {
                 if (_appRoot != null) return _appRoot;
-                DirectoryInfo dir = new DirectoryInfo(AppDomain.CurrentDomain.BaseDirectory);
+                // 优先用 exe 实际所在目录（BaseDirectory 在宿主加载场景下可能是宿主目录）
+                string start = null;
+                try { start = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location); }
+                catch { }
+                if (string.IsNullOrEmpty(start)) start = AppDomain.CurrentDomain.BaseDirectory;
+
+                DirectoryInfo dir = new DirectoryInfo(start);
                 for (int i = 0; i < 8 && dir != null; i++, dir = dir.Parent)
                 {
                     if (File.Exists(Path.Combine(dir.FullName, "train_server.py")))
@@ -426,6 +433,22 @@ namespace YoloTrainer
         private static string S(object o) { return o == null ? null : o.ToString(); }
         private static double D(object o) { double v; return double.TryParse(S(o), out v) ? v : 0; }
         private static int I(object o) { return (int)Math.Round(D(o)); }
+
+        /// <summary>
+        /// JavaScriptSerializer 把 JSON 数组反序列化成 object[]，不是 List&lt;object&gt;。
+        /// 统一转成 List，避免 as List&lt;object&gt; 恒为 null。
+        /// </summary>
+        internal static List<object> AsList(object o)
+        {
+            if (o == null) return null;
+            var list = o as List<object>;
+            if (list != null) return list;
+            var arr = o as object[];
+            if (arr != null) return arr.ToList();
+            var ienum = o as System.Collections.IEnumerable;
+            if (ienum != null && !(o is string)) return ienum.Cast<object>().ToList();
+            return null;
+        }
 
         // ============================================================
         // 进度行处理（新增 ready/preset/device 阶段）
@@ -567,7 +590,7 @@ namespace YoloTrainer
 
             List<object> gpus = null;
             object gv;
-            if (hw.TryGetValue("gpus", out gv)) gpus = gv as List<object>;
+            if (hw.TryGetValue("gpus", out gv)) gpus = AsList(gv);
 
             string torch = S(hw.ContainsKey("torch") ? hw["torch"] : "?");
 
@@ -596,7 +619,7 @@ namespace YoloTrainer
             if (cuda)
             {
                 object gv;
-                var gpus = (hw != null && hw.TryGetValue("gpus", out gv)) ? gv as List<object> : null;
+                var gpus = (hw != null && hw.TryGetValue("gpus", out gv)) ? AsList(gv) : null;
                 if (gpus != null)
                     for (int i = 0; i < gpus.Count; i++)
                     {
@@ -752,6 +775,32 @@ namespace YoloTrainer
             if (!EnsureProc()) return;
             AppendLog("正在检测设备（CUDA / 显卡 / 显存）…");
             Send(new Dictionary<string, object> { { "cmd", "probe" } });
+        }
+
+        private void btnEnv_Click(object sender, EventArgs e)
+        {
+            using (var f = new EnvForm())
+                f.ShowDialog(this);
+        }
+
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
+            // 后台静默体检：缺环境才弹窗引导（新电脑第一次打开的主要入口）
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try
+                {
+                    if (!EnvForm.MissingRequired()) return;
+                    BeginInvoke((Action)(() =>
+                    {
+                        if (IsDisposed) return;
+                        using (var f = new EnvForm())
+                            f.ShowDialog(this);
+                    }));
+                }
+                catch { }
+            });
         }
 
         private void RequestPreset()
