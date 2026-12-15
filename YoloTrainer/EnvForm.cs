@@ -27,6 +27,7 @@ namespace YoloTrainer
         private Label _lblElapsed;
         private System.Windows.Forms.Timer _timer;
         private DateTime _busyStart;
+        private int _spin;
 
         private string _pyExe;              // 用于检查/安装的解释器
         private string _pyPre = "";         // py launcher 需要 "-3"
@@ -136,19 +137,21 @@ namespace YoloTrainer
             _bar = new ProgressBar
             {
                 Style = ProgressBarStyle.Marquee,
-                MarqueeAnimationSpeed = 28,
-                Location = new Point(16, 556),
-                Size = new Size(868, 8),
+                MarqueeAnimationSpeed = 24,
+                Location = new Point(16, 554),
+                Size = new Size(868, 14),
                 Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
                 Visible = false,
             };
 
-            _timer = new System.Windows.Forms.Timer { Interval = 1000 };
+            _timer = new System.Windows.Forms.Timer { Interval = 250 };
             _timer.Tick += (s, e) =>
             {
                 if (!_busy) return;
                 TimeSpan ts = DateTime.Now - _busyStart;
-                _lblElapsed.Text = string.Format("已用时 {0:00}:{1:00}", (int)ts.TotalMinutes, ts.Seconds);
+                string[] spin = { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" };
+                _lblElapsed.Text = spin[_spin++ % spin.Length] +
+                    string.Format(" 已用时 {0:00}:{1:00}", (int)ts.TotalMinutes, ts.Seconds);
             };
 
             _lblStatus = new Label
