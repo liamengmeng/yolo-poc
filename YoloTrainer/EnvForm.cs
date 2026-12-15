@@ -584,16 +584,31 @@ namespace YoloTrainer
                             // 也可能是 cu116 这类不含新架构的旧版本（40 系需 cu118+）
                             if (hasNv)
                             {
-                                string whl = TryDownloadTorch(venvPy);
+                                string tag = GetPyTag(venvPy);
+                                string lTorch = FindLocalWheel("torch", tag);
+                                string lTv = FindLocalWheel("torchvision", tag);
+                                string whl = lTorch;
+
+                                if (lTorch != null)
+                                {
+                                    AppendLog(head + "发现已下载的 torch：" + Path.GetFileName(lTorch));
+                                    AppendLog("  直接用本地文件安装（跳过下载）…");
+                                }
+                                else whl = TryDownloadTorch(venvPy);
+
                                 if (whl != null)
                                 {
-                                    AppendLog("  安装已下载的 torch 包（本地安装，无需再联网）…");
                                     RunCmd(venvPy, "-m pip install \"" + whl + "\" -i " + MirrorPyPI);
-                                    try { File.Delete(whl); } catch { }
+                                    if (lTorch == null) { try { File.Delete(whl); } catch { } }
 
                                     AppendLog("  安装 torchvision…");
-                                    try { RunCmd(venvPy, "-m pip install \"torchvision==0.23.0+cu126\" -f " + MirrorTorch); }
-                                    catch { RunCmd(venvPy, "-m pip install torchvision -i " + MirrorPyPI); }
+                                    if (lTv != null)
+                                        RunCmd(venvPy, "-m pip install \"" + lTv + "\"");
+                                    else
+                                    {
+                                        try { RunCmd(venvPy, "-m pip install \"torchvision==0.23.0+cu126\" -f " + MirrorTorch); }
+                                        catch { RunCmd(venvPy, "-m pip install torchvision -i " + MirrorPyPI); }
+                                    }
                                 }
                                 else
                                 {
@@ -621,6 +636,13 @@ namespace YoloTrainer
                         string spec = S(pkg, "pip_spec");
                         if (string.IsNullOrEmpty(spec)) spec = dist;
                         AppendLog(head + dist + "（" + rec + "）…");
+                        string lw = FindLocalWheel(dist, null);
+                        if (lw != null)
+                        {
+                            AppendLog("  发现已下载：" + Path.GetFileName(lw) + "，用本地文件安装…");
+                            try { RunCmd(venvPy, "-m pip install \"" + lw + "\""); continue; }
+                            catch { AppendLog("  本地安装失败，改为联网安装…"); }
+                        }
                         try
                         {
                             RunCmd(venvPy, "-m pip install -U \"" + spec + "\" -i " + MirrorPyPI);
@@ -719,24 +741,58 @@ namespace YoloTrainer
             });
         }
 
+        /// <summary>取当前解释器的 wheel 标签，如 cp39 / cp311。</summary>
+        private string GetPyTag(string venvPy)
+        {
+            try
+            {
+                string o = RunCapture(venvPy,
+                    "-c \"import sys;print('cp%d%d' % (sys.version_info[0], sys.version_info[1]))\"",
+                    30000);
+                string t = (o ?? "").Trim();
+                if (t.StartsWith("cp")) return t;
+            }
+            catch { }
+            return "cp39";
+        }
+
+        /// <summary>
+        /// 在常见目录里找用户用浏览器下载好的 wheel，找到就不必再联网下载。
+        /// </summary>
+        private static string FindLocalWheel(string dist, string tag)
+        {
+            string[] dirs =
+            {
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads"),
+                Path.Combine(TrainerForm.AppRoot, "wheels"),
+                TrainerForm.AppRoot,
+            };
+            foreach (var d in dirs)
+            {
+                try
+                {
+                    if (!Directory.Exists(d)) continue;
+                    foreach (var f in Directory.GetFiles(d, dist + "-*.whl"))
+                    {
+                        string name = Path.GetFileName(f);
+                        if (tag != null && !name.Contains(tag) && !name.Contains("none-any")) continue;
+                        return f;
+                    }
+                }
+                catch { }
+            }
+            return null;
+        }
+
         /// <summary>直接下载 torch wheel（带进度）；返回本地路径，失败返回 null。</summary>
         private string TryDownloadTorch(string venvPy)
         {
             try
             {
-                string tag = "cp39";
-                try
-                {
-                    string o = RunCapture(venvPy,
-                        "-c \"import sys;print('cp%d%d' % (sys.version_info[0], sys.version_info[1]))\"",
-                        30000);
-                    string t = (o ?? "").Trim();
-                    if (t.StartsWith("cp")) tag = t;
-                }
-                catch { }
+                string tag = GetPyTag(venvPy);
+                string dest = Path.Combine(Path.GetTempPath(), "torch-" + tag + "-cu126.whl");
 
                 string url = MirrorTorch + "torch-2.8.0%2Bcu126-" + tag + "-" + tag + "-win_amd64.whl";
-                string dest = Path.Combine(Path.GetTempPath(), "torch-" + tag + "-cu126.whl");
 
                 AppendLog("  从阿里云镜像下载 torch（" + tag + "），下方显示实时进度与速度…");
                 if (!DownloadWithProgress(url, dest, "torch"))
