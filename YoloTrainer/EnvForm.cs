@@ -4,7 +4,6 @@ using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Linq;
-using System.Net;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -47,7 +46,8 @@ namespace YoloTrainer
         // 国内镜像：官方源实测常只有 0.2 Mbps，2.8GB 的 torch 要下几十小时
         private const string MirrorTorch = "https://mirrors.aliyun.com/pytorch-wheels/cu126/";
         private const string MirrorPyPI = "https://mirrors.aliyun.com/pypi/simple/";
-        private const string OfficialTorch = "https://download.pytorch.org/whl/cu126";
+        // 国内网络下官方源（download.pytorch.org / pypi.org）慢且常超时，
+        // 所有联网获取一律走上面两个国内镜像，不再保留"回退官方源"的分支。
 
         public EnvForm()
         {
@@ -538,20 +538,10 @@ namespace YoloTrainer
             SetStatus("正在查 " + dist + " 该下哪个文件…");
             AppendLog("正在从镜像解析 " + dist + " 适配当前 Python 的 wheel 直链…");
 
-            string py = venvPy, sc = script, d = dist;
+            string d = dist;
             Task.Run(() =>
             {
-                string direct = null;
-                try
-                {
-                    string o = RunCaptureStream(py, "\"" + sc + "\" --wheel-url " + d, 300000);
-                    foreach (var line in (o ?? "").Split('\n'))
-                    {
-                        string t = line.Trim();
-                        if (t.StartsWith("http", StringComparison.OrdinalIgnoreCase)) direct = t;
-                    }
-                }
-                catch (Exception ex) { AppendLog("解析失败：" + ex.Message); }
+                string direct = ResolveWheelUrl(d);
 
                 UiInvoke(() =>
                 {
@@ -638,11 +628,30 @@ namespace YoloTrainer
         // 一键安装
         // ============================================================
 
+        /// <summary>文件名是否为合法 wheel：至少 "名称-版本-py-abl-plat.whl" 五段，
+        /// 且不含空格括号（浏览器重复下载会生成 "xxx (1).whl"）。</summary>
+        private static bool IsValidWheel(string path)
+        {
+            var n = Path.GetFileName(path);
+            if (!n.EndsWith(".whl", StringComparison.OrdinalIgnoreCase)) return false;
+            if (n.IndexOfAny(new[] { ' ', '(', ')' }) >= 0) return false;
+            int dashes = 0;
+            foreach (var c in n) if (c == '-') dashes++;
+            return dashes >= 4;
+        }
+
         /// <summary>只安装拖入的 wheel 文件：--no-index 完全不联网。</summary>
         private void InstallDropped()
         {
             if (_busy) return;
             var files = _droppedWheels.Where(File.Exists).ToList();
+            // 浏览器重复下载会生成 "xxx (1).whl"，pip 解析不了会把整批一起判失败，
+            // 所以必须在传给 pip 之前剔掉，不能等它报错。
+            var bad = files.Where(f => !IsValidWheel(f)).ToList();
+            files = files.Where(IsValidWheel).ToList();
+            foreach (var f in bad)
+                AppendLog("已忽略非法文件名：" + Path.GetFileName(f)
+                          + "（浏览器重复下载产生的副本，删掉或重命名成不带空格括号的名字）");
             if (files.Count == 0)
             {
                 AppendLog("还没有拖入任何 .whl 文件，请从浏览器下载后拖进上面的虚线框。");
@@ -677,7 +686,7 @@ namespace YoloTrainer
                 catch (Exception ex)
                 {
                     AppendLog("安装失败：" + ex.Message);
-                    AppendLog("这是离线安装：清单里 35 个包缺一个都装不上（--no-index 不联网）。");
+                    AppendLog("这是离线安装：清单里的包缺一个都装不上（--no-index 不联网）。");
                     AppendLog("点「下载清单」看还剩哪些是红色的「未下载」，补齐后重新拖入。");
                 }
                 UiInvoke(() => { SetBusy(false); StartCheck(); });
@@ -782,8 +791,9 @@ namespace YoloTrainer
                         if (!File.Exists(venvPy)) throw new Exception("虚拟环境创建失败");
                         AppendLog("虚拟环境创建完成。");
                         AppendLog("准备：升级 pip …");
+                        // 只走国内镜像；失败就跳过，绝不回退到官方源
                         try { RunCmd(venvPy, "-m pip install -U pip -i " + MirrorPyPI); }
-                        catch { RunCmd(venvPy, "-m pip install -U pip"); }
+                        catch { AppendLog("  pip 升级失败，跳过（不影响后续安装）。"); }
                     }
 
                     int idx = 0;
@@ -806,76 +816,72 @@ namespace YoloTrainer
                             torchDone = true;
                             // 只要机器有 N 卡就装 CUDA 版：即使当前 is_available()==true，
                             // 也可能是 cu116 这类不含新架构的旧版本（40 系需 cu118+）
+                            string tag = GetPyTag(venvPy);
+                            string lTorch = FindWheel("torch", tag);
+                            string lTv = FindWheel("torchvision", tag);
+
                             if (hasNv)
                             {
-                                string tag = GetPyTag(venvPy);
-                                string lTorch = FindWheel("torch", tag);
-                                string lTv = FindWheel("torchvision", tag);
-                                string whl = lTorch;
-
-                                if (lTorch != null)
+                                if (lTorch == null)
                                 {
-                                    AppendLog(head + "发现已下载的 torch：" + Path.GetFileName(lTorch));
-                                    AppendLog("  直接用本地文件安装（跳过下载）…");
+                                    // 内置 HTTP 下载器在公司网络下比浏览器慢一个量级，一律交给浏览器
+                                    AppendLog(head + "本地没有 torch，改用浏览器从国内镜像下载…");
+                                    OpenUrl(TorchWheelUrl("torch", tag), "torch");
+                                    AppendLog("  下载完成后把 .whl 拖进本窗口，再点一次安装即可（安装不联网）。");
+                                    continue;
                                 }
-                                else whl = TryDownloadTorch(venvPy);
+                                AppendLog(head + "发现已下载的 torch：" + Path.GetFileName(lTorch));
+                                AppendLog("  直接用本地文件安装（不联网）…");
+                                RunCmd(venvPy, "-m pip install \"" + lTorch + "\"");
 
-                                if (whl != null)
+                                if (lTv != null)
                                 {
-                                    RunCmd(venvPy, "-m pip install \"" + whl + "\" -i " + MirrorPyPI);
-                                    if (lTorch == null) { try { File.Delete(whl); } catch { } }
-
                                     AppendLog("  安装 torchvision…");
-                                    if (lTv != null)
-                                        RunCmd(venvPy, "-m pip install \"" + lTv + "\"");
-                                    else
-                                    {
-                                        try { RunCmd(venvPy, "-m pip install \"torchvision==0.23.0+cu126\" -f " + MirrorTorch); }
-                                        catch { RunCmd(venvPy, "-m pip install torchvision -i " + MirrorPyPI); }
-                                    }
+                                    RunCmd(venvPy, "-m pip install \"" + lTv + "\"");
                                 }
                                 else
                                 {
-                                    AppendLog("  改用 pip 走镜像安装（无法显示实时进度）…");
-                                    try
-                                    {
-                                        RunCmd(venvPy,
-                                            "-m pip install \"torch==2.8.0+cu126\" \"torchvision==0.23.0+cu126\" -f " + MirrorTorch);
-                                    }
-                                    catch (Exception mxe)
-                                    {
-                                        AppendLog("  镜像不可用（" + mxe.Message + "），回退官方源重试…");
-                                        RunCmd(venvPy, "-m pip install torch torchvision --index-url " + OfficialTorch);
-                                    }
+                                    AppendLog("  本地没有 torchvision，改用浏览器从国内镜像下载…");
+                                    OpenUrl(TorchWheelUrl("torchvision", tag), "torchvision");
+                                    AppendLog("  下载完成后把 .whl 拖进本窗口，再点一次安装即可。");
                                 }
                             }
                             else
                             {
+                                // CPU 版没有 cu126 直链，从阿里云 PyPI 解析适配当前 Python 的 wheel
                                 AppendLog(head + "torch + torchvision（CPU 版）…");
-                                RunCmd(venvPy, "-m pip install torch torchvision -i " + MirrorPyPI);
+                                if (lTorch == null)
+                                {
+                                    AppendLog("  本地没有 torch，改用浏览器从国内镜像下载…");
+                                    OpenUrl(ResolveWheelUrl("torch") ?? MirrorPyPI + "torch/", "torch");
+                                    AppendLog("  下载完成后把 .whl 拖进本窗口，再点一次安装即可。");
+                                    continue;
+                                }
+                                RunCmd(venvPy, "-m pip install \"" + lTorch + "\"");
+                                if (lTv != null) RunCmd(venvPy, "-m pip install \"" + lTv + "\"");
+                                else
+                                {
+                                    AppendLog("  本地没有 torchvision，改用浏览器从国内镜像下载…");
+                                    OpenUrl(ResolveWheelUrl("torchvision") ?? MirrorPyPI + "torchvision/", "torchvision");
+                                    AppendLog("  下载完成后把 .whl 拖进本窗口，再点一次安装即可。");
+                                }
                             }
                             continue;
                         }
 
-                        string spec = S(pkg, "pip_spec");
-                        if (string.IsNullOrEmpty(spec)) spec = dist;
                         AppendLog(head + dist + "（" + rec + "）…");
                         string lw = FindWheel(dist, null);
                         if (lw != null)
                         {
-                            AppendLog("  发现已下载：" + Path.GetFileName(lw) + "，用本地文件安装…");
+                            AppendLog("  发现已下载：" + Path.GetFileName(lw) + "，用本地文件安装（不联网）…");
                             try { RunCmd(venvPy, "-m pip install \"" + lw + "\""); continue; }
-                            catch { AppendLog("  本地安装失败，改为联网安装…"); }
+                            catch { AppendLog("  本地安装失败，改为用浏览器重新下载…"); }
                         }
-                        try
-                        {
-                            RunCmd(venvPy, "-m pip install -U \"" + spec + "\" -i " + MirrorPyPI);
-                        }
-                        catch
-                        {
-                            AppendLog("  镜像不可用，改用默认源重试…");
-                            RunCmd(venvPy, "-m pip install -U \"" + spec + "\"");
-                        }
+                        // 没有本地安装包就交给浏览器：pip 联网在公司网络下慢且没有进度，
+                        // 而且必须锁死在国内镜像，不再回退官方源。
+                        AppendLog("  本地没有安装包，改用浏览器从国内镜像下载…");
+                        OpenUrl(ResolveWheelUrl(dist) ?? MirrorPyPI + dist + "/", dist);
+                        AppendLog("  下载完成后把 .whl 拖进本窗口，再点一次安装即可。");
                     }
 
                     if (_closing) return;
@@ -897,72 +903,6 @@ namespace YoloTrainer
                 }
             }) { IsBackground = true };
             t.Start();
-        }
-
-        /// <summary>
-        /// 自己下载文件并实时回报进度与速度。
-        /// pip 在被程序调用时会关闭进度输出，只有自己下载才能显示。
-        /// </summary>
-        private bool DownloadWithProgress(string url, string dest, string label)
-        {
-            var req = (HttpWebRequest)WebRequest.Create(url);
-            req.Timeout = 30000;
-            req.ReadWriteTimeout = 60000;
-            req.UserAgent = "YoloTrainer/1.0";
-
-            using (var resp = (HttpWebResponse)req.GetResponse())
-            {
-                long total = resp.ContentLength;
-                var sw = Stopwatch.StartNew();
-                long done = 0, lastMs = 0;
-
-                using (var input = resp.GetResponseStream())
-                using (var fs = new FileStream(dest, FileMode.Create, FileAccess.Write, FileShare.None, 262144))
-                {
-                    byte[] buf = new byte[262144];
-                    int n;
-                    while ((n = input.Read(buf, 0, buf.Length)) > 0)
-                    {
-                        if (_closing)
-                        {
-                            fs.Close();
-                            try { File.Delete(dest); } catch { }
-                            return false;
-                        }
-                        fs.Write(buf, 0, n);
-                        done += n;
-
-                        long ms = sw.ElapsedMilliseconds;
-                        if (ms - lastMs >= 300)
-                        {
-                            lastMs = ms;
-                            double speed = done / 1048576.0 / Math.Max(0.001, sw.Elapsed.TotalSeconds);
-                            ShowDownloadProgress(label, done, total, speed);
-                        }
-                    }
-                }
-                ShowDownloadProgress(label, Math.Max(total, done), Math.Max(total, done), 0);
-            }
-            return true;
-        }
-
-        private void ShowDownloadProgress(string label, long done, long total, double mbps)
-        {
-            double dmb = done / 1048576.0;
-            double tmb = total / 1048576.0;
-            double pct = total > 0 ? done * 100.0 / total : 0;
-            UiInvoke(() =>
-            {
-                if (total > 0)
-                {
-                    _bar.Style = ProgressBarStyle.Continuous;
-                    _bar.Value = (int)Math.Max(0, Math.Min(100, pct));
-                }
-                TimeSpan ts = DateTime.Now - _busyStart;
-                _lblStatus.Text = string.Format("{0}：{1:N0} / {2:N0} MB（{3:N1}%）", label, dmb, tmb, pct);
-                _lblElapsed.Text = string.Format("{0:N1} MB/s · 已用时 {1:00}:{2:00}",
-                    mbps, (int)ts.TotalMinutes, ts.Seconds);
-            });
         }
 
         /// <summary>取当前解释器的 wheel 标签，如 cp39 / cp311。</summary>
@@ -1066,29 +1006,33 @@ namespace YoloTrainer
             return FindLocalWheel(dist, tag);
         }
 
-        /// <summary>直接下载 torch wheel（带进度）；返回本地路径，失败返回 null。</summary>
-        private string TryDownloadTorch(string venvPy)
+        /// <summary>torch / torchvision 在阿里云 pytorch 镜像上的固定直链（国内源，交给浏览器下载）。</summary>
+        private static string TorchWheelUrl(string pkg, string tag)
         {
+            string ver = pkg == "torch" ? "2.8.0" : "0.23.0";
+            return MirrorTorch + pkg + "-" + ver + "%2Bcu126-" + tag + "-" + tag + "-win_amd64.whl";
+        }
+
+        /// <summary>问 env_check.py 拿某个包适配当前 Python 的国内镜像 wheel 直链；失败返回 null。</summary>
+        private string ResolveWheelUrl(string dist)
+        {
+            string venvPy = Path.Combine(TrainerForm.AppRoot, VenvRel);
+            string script = Path.Combine(TrainerForm.AppRoot, "env_check.py");
+            if (!File.Exists(venvPy) || !File.Exists(script)) return null;
             try
             {
-                string tag = GetPyTag(venvPy);
-                string dest = Path.Combine(Path.GetTempPath(), "torch-" + tag + "-cu126.whl");
-
-                string url = MirrorTorch + "torch-2.8.0%2Bcu126-" + tag + "-" + tag + "-win_amd64.whl";
-
-                AppendLog("  从阿里云镜像下载 torch（" + tag + "），下方显示实时进度与速度…");
-                if (!DownloadWithProgress(url, dest, "torch"))
+                string o = RunCaptureStream(venvPy, "\"" + script + "\" --wheel-url " + dist, 300000);
+                string direct = null;
+                foreach (var line in (o ?? "").Split('\n'))
                 {
-                    AppendLog("  下载被中断。");
-                    return null;
+                    string t = line.Trim();
+                    if (t.StartsWith("http", StringComparison.OrdinalIgnoreCase)) direct = t;
                 }
-                var fi = new FileInfo(dest);
-                AppendLog(string.Format("  下载完成：{0:N0} MB", fi.Length / 1048576.0));
-                return dest;
+                return direct;
             }
             catch (Exception ex)
             {
-                AppendLog("  直接下载失败：" + ex.Message);
+                AppendLog("  解析 " + dist + " 直链失败：" + ex.Message);
                 return null;
             }
         }

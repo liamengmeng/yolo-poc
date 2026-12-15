@@ -38,19 +38,6 @@ DOWNLOAD_URL = {
     "onnxruntime": "https://mirrors.aliyun.com/pypi/simple/onnxruntime/",
 }
 
-# 安装时传给 pip 的规格；None 表示特殊处理（如 torch 要按显卡选 index-url）
-PIP_SPEC = {
-    "torch": None,
-    "torchvision": None,
-    "ultralytics": "ultralytics>=8.4",
-    "cv2": "opencv-python",
-    "numpy": "numpy>=1.24",
-    "PIL": "pillow",
-    "openvino": "openvino",
-    "onnxruntime": "onnxruntime",
-}
-
-
 MIRROR_PYPI = "https://mirrors.aliyun.com/pypi/simple/"
 MIRROR_TORCH = "https://mirror.sjtu.edu.cn/pytorch-wheels/cu126/"
 
@@ -79,6 +66,9 @@ DOWNLOAD_PLAN = [
     ("pyparsing",           "matplotlib 依赖"),
     ("python-dateutil",     "matplotlib 依赖"),
     ("six",                 "python-dateutil 依赖"),
+    ("tzdata",              "python-dateutil 依赖：Windows 时区数据"),
+    ("importlib-resources", "matplotlib 依赖（仅 Python < 3.10 需要）"),
+    ("zipp",                "importlib-resources 依赖（仅 Python < 3.10 需要）"),
     ("scipy",               "ultralytics 依赖：科学计算"),
     ("pyyaml",              "ultralytics 依赖：配置读写"),
     ("requests",            "ultralytics 依赖：网络请求"),
@@ -90,10 +80,29 @@ DOWNLOAD_PLAN = [
     ("colorama",            "tqdm 依赖：Windows 彩色输出"),
     ("psutil",              "ultralytics 依赖：系统信息"),
     ("py-cpuinfo",          "ultralytics 依赖：CPU 信息"),
+    ("polars",              "ultralytics 依赖：表格数据"),
+    ("polars-runtime-32",   "polars 运行时（版本必须与 polars 完全一致）"),
+    ("nvidia-ml-py",        "ultralytics 依赖：GPU 状态监控"),
     ("opencv-python",       "OpenCV 图像处理"),
     ("numpy",               "数值计算（torch / opencv 依赖）"),
     ("pillow",              "图像读写"),
 ]
+
+# 版本约束：「取最新」会撞上游的 Requires-Dist，这里按 PEP 440 写死。
+# 不写就默认取当前 Python 能装的最新版。
+VERSION_SPEC = {
+    # sympy 1.14 要求 mpmath>=1.1.0,<1.4，取 1.4.1 会直接 ResolutionImpossible
+    "mpmath": "<1.4",
+    # ultralytics 明确排除 opencv-python 4.13.0.90
+    "opencv-python": "!=4.13.0.90",
+}
+
+# 条件依赖：上游 Requires-Dist 里带 marker 的包，条件不成立就不该出现在清单里。
+# 只支持 python_version 与整数版本的比较（matplotlib / importlib-resources 用的就是这种）。
+NEEDS_WHEN = {
+    "importlib-resources": "python_version < 3.10",
+    "zipp": "python_version < 3.10",
+}
 
 _HTML = """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <title>YOLO Trainer 离线安装包清单</title>
@@ -130,8 +139,8 @@ torch 又依赖 sympy、networkx、jinja2 等，所以选 2 个会带出一整�
   <button class="f on" data-f="all">全部 {{COUNT}}</button>
   <button class="f" data-f="missing">只看未下载 {{TODO}}</button>
 </p>
-<p><button id="all">一键下载全部 {{COUNT}} 个</button>
-<span style="color:#5b6b82;margin-left:14px">浏览器会询问「是否允许本站下载多个文件」，选<b>允许</b>。</span></p>
+<p><button id="all" data-todo="{{TODO}}">一键下载未下载的 {{TODO}} 个</button>
+<span style="color:#5b6b82;margin-left:14px">只下还缺的，已下载的不会重复请求；浏览器会询问「是否允许本站下载多个文件」，选<b>允许</b>。</span></p>
 <div class="tip">
 「状态」列是程序扫你电脑上的下载目录算出来的，不是猜的；下完再点一次「下载清单」就会变成 ✓。<br>
 全部变成 ✓ 后，把文件全选拖进训练工具的「环境检查」窗口虚线框，再点 <b>安装拖入文件</b>（纯本地安装，不联网）。
@@ -141,16 +150,26 @@ torch 又依赖 sympy、networkx、jinja2 等，所以选 2 个会带出一整�
 {{ROWS}}
 </table>
 <script>
-document.getElementById("all").onclick = function () {
-  var btn = this, as = [].slice.call(document.querySelectorAll("a.dl")), i = 0;
-  btn.disabled = true;
-  (function next() {
-    if (i >= as.length) { btn.textContent = "已全部发起下载"; return; }
-    btn.textContent = "正在发起下载 " + (i + 1) + " / " + as.length + " …";
-    as[i++].click();
-    setTimeout(next, 1200);
-  })();
-};
+(function () {
+  var btn = document.getElementById("all");
+  var todo = parseInt(btn.getAttribute("data-todo"), 10) || 0;
+  if (todo <= 0) {
+    btn.disabled = true;
+    btn.textContent = "已全部下载，无需下载";
+    return;
+  }
+  btn.onclick = function () {
+    // 只挑状态还是「未下载」的行：已下载的不再重复请求
+    var as = [].slice.call(document.querySelectorAll('tr[data-done="0"] a.dl')), i = 0;
+    btn.disabled = true;
+    (function next() {
+      if (i >= as.length) { btn.textContent = "已全部发起下载"; return; }
+      btn.textContent = "正在发起下载 " + (i + 1) + " / " + as.length + " …";
+      as[i++].click();
+      setTimeout(next, 1200);
+    })();
+  };
+})();
 [].slice.call(document.querySelectorAll("button.f")).forEach(function (b) {
   b.onclick = function () {
     var mode = b.getAttribute("data-f");
@@ -207,6 +226,52 @@ def _py_ok(requires):
         return True
 
 
+def _need_now(cond):
+    """NEEDS_WHEN 的条件求值，例如 python_version < 3.10。只支持 python_version 比较。"""
+    if not cond:
+        return True
+    import re
+    m = re.match(r"python_version\s*(<=|>=|==|<|>)\s*(\d+)\.(\d+)", cond)
+    if not m:
+        return True
+    cur = sys.version_info[:2]
+    want = (int(m.group(2)), int(m.group(3)))
+    return {"<": cur < want, ">": cur > want, "<=": cur <= want,
+            ">=": cur >= want, "==": cur == want}[m.group(1)]
+
+
+def _spec_ok(ver, spec):
+    """版本是否满足 VERSION_SPEC / 固定 pin，例如 '<1.4' 或 '==1.36.1'。"""
+    if not spec:
+        return True
+    import re
+    try:
+        from pip._vendor.packaging.specifiers import SpecifierSet
+        from pip._vendor.packaging.version import Version
+        return Version(ver) in SpecifierSet(spec)
+    except Exception:
+        # 没有 pip 时的极简回退：只认 '< x' / '<= x' / '== x' / '!= x'
+        for part in spec.split(","):
+            m = re.match(r"(<=|>=|==|!=|<|>)\s*(\d+(?:\.\d+)*)", part.strip())
+            if not m:
+                continue
+            op, want = m.group(1), _ver_key(m.group(2))
+            got = _ver_key(ver)
+            ok = {"<": got < want, ">": got > want, "<=": got <= want,
+                  ">=" : got >= want, "==": got == want, "!=": got != want}[op]
+            if not ok:
+                return False
+        return True
+
+
+def _pick(links, spec=None):
+    """在 [(版本, 文件名, 直链)] 里挑满足版本约束的最新版；没有满足的返回 None。"""
+    cand = [x for x in links if _spec_ok(x[0], spec)]
+    if not cand:
+        return None
+    return max(cand, key=lambda x: _ver_key(x[0]))
+
+
 def _page_links(name):
     """抓镜像的包页面，返回 [(版本, 文件名, 直链)]。"""
     import gzip
@@ -246,6 +311,14 @@ def _page_links(name):
             continue
         out.append((ver, text, urljoin(page, href.split("#")[0])))
     return out
+
+
+def _valid_wheel(name):
+    """文件名是不是合法 wheel：浏览器重复下载会生成 "xxx (1).whl"，pip 直接报
+    not a supported wheel on this platform，扫到它必须当不存在处理。"""
+    if not name.lower().endswith(".whl") or any(c in name for c in " ()"):
+        return False
+    return name[:-4].count("-") >= 4
 
 
 def _scan_local_wheels(extra_dirs):
@@ -289,7 +362,7 @@ def _scan_local_wheels(extra_dirs):
         except Exception:
             continue
         for n in names:
-            if not n.lower().endswith(".whl"):
+            if not _valid_wheel(n):
                 continue
             key = n.split("-")[0].lower().replace("_", "-")
             idx.setdefault(key, []).append((n, os.path.join(d, n)))
@@ -305,7 +378,8 @@ def gen_download_list(extra_dirs=None):
 
     # torch / torchvision：pip 解析会拖 2.8GB 包体，直接用固定 CUDA 直链
     fixed = {"torch": "2.8.0+cu126", "torchvision": "0.23.0+cu126"}
-    need = [n for n, _ in DOWNLOAD_PLAN if n not in fixed]
+    need = [n for n, _ in DOWNLOAD_PLAN
+            if n not in fixed and _need_now(NEEDS_WHEN.get(n))]
 
     print("正在并行读取镜像上 %d 个包的可用版本…" % len(need))
     pages = {}
@@ -321,10 +395,16 @@ def gen_download_list(extra_dirs=None):
 
     # items: (包名, 版本, 直链, 说明, 期望文件名)
     items = []
+    picked = {}
     for name, desc in DOWNLOAD_PLAN:
+        if not _need_now(NEEDS_WHEN.get(name)):
+            print("[跳过] %s：当前 Python %d.%d 不需要" %
+                  (name, sys.version_info[0], sys.version_info[1]))
+            continue
         if name in fixed:
             url = DOWNLOAD_URL[name]
             items.append((name, fixed[name], url, desc, unquote(url.rsplit("/", 1)[-1])))
+            picked[name] = fixed[name]
             print("[%d] %s %s（固定直链）" % (len(items), name, fixed[name]))
             continue
         links = pages.get(name)
@@ -337,7 +417,17 @@ def gen_download_list(extra_dirs=None):
             print("[跳过] %s 没有适配 Python %d.%d 的 wheel" %
                   (name, sys.version_info[0], sys.version_info[1]))
             continue
-        ver, fn, url = max(links, key=lambda x: _ver_key(x[0]))
+        # polars 把运行时拆成了独立包且要求 == 同版本，必须跟着已选的 polars 走
+        spec = VERSION_SPEC.get(name)
+        if name == "polars-runtime-32" and "polars" in picked:
+            spec = "==" + picked["polars"]
+        hit = _pick(links, spec)
+        if hit is None:
+            print("[跳过] %s 没有满足「%s」的 wheel（最新版是 %s）" %
+                  (name, spec, max(links, key=lambda x: _ver_key(x[0]))[0]))
+            continue
+        ver, fn, url = hit
+        picked[name] = ver
         items.append((name, ver, url, desc, fn))
         print("[%d] %s %s" % (len(items), name, ver))
 
@@ -450,7 +540,6 @@ def main():
         p["desc"] = desc
         p["required"] = required
         p["recommend"] = recommend
-        p["pip_spec"] = PIP_SPEC.get(module)
         p["download_url"] = DOWNLOAD_URL.get(module, "")
         result["packages"].append(p)
 
