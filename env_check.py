@@ -51,6 +51,254 @@ PIP_SPEC = {
 }
 
 
+MIRROR_PYPI = "https://mirrors.aliyun.com/pypi/simple/"
+MIRROR_TORCH = "https://mirror.sjtu.edu.cn/pytorch-wheels/cu126/"
+
+# 完整依赖闭包：只写包名，具体版本由脚本按当前 Python 的 wheel 标签自动挑最新的。
+# 为什么不交给 pip 自己解析：阿里云镜像不提供 PEP 658 元数据，pip 为了读依赖信息
+# 会把 2.8GB 的 torch 整个下载下来，实测 15 分钟都出不来结果。
+DOWNLOAD_PLAN = [
+    ("torch",              "训练核心（CUDA 12.6 版，用固定直链下载）"),
+    ("torchvision",        "Torch 视觉库（CUDA 12.6 版，用固定直链下载）"),
+    ("filelock",           "torch 依赖：文件锁"),
+    ("typing-extensions",  "torch 依赖：类型标注"),
+    ("sympy",              "torch 依赖：符号计算"),
+    ("mpmath",             "sympy 依赖：高精度数学"),
+    ("networkx",           "torch 依赖：图结构"),
+    ("jinja2",             "torch 依赖：模板引擎"),
+    ("markupsafe",         "jinja2 依赖"),
+    ("fsspec",             "torch 依赖：文件系统抽象"),
+    ("ultralytics",         "YOLO 训练与导出（>= 8.4 才支持 YOLO11/26）"),
+    ("ultralytics-thop",    "ultralytics 依赖：算力统计"),
+    ("matplotlib",          "ultralytics 依赖：绘图"),
+    ("contourpy",           "matplotlib 依赖"),
+    ("cycler",              "matplotlib 依赖"),
+    ("fonttools",           "matplotlib 依赖"),
+    ("kiwisolver",          "matplotlib 依赖"),
+    ("packaging",           "matplotlib 依赖"),
+    ("pyparsing",           "matplotlib 依赖"),
+    ("python-dateutil",     "matplotlib 依赖"),
+    ("six",                 "python-dateutil 依赖"),
+    ("scipy",               "ultralytics 依赖：科学计算"),
+    ("pyyaml",              "ultralytics 依赖：配置读写"),
+    ("requests",            "ultralytics 依赖：网络请求"),
+    ("charset-normalizer",  "requests 依赖"),
+    ("idna",                "requests 依赖"),
+    ("urllib3",             "requests 依赖"),
+    ("certifi",             "requests 依赖：根证书"),
+    ("tqdm",                "ultralytics 依赖：进度条"),
+    ("colorama",            "tqdm 依赖：Windows 彩色输出"),
+    ("psutil",              "ultralytics 依赖：系统信息"),
+    ("py-cpuinfo",          "ultralytics 依赖：CPU 信息"),
+    ("opencv-python",       "OpenCV 图像处理"),
+    ("numpy",               "数值计算（torch / opencv 依赖）"),
+    ("pillow",              "图像读写"),
+]
+
+_HTML = """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<title>YOLO Trainer 离线安装包清单</title>
+<style>
+body{font-family:"Microsoft YaHei",sans-serif;margin:32px;color:#243043;background:#f5f7fb}
+h2{margin:0 0 10px}
+p{color:#5b6b82;line-height:1.8}
+table{border-collapse:collapse;width:100%;background:#fff;box-shadow:0 2px 8px rgba(30,50,80,.08)}
+th,td{padding:9px 12px;border-bottom:1px solid #e6ebf3;text-align:left;font-size:14px}
+th{background:#eef3fa;color:#3a4a63}
+a{color:#2f6fed;font-weight:600;text-decoration:none}
+a:hover{text-decoration:underline}
+.tip{background:#fff8e6;border-left:4px solid #f0b429;padding:12px 16px;margin:16px 0;color:#7a5c00;line-height:1.9}
+.big{background:#eef7ee;border-left:4px solid #3aa15a;padding:12px 16px;margin:16px 0;color:#1d6b36}
+#all{background:#2f6fed;color:#fff;border:0;border-radius:6px;padding:12px 22px;font-size:15px;
+     font-family:inherit;font-weight:700;cursor:pointer;box-shadow:0 2px 6px rgba(47,111,237,.35)}
+#all:hover{background:#1f5bd8}
+#all:disabled{background:#9db8e8;cursor:default}
+</style></head><body>
+<h2>YOLO Trainer 离线安装包清单</h2>
+<p>共 <b>{{COUNT}}</b> 个包（对应 Python {{PYTAG}}）。<b>这些是一个完整的依赖闭包</b>：ultralytics 依赖 torch，
+torch 又依赖 sympy、networkx、jinja2 等，所以选 2 个会带出一整串，缺任何一个都装不上。</p>
+<p><button id="all">一键下载全部 {{COUNT}} 个</button>
+<span style="color:#5b6b82;margin-left:14px">浏览器会询问「是否允许本站下载多个文件」，选<b>允许</b>。</span></p>
+<div class="tip">
+不想一键下载，也可以按住 <b>Ctrl 逐个点击</b>下表的「下载」。<br>
+全部下完后，把文件全选拖进训练工具的「环境检查」窗口虚线框，再点 <b>安装拖入文件</b>（纯本地安装，不联网）。
+</div>
+<div class="big">只有 torch / torchvision 比较大（合计约 2.7 GB），其余加起来不到 100 MB，先让它们慢慢下。</div>
+<table><tr><th>#</th><th>包名</th><th>版本</th><th>说明</th><th>操作</th></tr>
+{{ROWS}}
+</table>
+<script>
+document.getElementById("all").onclick = function () {
+  var btn = this, as = [].slice.call(document.querySelectorAll("a.dl")), i = 0;
+  btn.disabled = true;
+  (function next() {
+    if (i >= as.length) { btn.textContent = "已全部发起下载"; return; }
+    btn.textContent = "正在发起下载 " + (i + 1) + " / " + as.length + " …";
+    as[i++].click();
+    setTimeout(next, 1200);
+  })();
+};
+</script>
+</body></html>"""
+
+
+def _ver_key(ver):
+    """把版本号变成可比较的数字元组：2.0.10 > 2.0.2。"""
+    return tuple(int(x) for x in __import__("re").findall(r"\d+", ver)) or (0,)
+
+
+def _tag_ok(py_tags, abi, plat):
+    """这个 wheel 能不能装在当前解释器上（只看 Windows / 纯 Python）。"""
+    cp = "cp%d%d" % (sys.version_info[0], sys.version_info[1])
+    tags = py_tags.split(".")
+    if plat == "any":
+        return "py3" in tags or cp in tags
+    if plat != "win_amd64":
+        return False
+    if abi == "none":
+        return "py3" in tags or cp in tags
+    if abi == "abi3":
+        # cp36-abi3-win_amd64 这类向后兼容轮子
+        for t in tags:
+            if t.startswith("cp") and t[2:].isdigit():
+                return int(t[2:]) <= int(cp[2:])
+        return False
+    return py_tags == cp and abi == cp
+
+
+def _py_ok(requires):
+    """数据-requires-python 检查，例如 >=3.10 的包在 3.9 上要跳过。"""
+    if not requires:
+        return True
+    try:
+        from pip._vendor.packaging.specifiers import SpecifierSet
+        from pip._vendor.packaging.version import Version
+        pyver = "%d.%d.%d" % sys.version_info[:3]
+        return Version(pyver) in SpecifierSet(requires)
+    except Exception:
+        import re
+        m = re.search(r">=\s*3\.(\d+)", requires)
+        if m and sys.version_info[1] < int(m.group(1)):
+            return False
+        return True
+
+
+def _page_links(name):
+    """抓镜像的包页面，返回 [(版本, 文件名, 直链)]。"""
+    import gzip
+    import re
+    from urllib.parse import urljoin
+    from urllib.request import Request, urlopen
+
+    page = MIRROR_PYPI + name + "/"
+    req = Request(page, headers={"User-Agent": "YoloTrainer/1.0",
+                                 "Accept-Encoding": "gzip"})
+    resp = urlopen(req, timeout=30)
+    raw = resp.read()
+    # 索引页动辄几 MB，公司网络不限速但带宽小，必须 gzip 压一下
+    if "gzip" in (resp.headers.get("Content-Encoding") or ""):
+        raw = gzip.decompress(raw)
+    html = raw.decode("utf-8", "replace")
+
+    out = []
+    for m in re.finditer(r'<a\s+href="([^"]+)"([^>]*)>([^<]+)</a>', html):
+        href, attrs, text = m.group(1), m.group(2), m.group(3).strip()
+        if not text.endswith(".whl"):
+            continue
+        parts = text[:-4].split("-")
+        if len(parts) < 5:
+            continue
+        ver, py_tags, abi, plat = parts[-4], parts[-3], parts[-2], parts[-1]
+        # 只认纯数字版本号，过滤 1.5.0a2 / 2.0.0rc1 这类预览版
+        if not re.fullmatch(r"\d+(\.\d+)*", ver):
+            continue
+        if not _tag_ok(py_tags, abi, plat):
+            continue
+        rp = re.search(r'data-requires-python="([^"]*)"', attrs)
+        needs = ""
+        if rp:
+            needs = (rp.group(1).replace("&gt;", ">").replace("&lt;", "<").replace("&amp;", "&"))
+        if not _py_ok(needs):
+            continue
+        out.append((ver, text, urljoin(page, href.split("#")[0])))
+    return out
+
+
+def gen_download_list():
+    """按固定依赖闭包生成带直链的 HTML 清单（不做 pip 解析，避免下载 2.8GB 包体）。"""
+    import os
+    import tempfile
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    # torch / torchvision：pip 解析会拖 2.8GB 包体，直接用固定 CUDA 直链
+    fixed = {"torch": "2.8.0+cu126", "torchvision": "0.23.0+cu126"}
+    need = [n for n, _ in DOWNLOAD_PLAN if n not in fixed]
+
+    print("正在并行读取镜像上 %d 个包的可用版本…" % len(need))
+    pages = {}
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        futs = dict((ex.submit(_page_links, n), n) for n in need)
+        for f in as_completed(futs):
+            n = futs[f]
+            try:
+                pages[n] = f.result()
+            except Exception as ex2:
+                pages[n] = None
+                print("[警告] %s 读取失败：%s" % (n, ex2))
+
+    items = []
+    for name, desc in DOWNLOAD_PLAN:
+        if name in fixed:
+            items.append((name, fixed[name], DOWNLOAD_URL[name], desc))
+            print("[%d] %s %s（固定直链）" % (len(items), name, fixed[name]))
+            continue
+        links = pages.get(name)
+        if links is None:
+            print("[跳过] %s 页面读取失败，需手动下载" % name)
+            items.append((name, "手动选择", MIRROR_PYPI + name + "/",
+                          desc + "（页面读取失败，点链接自行选）"))
+            continue
+        if not links:
+            print("[跳过] %s 没有适配 Python %d.%d 的 wheel" %
+                  (name, sys.version_info[0], sys.version_info[1]))
+            continue
+        ver, _fn, url = max(links, key=lambda x: _ver_key(x[0]))
+        items.append((name, ver, url, desc))
+        print("[%d] %s %s" % (len(items), name, ver))
+
+    rows = []
+    for i, (n, v, u, d) in enumerate(items, 1):
+        rows.append('<tr><td>%d</td><td>%s</td><td>%s</td><td>%s</td>'
+                    '<td><a class="dl" href="%s" target="_blank">下载</a></td></tr>' % (i, n, v, d, u))
+
+    pytag = "cp%d%d（%d.%d）" % (sys.version_info[0], sys.version_info[1],
+                               sys.version_info[0], sys.version_info[1])
+    html = (_HTML.replace("{{COUNT}}", str(len(items)))
+                 .replace("{{PYTAG}}", pytag)
+                 .replace("{{ROWS}}", "\n".join(rows)))
+    out = os.path.join(tempfile.gettempdir(), "yolo_wheels.html")
+    with open(out, "w", encoding="utf-8") as f:
+        f.write(html)
+    print("共 %d 个包，已生成清单：" % len(items))
+    print(out)
+    return 0
+
+
+def wheel_url(name):
+    """给一个包名，打印它当前 Python 能用的最新 wheel 直链（供界面点「浏览器下载」用）。"""
+    try:
+        links = _page_links(name)
+    except Exception as ex:
+        print("解析失败：" + str(ex))
+        return 1
+    if not links:
+        print("镜像上没有适配 Python %d.%d 的 wheel" % tuple(sys.version_info[:2]))
+        return 1
+    ver, fn, url = max(links, key=lambda x: _ver_key(x[0]))
+    print("已选版本：%s（%s）" % (ver, fn))
+    print(url)
+    return 0
+
+
 def nvidia_gpus():
     """不看 torch，直接问驱动：这样 CPU 版 torch 也能发现机器有 N 卡。"""
     try:
@@ -78,6 +326,15 @@ def pkg_info(module, dist):
 
 
 def main():
+    args = sys.argv[1:]
+    if "--wheel-list" in args:
+        sys.exit(gen_download_list())
+    if "--wheel-url" in args:
+        i = args.index("--wheel-url")
+        if i + 1 >= len(args):
+            print("用法：env_check.py --wheel-url <包名>")
+            sys.exit(2)
+        sys.exit(wheel_url(args[i + 1]))
     result = {
         "python": sys.version.split()[0],
         "executable": sys.executable,
@@ -110,8 +367,18 @@ def main():
                 target = "sm_%d%d" % (cap[0], cap[1])
                 archs = torch.cuda.get_arch_list()
                 result["device_arch"] = target
-                result["arch_supported"] = target in archs
                 result["torch_archs"] = archs[-6:]
+                # 真正的判定：跑一个极小的矩阵乘。CUDA wheel 里通常不会列出 sm_89
+                # 这类"中间"架构的 cubin，驱动会拿 PTX 现场编译，光比架构名会误报。
+                try:
+                    x = torch.randn(64, 64, device="cuda")
+                    float((x @ x).sum().item())
+                    result["cuda_selftest"] = "ok"
+                    result["arch_supported"] = True
+                except Exception as ex:
+                    result["cuda_selftest"] = "fail"
+                    result["cuda_error"] = str(ex)[:200]
+                    result["arch_supported"] = target in archs
             except Exception:
                 pass
     except Exception:

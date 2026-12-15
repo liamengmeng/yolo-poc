@@ -7,6 +7,7 @@ using System.Linq;
 using System.Net;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
@@ -27,6 +28,7 @@ namespace YoloTrainer
         private Label _lblDrop;
         private readonly List<string> _droppedWheels = new List<string>();
         private UiButton _btnInstall, _btnRefresh, _btnClose, _btnSelectMissing, _btnDownload;
+        private UiButton _btnInstallDropped, _btnWheelList;
         private ProgressBar _bar;
         private Label _lblElapsed;
         private System.Windows.Forms.Timer _timer;
@@ -238,12 +240,23 @@ namespace YoloTrainer
             };
             _btnInstall.Click += (s, e) => StartInstall();
 
+            _btnInstallDropped = new UiButton
+            {
+                Kind = UiButtonKind.Primary,
+                Text = "安装拖入文件",
+                Location = new Point(172, 599),
+                Size = new Size(140, 34),
+                Enabled = false,
+                Anchor = AnchorStyles.Bottom | AnchorStyles.Left,
+            };
+            _btnInstallDropped.Click += (s, e) => InstallDropped();
+
             _btnSelectMissing = new UiButton
             {
                 Kind = UiButtonKind.Secondary,
                 Text = "全选缺失项",
-                Location = new Point(178, 599),
-                Size = new Size(120, 34),
+                Location = new Point(318, 599),
+                Size = new Size(110, 34),
                 Anchor = AnchorStyles.Bottom | AnchorStyles.Left,
             };
             _btnSelectMissing.Click += (s, e) => SelectMissing();
@@ -252,8 +265,8 @@ namespace YoloTrainer
             {
                 Kind = UiButtonKind.Secondary,
                 Text = "浏览器下载",
-                Location = new Point(432, 599),
-                Size = new Size(124, 34),
+                Location = new Point(540, 599),
+                Size = new Size(110, 34),
                 Enabled = false,
                 Anchor = AnchorStyles.Bottom | AnchorStyles.Left,
             };
@@ -263,11 +276,21 @@ namespace YoloTrainer
             {
                 Kind = UiButtonKind.Secondary,
                 Text = "重新检查",
-                Location = new Point(310, 599),
-                Size = new Size(110, 34),
+                Location = new Point(434, 599),
+                Size = new Size(100, 34),
                 Anchor = AnchorStyles.Bottom | AnchorStyles.Left,
             };
             _btnRefresh.Click += (s, e) => StartCheck();
+
+            _btnWheelList = new UiButton
+            {
+                Kind = UiButtonKind.Secondary,
+                Text = "下载清单",
+                Location = new Point(656, 599),
+                Size = new Size(100, 34),
+                Anchor = AnchorStyles.Bottom | AnchorStyles.Left,
+            };
+            _btnWheelList.Click += (s, e) => GenerateWheelList();
 
             _btnClose = new UiButton
             {
@@ -282,7 +305,8 @@ namespace YoloTrainer
             Controls.AddRange(new Control[]
             {
                 _lblTitle, _lblSub, card, _dropZone, _lblLogTitle, _log, _bar, _lblStatus, _lblElapsed,
-                _btnInstall, _btnSelectMissing, _btnRefresh, _btnDownload, _btnClose,
+                _btnInstall, _btnInstallDropped, _btnSelectMissing, _btnRefresh,
+                _btnDownload, _btnWheelList, _btnClose,
             });
         }
 
@@ -405,7 +429,7 @@ namespace YoloTrainer
             if (!hasNv) { gpuState = "○ 无独显"; gpuDesc = "仅状态显示 · 未检测到 NVIDIA 显卡，使用 CPU 训练"; }
             else if (!cuda) { gpuState = "✗ 未启用"; gpuDesc = "仅状态显示 · torch 是 CPU 版，勾选上面的 torch 重装即可"; }
             else if (!archOk) { gpuState = "⚠ 版本过旧"; gpuDesc = "仅状态显示 · 当前 torch 不含此显卡架构，需重装 CUDA 版"; }
-            else { gpuState = "✓ 已启用"; gpuDesc = "仅状态显示 · 已启用 GPU 加速"; }
+            else { gpuState = "✓ 已启用"; gpuDesc = "仅状态显示 · 已启用 GPU 加速（CUDA 自检通过）"; }
 
             _list.Items.Add(new ListViewItem(new[]
             {
@@ -471,14 +495,17 @@ namespace YoloTrainer
             if (ok)
             {
                 var p = _list.SelectedItems[0].Tag as Dictionary<string, object>;
-                SetStatus("下载地址：" + S(p, "download_url") + "   （双击该行可直接打开浏览器）");
+                string url = S(p, "download_url");
+                SetStatus(url.IndexOf("/simple/", StringComparison.OrdinalIgnoreCase) >= 0
+                    ? "点「浏览器下载」会自动挑好适配当前 Python 的具体文件并直接下载"
+                    : "下载地址：" + url + "   （双击该行可直接打开浏览器）");
             }
         }
 
         /// <summary>用默认浏览器打开该组件的安装包地址（浏览器通道通常比 pip 快得多）。</summary>
         private void OpenDownloadForSelected()
         {
-            if (_list.SelectedItems.Count == 0) return;
+            if (_busy || _list.SelectedItems.Count == 0) return;
             var p = _list.SelectedItems[0].Tag as Dictionary<string, object>;
             string url = p == null ? "" : S(p, "download_url");
             if (url.Length == 0)
@@ -486,10 +513,66 @@ namespace YoloTrainer
                 AppendLog("这一行是状态显示（Python / GPU 加速），没有下载地址。");
                 return;
             }
+            // 索引页（…/simple/包名/）会把十年来所有版本连同 .tar.gz 一起列出来，
+            // 用户根本不知道该点哪个，所以先解析成"这一个文件"的直链再打开。
+            if (url.IndexOf("/simple/", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                ResolveAndOpen(S(p, "dist"), url);
+                return;
+            }
+            OpenUrl(url, null);
+        }
+
+        /// <summary>把索引页解析成具体 wheel 直链后再交给浏览器，浏览器会直接开始下载。</summary>
+        private void ResolveAndOpen(string dist, string fallbackUrl)
+        {
+            string venvPy = Path.Combine(TrainerForm.AppRoot, VenvRel);
+            string script = Path.Combine(TrainerForm.AppRoot, "env_check.py");
+            if (!File.Exists(venvPy) || !File.Exists(script))
+            {
+                OpenUrl(fallbackUrl, null);
+                return;
+            }
+
+            SetBusy(true);
+            SetStatus("正在查 " + dist + " 该下哪个文件…");
+            AppendLog("正在从镜像解析 " + dist + " 适配当前 Python 的 wheel 直链…");
+
+            string py = venvPy, sc = script, d = dist;
+            Task.Run(() =>
+            {
+                string direct = null;
+                try
+                {
+                    string o = RunCaptureStream(py, "\"" + sc + "\" --wheel-url " + d, 300000);
+                    foreach (var line in (o ?? "").Split('\n'))
+                    {
+                        string t = line.Trim();
+                        if (t.StartsWith("http", StringComparison.OrdinalIgnoreCase)) direct = t;
+                    }
+                }
+                catch (Exception ex) { AppendLog("解析失败：" + ex.Message); }
+
+                UiInvoke(() =>
+                {
+                    SetBusy(false);
+                    if (direct != null) OpenUrl(direct, d);
+                    else
+                    {
+                        AppendLog("没解析到直链，改为打开完整下载清单（里面每个包都是直链）。");
+                        GenerateWheelList();
+                    }
+                });
+            });
+        }
+
+        private void OpenUrl(string url, string label)
+        {
             try
             {
                 Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
-                AppendLog("已用浏览器打开：" + url);
+                AppendLog("已用浏览器打开" + (label == null ? "" : "（" + label + "）") + "：" + url);
+                AppendLog("浏览器会直接下载这一个文件，不会出现一堆版本让你挑。");
             }
             catch (Exception ex)
             {
@@ -554,6 +637,97 @@ namespace YoloTrainer
         // ============================================================
         // 一键安装
         // ============================================================
+
+        /// <summary>只安装拖入的 wheel 文件：--no-index 完全不联网。</summary>
+        private void InstallDropped()
+        {
+            if (_busy) return;
+            var files = _droppedWheels.Where(File.Exists).ToList();
+            if (files.Count == 0)
+            {
+                AppendLog("还没有拖入任何 .whl 文件，请从浏览器下载后拖进上面的虚线框。");
+                SetStatus("请先拖入安装包");
+                return;
+            }
+
+            string venvPy = Path.Combine(TrainerForm.AppRoot, VenvRel);
+            if (!File.Exists(venvPy))
+            {
+                AppendLog("未找到 " + venvPy + "，请先安装 Python。");
+                return;
+            }
+
+            var sb = new StringBuilder();
+            sb.Append("-m pip install --no-index --disable-pip-version-check");
+            foreach (var dir in files.Select(f => Path.GetDirectoryName(f)).Distinct())
+                sb.Append(" --find-links \"").Append(dir).Append("\"");
+            foreach (var f in files)
+                sb.Append(" \"").Append(f).Append("\"");
+
+            SetBusy(true);
+            SetStatus("正在从本地文件安装（不联网）…");
+            Task.Run(() =>
+            {
+                try
+                {
+                    AppendLog("========== 从本地文件安装 " + files.Count + " 个包 ==========");
+                    RunCmd(venvPy, sb.ToString());
+                    AppendLog("========== 本地安装完成 ==========");
+                }
+                catch (Exception ex)
+                {
+                    AppendLog("安装失败：" + ex.Message);
+                    AppendLog("若提示缺少依赖，请点「下载清单」补齐后再拖入重装。");
+                }
+                UiInvoke(() => { SetBusy(false); StartCheck(); });
+            });
+        }
+
+        /// <summary>解析全部依赖链，生成带直链的 HTML 清单并用浏览器打开。</summary>
+        private void GenerateWheelList()
+        {
+            if (_busy) return;
+            string venvPy = Path.Combine(TrainerForm.AppRoot, VenvRel);
+            if (!File.Exists(venvPy))
+            {
+                AppendLog("未找到 .venv，请先安装 Python。");
+                return;
+            }
+            string script = Path.Combine(TrainerForm.AppRoot, "env_check.py");
+            if (!File.Exists(script))
+            {
+                AppendLog("未找到 env_check.py：" + script);
+                return;
+            }
+
+            SetBusy(true);
+            SetStatus("正在读取镜像上的可用版本（约 1 分钟）…");
+            AppendLog("正在并行读取镜像上各依赖包的版本信息，请稍候…");
+            Task.Run(() =>
+            {
+                string html = null;
+                try
+                {
+                    string o = RunCaptureStream(venvPy, "\"" + script + "\" --wheel-list", 600000);
+                    foreach (var line in (o ?? "").Split('\n'))
+                    {
+                        string t = line.Trim();
+                        if (t.EndsWith(".html", StringComparison.OrdinalIgnoreCase)) html = t;
+                    }
+                }
+                catch (Exception ex) { AppendLog("解析失败：" + ex.Message); }
+
+                if (html != null && File.Exists(html))
+                {
+                    AppendLog("清单已生成，正在用浏览器打开…");
+                    AppendLog("下载完成后把所有文件拖进虚线框，再点「安装拖入文件」。");
+                    try { Process.Start(new ProcessStartInfo(html) { UseShellExecute = true }); }
+                    catch (Exception ex) { AppendLog("打开浏览器失败：" + ex.Message + "，路径：" + html); }
+                }
+                else AppendLog("清单生成失败，请确认网络后重试。");
+                UiInvoke(() => SetBusy(false));
+            });
+        }
 
         private void StartInstall()
         {
@@ -808,16 +982,21 @@ namespace YoloTrainer
                 Path.Combine(TrainerForm.AppRoot, "wheels"),
                 TrainerForm.AppRoot,
             };
+            // wheel 文件名把 - 换成 _（opencv-python → opencv_python-*.whl），两种都要找
+            string[] pats = { dist + "-*.whl", dist.Replace('-', '_') + "-*.whl" };
             foreach (var d in dirs)
             {
                 try
                 {
                     if (!Directory.Exists(d)) continue;
-                    foreach (var f in Directory.GetFiles(d, dist + "-*.whl"))
+                    foreach (var pat in pats)
                     {
-                        string name = Path.GetFileName(f);
-                        if (tag != null && !name.Contains(tag) && !name.Contains("none-any")) continue;
-                        return f;
+                        foreach (var f in Directory.GetFiles(d, pat))
+                        {
+                            string name = Path.GetFileName(f);
+                            if (tag != null && !name.Contains(tag) && !name.Contains("none-any")) continue;
+                            return f;
+                        }
                     }
                 }
                 catch { }
@@ -853,20 +1032,23 @@ namespace YoloTrainer
             var names = _droppedWheels.Select(Path.GetFileName).ToList();
             string preview = string.Join("、", names.Take(2));
             if (names.Count > 2) preview += " 等 " + names.Count + " 个";
-            _lblDrop.Text = "已载入：" + preview + "   （点「安装勾选项」会优先用这些文件）";
+            _lblDrop.Text = "已载入：" + preview + "   （点「安装拖入文件」直接安装，不联网）";
             _lblDrop.ForeColor = Ui.Accent;
-            AppendLog("已载入本地安装包 " + added + " 个，安装时将优先使用。");
+            _btnInstallDropped.Enabled = !_busy;
+            AppendLog("已载入本地安装包 " + added + " 个，点「安装拖入文件」即可安装。");
         }
 
         /// <summary>优先用拖入的 wheel，其次扫描常见下载目录。</summary>
         private string FindWheel(string dist, string tag)
         {
+            string under = dist.Replace('-', '_');
             foreach (var f in _droppedWheels)
             {
                 try
                 {
                     string name = Path.GetFileName(f);
-                    if (!name.StartsWith(dist + "-", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (!name.StartsWith(dist + "-", StringComparison.OrdinalIgnoreCase) &&
+                        !name.StartsWith(under + "-", StringComparison.OrdinalIgnoreCase)) continue;
                     if (tag != null && !name.Contains(tag) && !name.Contains("none-any")) continue;
                     if (File.Exists(f)) return f;
                 }
@@ -1013,6 +1195,45 @@ namespace YoloTrainer
             }
         }
 
+        /// <summary>和 RunCapture 相同，但把子进程输出实时写进日志区，长任务不会看起来像卡死。</summary>
+        private string RunCaptureStream(string exe, string args, int timeoutMs)
+        {
+            var psi = new ProcessStartInfo(exe, args)
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8,
+                WorkingDirectory = TrainerForm.AppRoot,
+            };
+            using (var p = Process.Start(psi))
+            {
+                var sb = new StringBuilder();
+                p.OutputDataReceived += (s, e) =>
+                {
+                    if (e.Data == null) return;
+                    sb.AppendLine(e.Data);
+                    if (!e.Data.EndsWith(".html", StringComparison.OrdinalIgnoreCase))
+                        AppendLog("  " + e.Data);
+                };
+                p.ErrorDataReceived += (s, e) =>
+                {
+                    if (e.Data != null) AppendLog("  " + e.Data);
+                };
+                _proc = p;
+                p.BeginOutputReadLine();
+                p.BeginErrorReadLine();
+                if (!p.WaitForExit(timeoutMs))
+                {
+                    KillProc();
+                    throw new Exception("读取超时（" + (timeoutMs / 1000) + " 秒）");
+                }
+                return sb.ToString();
+            }
+        }
+
         private static string LastJsonLine(string text)
         {
             if (string.IsNullOrEmpty(text)) return null;
@@ -1080,6 +1301,8 @@ namespace YoloTrainer
             {
                 _btnDownload.Enabled = SelectedDownloadable();
             }
+            if (_btnInstallDropped != null) _btnInstallDropped.Enabled = !busy && _droppedWheels.Count > 0;
+            if (_btnWheelList != null) _btnWheelList.Enabled = !busy;
 
             _bar.Visible = busy;
             if (busy)
