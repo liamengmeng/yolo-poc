@@ -332,16 +332,17 @@ namespace YoloTrainer
                 "✓ 已找到",
                 py,
                 "3.10 ~ 3.12",
-                fromVenv ? "使用 .venv 虚拟环境" : "系统 Python（安装时会自动创建 .venv）",
+                fromVenv ? "仅状态显示，无需勾选 · 使用 .venv 虚拟环境"
+                         : "仅状态显示，无需勾选 · 系统 Python（安装时自动建 .venv）",
             });
             pyItem.ForeColor = fromVenv ? Ui.Text : Ui.Muted;
             _list.Items.Add(pyItem);
 
             string gpuState, gpuDesc;
-            if (!hasNv) { gpuState = "○ 无独显"; gpuDesc = "未检测到 NVIDIA 显卡，使用 CPU 训练"; }
-            else if (!cuda) { gpuState = "✗ 未启用"; gpuDesc = "检测到 N 卡，但当前 torch 是 CPU 版（勾选 torch 重装）"; }
-            else if (!archOk) { gpuState = "⚠ 版本过旧"; gpuDesc = "当前 torch 不含此显卡架构，训练会报错（勾选 torch 重装 CUDA 版）"; }
-            else { gpuState = "✓ 已启用"; gpuDesc = "已启用 GPU 加速"; }
+            if (!hasNv) { gpuState = "○ 无独显"; gpuDesc = "仅状态显示 · 未检测到 NVIDIA 显卡，使用 CPU 训练"; }
+            else if (!cuda) { gpuState = "✗ 未启用"; gpuDesc = "仅状态显示 · torch 是 CPU 版，勾选上面的 torch 重装即可"; }
+            else if (!archOk) { gpuState = "⚠ 版本过旧"; gpuDesc = "仅状态显示 · 当前 torch 不含此显卡架构，需重装 CUDA 版"; }
+            else { gpuState = "✓ 已启用"; gpuDesc = "仅状态显示 · 已启用 GPU 加速"; }
 
             _list.Items.Add(new ListViewItem(new[]
             {
