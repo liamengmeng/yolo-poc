@@ -385,14 +385,42 @@ namespace YoloTrainer
         // 配置与工具方法
         // ============================================================
 
-        private const string DefaultPython = @"D:\Users\PC\WorkSpace\workspace_2.2.0\yolo_poc\.venv\Scripts\python.exe";
-        private const string DefaultTrainScript = @"D:\Users\PC\WorkSpace\workspace_2.2.0\yolo_poc\train_server.py";
-        private const string DefaultWeightsDir = @"D:\Users\PC\WorkSpace\workspace_2.2.0\yolo_poc\runs\poc\weights";
+        private const string DefaultPython = @".venv\Scripts\python.exe";
+        private const string DefaultTrainScript = "train_server.py";
+        private const string DefaultWeightsDir = @"runs\poc\weights";
+
+        /// <summary>
+        /// 项目根目录：从 exe 所在目录向上查找包含 train_server.py 的目录。
+        /// 这样整个 yolo-poc 目录可以随意搬迁/改名，无需改配置。
+        /// </summary>
+        private static string AppRoot
+        {
+            get
+            {
+                if (_appRoot != null) return _appRoot;
+                DirectoryInfo dir = new DirectoryInfo(AppDomain.CurrentDomain.BaseDirectory);
+                for (int i = 0; i < 8 && dir != null; i++, dir = dir.Parent)
+                {
+                    if (File.Exists(Path.Combine(dir.FullName, "train_server.py")))
+                    {
+                        _appRoot = dir.FullName;
+                        return _appRoot;
+                    }
+                }
+                _appRoot = AppDomain.CurrentDomain.BaseDirectory;
+                return _appRoot;
+            }
+        }
+        private static string _appRoot;
 
         private static string Cfg(string key, string fallback)
         {
             string v = ConfigurationManager.AppSettings[key];
-            return string.IsNullOrEmpty(v) ? fallback : v;
+            if (string.IsNullOrEmpty(v)) v = fallback;
+            if (string.IsNullOrEmpty(v)) return v;
+            // 绝对路径直接用；相对路径按项目根解析
+            if (Path.IsPathRooted(v)) return Path.GetFullPath(v);
+            return Path.GetFullPath(Path.Combine(AppRoot, v));
         }
 
         private static string S(object o) { return o == null ? null : o.ToString(); }
