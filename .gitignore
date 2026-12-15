@@ -25,6 +25,8 @@ vis/
 roi.json
 data.yaml
 *.cache
+*.part
+*.tmp
 
 # YoloTrainer C# 编译产物
 YoloTrainer/bin/
