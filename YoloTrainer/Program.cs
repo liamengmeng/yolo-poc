@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Net;
 using System.Windows.Forms;
 
 namespace YoloTrainer
@@ -15,6 +16,10 @@ namespace YoloTrainer
         {
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
+
+            // .NET Framework 4.7.2 默认可能只协商 TLS 1.0，https 下载会失败
+            ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+
             Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
             Application.ThreadException += (s, e) => Report("界面线程异常", e.Exception);
             AppDomain.CurrentDomain.UnhandledException +=

@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Linq;
+using System.Net;
 using System.Text;
 using System.Threading;
 using System.Web.Script.Serialization;
@@ -528,16 +529,30 @@ namespace YoloTrainer
                             // 也可能是 cu116 这类不含新架构的旧版本（40 系需 cu118+）
                             if (hasNv)
                             {
-                                AppendLog(head + "torch + torchvision（CUDA 12.6，约 2.8GB，走阿里云镜像）…");
-                                try
+                                string whl = TryDownloadTorch(venvPy);
+                                if (whl != null)
                                 {
-                                    RunCmd(venvPy,
-                                        "-m pip install \"torch==2.8.0+cu126\" \"torchvision==0.23.0+cu126\" -f " + MirrorTorch);
+                                    AppendLog("  安装已下载的 torch 包（本地安装，无需再联网）…");
+                                    RunCmd(venvPy, "-m pip install \"" + whl + "\" -i " + MirrorPyPI);
+                                    try { File.Delete(whl); } catch { }
+
+                                    AppendLog("  安装 torchvision…");
+                                    try { RunCmd(venvPy, "-m pip install \"torchvision==0.23.0+cu126\" -f " + MirrorTorch); }
+                                    catch { RunCmd(venvPy, "-m pip install torchvision -i " + MirrorPyPI); }
                                 }
-                                catch (Exception mxe)
+                                else
                                 {
-                                    AppendLog("  镜像不可用（" + mxe.Message + "），回退官方源重试…");
-                                    RunCmd(venvPy, "-m pip install torch torchvision --index-url " + OfficialTorch);
+                                    AppendLog("  改用 pip 走镜像安装（无法显示实时进度）…");
+                                    try
+                                    {
+                                        RunCmd(venvPy,
+                                            "-m pip install \"torch==2.8.0+cu126\" \"torchvision==0.23.0+cu126\" -f " + MirrorTorch);
+                                    }
+                                    catch (Exception mxe)
+                                    {
+                                        AppendLog("  镜像不可用（" + mxe.Message + "），回退官方源重试…");
+                                        RunCmd(venvPy, "-m pip install torch torchvision --index-url " + OfficialTorch);
+                                    }
                                 }
                             }
                             else
@@ -581,6 +596,108 @@ namespace YoloTrainer
                 }
             }) { IsBackground = true };
             t.Start();
+        }
+
+        /// <summary>
+        /// 自己下载文件并实时回报进度与速度。
+        /// pip 在被程序调用时会关闭进度输出，只有自己下载才能显示。
+        /// </summary>
+        private bool DownloadWithProgress(string url, string dest, string label)
+        {
+            var req = (HttpWebRequest)WebRequest.Create(url);
+            req.Timeout = 30000;
+            req.ReadWriteTimeout = 60000;
+            req.UserAgent = "YoloTrainer/1.0";
+
+            using (var resp = (HttpWebResponse)req.GetResponse())
+            {
+                long total = resp.ContentLength;
+                var sw = Stopwatch.StartNew();
+                long done = 0, lastMs = 0;
+
+                using (var input = resp.GetResponseStream())
+                using (var fs = new FileStream(dest, FileMode.Create, FileAccess.Write, FileShare.None, 262144))
+                {
+                    byte[] buf = new byte[262144];
+                    int n;
+                    while ((n = input.Read(buf, 0, buf.Length)) > 0)
+                    {
+                        if (_closing)
+                        {
+                            fs.Close();
+                            try { File.Delete(dest); } catch { }
+                            return false;
+                        }
+                        fs.Write(buf, 0, n);
+                        done += n;
+
+                        long ms = sw.ElapsedMilliseconds;
+                        if (ms - lastMs >= 300)
+                        {
+                            lastMs = ms;
+                            double speed = done / 1048576.0 / Math.Max(0.001, sw.Elapsed.TotalSeconds);
+                            ShowDownloadProgress(label, done, total, speed);
+                        }
+                    }
+                }
+                ShowDownloadProgress(label, Math.Max(total, done), Math.Max(total, done), 0);
+            }
+            return true;
+        }
+
+        private void ShowDownloadProgress(string label, long done, long total, double mbps)
+        {
+            double dmb = done / 1048576.0;
+            double tmb = total / 1048576.0;
+            double pct = total > 0 ? done * 100.0 / total : 0;
+            UiInvoke(() =>
+            {
+                if (total > 0)
+                {
+                    _bar.Style = ProgressBarStyle.Continuous;
+                    _bar.Value = (int)Math.Max(0, Math.Min(100, pct));
+                }
+                TimeSpan ts = DateTime.Now - _busyStart;
+                _lblStatus.Text = string.Format("{0}：{1:N0} / {2:N0} MB（{3:N1}%）", label, dmb, tmb, pct);
+                _lblElapsed.Text = string.Format("{0:N1} MB/s · 已用时 {1:00}:{2:00}",
+                    mbps, (int)ts.TotalMinutes, ts.Seconds);
+            });
+        }
+
+        /// <summary>直接下载 torch wheel（带进度）；返回本地路径，失败返回 null。</summary>
+        private string TryDownloadTorch(string venvPy)
+        {
+            try
+            {
+                string tag = "cp39";
+                try
+                {
+                    string o = RunCapture(venvPy,
+                        "-c \"import sys;print('cp%d%d' % (sys.version_info[0], sys.version_info[1]))\"",
+                        30000);
+                    string t = (o ?? "").Trim();
+                    if (t.StartsWith("cp")) tag = t;
+                }
+                catch { }
+
+                string url = MirrorTorch + "torch-2.8.0%2Bcu126-" + tag + "-" + tag + "-win_amd64.whl";
+                string dest = Path.Combine(Path.GetTempPath(), "torch-" + tag + "-cu126.whl");
+
+                AppendLog("  从阿里云镜像下载 torch（" + tag + "），下方显示实时进度与速度…");
+                if (!DownloadWithProgress(url, dest, "torch"))
+                {
+                    AppendLog("  下载被中断。");
+                    return null;
+                }
+                var fi = new FileInfo(dest);
+                AppendLog(string.Format("  下载完成：{0:N0} MB", fi.Length / 1048576.0));
+                return dest;
+            }
+            catch (Exception ex)
+            {
+                AppendLog("  直接下载失败：" + ex.Message);
+                return null;
+            }
         }
 
         private void RunCmd(string exe, string args)
@@ -757,6 +874,8 @@ namespace YoloTrainer
             _bar.Visible = busy;
             if (busy)
             {
+                _bar.Style = ProgressBarStyle.Marquee;   // 默认不确定动画，下载时切为Continuous
+                _bar.Value = 0;
                 _busyStart = DateTime.Now;
                 _lblElapsed.Text = "已用时 00:00";
                 _timer.Start();
