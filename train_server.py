@@ -60,7 +60,20 @@ def probe_hw():
         "cuda_version": None,
         "gpu_count": 0,
         "gpus": [],
+        "python": "%d.%d.%d" % sys.version_info[:3],
+        "python_exe": sys.executable,
+        "ultralytics": None,
     }
+    try:
+        # 用 importlib.metadata 读版本号，避免为了版本号把 ultralytics 整包导入（很慢）
+        from importlib.metadata import version as _ver
+        info["ultralytics"] = _ver("ultralytics")
+    except Exception:
+        try:
+            import ultralytics as _ul
+            info["ultralytics"] = getattr(_ul, "__version__", None)
+        except Exception:
+            pass
     try:
         import torch
         info["torch"] = torch.__version__
@@ -399,10 +412,6 @@ def do_train(req, hw):
 
     work = req["work"]
     tiled = os.path.join(work, "tiled")
-    stats = T.tile_dataset(req["images"], req["labels"], tiled, names,
-                           val_images=val_imgs)
-    emit({"stage": "tile", "tiles": stats["tiles"], "pos": stats["pos"],
-          "neg": stats["neg"], "boxes": stats["boxes"]})
 
     model_name = req.get("model") or "yolov8n"
     weights = os.path.join(HERE, model_name + ".pt")
@@ -413,30 +422,69 @@ def do_train(req, hw):
             weights = alt
         else:
             weights = model_name + ".pt"
+    emit({"stage": "info", "weights": weights, "weights_exists": os.path.exists(weights),
+          "tiled": tiled, "work": work, "names": names,
+          "has_val": len(val_imgs) > 0})
 
-    state = {"last": None}
+    def tile_progress(p):
+        q = dict(p)
+        q["stage"] = "tile_progress"
+        emit(q)
+
+    stats = T.tile_dataset(req["images"], req["labels"], tiled, names,
+                           val_images=val_imgs, on_progress=tile_progress)
+    emit({"stage": "tile", "tiles": stats["tiles"], "pos": stats["pos"],
+          "neg": stats["neg"], "boxes": stats["boxes"]})
+
+    state = {"last": None, "best_map": None, "best_epoch": None, "last_epoch": 0,
+             "last_epochs_run": 0}
+
+    def _metric(trainer, key):
+        try:
+            v = trainer.metrics.get(key)
+            return round(float(v), 4) if v is not None else None
+        except Exception:
+            return None
 
     def on_epoch(trainer):
         now = time.time()
         sec = round(now - state["last"], 1) if state["last"] else 0
         state["last"] = now
         ep = int(trainer.epoch) + 1
-        loss = map50 = None
-        for attr in ("loss_items", "tloss"):
-            try:
-                v = getattr(trainer, attr)
-                loss = round(float(v[0]) if hasattr(v, "__getitem__") else float(v), 4)
-                break
-            except Exception:
-                continue
+        state["last_epoch"] = ep
+        losses = {}
         try:
-            map50 = round(float(trainer.metrics.get("metrics/mAP50(B)")), 4)
+            items = getattr(trainer, "loss_items", None)
+            if items is not None:
+                vals = [float(x) for x in (items.tolist() if hasattr(items, "tolist") else items)]
+                for name, v in zip(("box_loss", "cls_loss", "dfl_loss"), vals):
+                    losses[name] = round(v, 4)
+        except Exception:
+            pass
+        map50 = _metric(trainer, "metrics/mAP50(B)")
+        map50_95 = _metric(trainer, "metrics/mAP50-95(B)")
+        prec = _metric(trainer, "metrics/precision(B)")
+        rec = _metric(trainer, "metrics/recall(B)")
+        best = False
+        if map50 is not None and (state["best_map"] is None or map50 > state["best_map"]):
+            state["best_map"] = map50
+            state["best_epoch"] = ep
+            best = True
+        lr = None
+        try:
+            d = getattr(trainer, "lr", None)
+            if isinstance(d, dict) and d:
+                lr = round(float(list(d.values())[0]), 6)
         except Exception:
             pass
         left = max(0, req["epochs"] - ep)
         eta = round(left * sec / 60.0, 1) if sec else None
         emit({"stage": "epoch", "epoch": ep, "total": req["epochs"],
-              "box_loss": loss, "map50": map50, "seconds": sec, "eta_min": eta})
+              "box_loss": losses.get("box_loss"), "cls_loss": losses.get("cls_loss"),
+              "dfl_loss": losses.get("dfl_loss"),
+              "map50": map50, "map50_95": map50_95,
+              "precision": prec, "recall": rec, "lr": lr,
+              "best": best, "seconds": sec, "eta_min": eta})
 
     # 组装 train() 参数：超参 None 表示 ultralytics 默认，跳过不传
     train_kwargs = dict(
@@ -522,20 +570,26 @@ def do_train(req, hw):
                 })
     except Exception as ex:
         metrics["val_error"] = str(ex)
-    emit({"stage": "done", "best": best, "metrics": metrics, "device": device})
+    emit({"stage": "done", "best": best, "metrics": metrics, "device": device,
+          "epochs_run": state["last_epoch"], "epochs_planned": req["epochs"],
+          "best_epoch": state["best_epoch"], "best_map50": state["best_map"]})
 
 
 def do_export(req):
     from ultralytics import YOLO
     imgsz = int(req.get("imgsz") or 640)
     m = YOLO(req["weights"])
-    onnx = m.export(format="onnx", imgsz=imgsz, simplify=True)
+    # 必须导动态 batch：检测端 detect.py 一次批处理多块切片，固定 batch=1 会直接报维度不匹配
+    onnx = m.export(format="onnx", imgsz=imgsz, dynamic=True, simplify=True,
+                    opset=17, device="cpu")
     ov = None
+    ov_err = None
     try:
         ov = m.export(format="openvino", imgsz=imgsz)
-    except Exception:
-        pass
-    emit({"stage": "exported", "onnx": str(onnx), "openvino": str(ov) if ov else None})
+    except Exception as ex:
+        ov_err = str(ex)
+    emit({"stage": "exported", "onnx": str(onnx), "openvino": str(ov) if ov else None,
+          "ov_error": ov_err})
 
 
 # ======================================================================

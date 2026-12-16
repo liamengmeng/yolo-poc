@@ -42,15 +42,27 @@ def read_boxes(label_path, w, h):
 def scan_dataset(src_img, src_lbl):
     """训练前体检：图片/标注配对、每类框数、框尺寸分布。返回报告 dict"""
     report = {"images": 0, "labeled": 0, "missing_image": [], "empty_label": [],
-              "classes": {}, "box_w": [], "box_h": []}
+              "classes": {}, "box_w": [], "box_h": [],
+              "dir_images": 0, "label_files": 0, "unlabeled": []}
+
+    img_bases = set()
+    if os.path.isdir(src_img):
+        for f in os.listdir(src_img):
+            if f.lower().endswith(IMG_EXTS):
+                report["dir_images"] += 1
+                img_bases.add(os.path.splitext(f)[0])
+
+    labeled_bases = set()
     for lf in sorted(os.listdir(src_lbl)):
         if not lf.endswith(".txt"):
             continue
+        report["label_files"] += 1
         base = lf[:-4]
         path = find_image(src_img, base)
         if path is None:
             report["missing_image"].append(base)
             continue
+        labeled_bases.add(base)
         with Image.open(path) as im:
             w, h = im.size
         boxes = read_boxes(os.path.join(src_lbl, lf), w, h)
@@ -63,6 +75,7 @@ def scan_dataset(src_img, src_lbl):
             report["classes"][cls] = report["classes"].get(cls, 0) + 1
             report["box_w"].append(round(bw, 1))
             report["box_h"].append(round(bh, 1))
+    report["unlabeled"] = sorted(img_bases - labeled_bases)
     return report
 
 
@@ -101,8 +114,12 @@ def split_train_val(src_lbl, src_img, val_ratio=0.2, seed=42):
 
 
 def tile_dataset(src_img, src_lbl, out, names, tile=640, overlap=128,
-                 neg_keep=0.06, val_images=None, seed=42):
-    """切块并写出 YOLO 目录结构 + data.yaml。返回统计 dict"""
+                 neg_keep=0.06, val_images=None, seed=42, on_progress=None):
+    """切块并写出 YOLO 目录结构 + data.yaml。返回统计 dict
+
+    on_progress: 可选回调，每处理完一张原图调用一次，入参为 dict
+    {done, total, tiles, pos, neg, boxes, image}，供界面显示切片进度。
+    """
     rnd = random.Random(seed)
     if os.path.isdir(out):
         shutil.rmtree(out)
@@ -114,13 +131,15 @@ def tile_dataset(src_img, src_lbl, out, names, tile=640, overlap=128,
     val_images = set(val_images or [])
     stats = {"tiles": 0, "pos": 0, "neg": 0, "boxes": 0, "per_image": []}
 
+    label_files = []
     for lf in sorted(os.listdir(src_lbl)):
-        if not lf.endswith(".txt"):
-            continue
+        if lf.endswith(".txt") and find_image(src_img, lf[:-4]) is not None:
+            label_files.append(lf)
+    total_images = len(label_files)
+
+    for idx, lf in enumerate(label_files, 1):
         base = lf[:-4]
         path = find_image(src_img, base)
-        if path is None:
-            continue
         split = "val" if base in val_images else "train"
         with Image.open(path) as img:
             w, h = img.size
@@ -159,6 +178,15 @@ def tile_dataset(src_img, src_lbl, out, names, tile=640, overlap=128,
                 stats["boxes"] += len(tile_boxes)
         stats["per_image"].append({"image": base, "split": split,
                                    "boxes": len(boxes), "pos": kept_pos, "neg": kept_neg})
+        if on_progress is not None:
+            try:
+                on_progress({"done": idx, "total": total_images, "image": base,
+                             "tiles": stats["tiles"], "pos": stats["pos"],
+                             "neg": stats["neg"], "boxes": stats["boxes"],
+                             "img_boxes": len(boxes), "img_pos": kept_pos,
+                             "split": split})
+            except Exception:
+                pass
 
     with open(os.path.join(out, "data.yaml"), "w", encoding="utf-8") as f:
         f.write(f"path: {out}\ntrain: images/train\nval: images/val\n"

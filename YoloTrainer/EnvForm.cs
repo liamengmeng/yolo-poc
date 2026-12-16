@@ -127,13 +127,13 @@ namespace YoloTrainer
             {
                 Location = new Point(16, 326),
                 Size = new Size(868, 52),
-                BackColor = Color.FromArgb(246, 250, 255),
+                BackColor = Ui.Surface,
                 AllowDrop = true,
                 Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
             };
             _dropZone.Paint += (s, e) =>
             {
-                using (var pen = new Pen(Color.FromArgb(170, 195, 225), 1.4f))
+                using (var pen = new Pen(Ui.BorderStrong, 1f))
                 {
                     pen.DashStyle = System.Drawing.Drawing2D.DashStyle.Dash;
                     e.Graphics.DrawRectangle(pen, 1, 1,
@@ -176,7 +176,7 @@ namespace YoloTrainer
                 ReadOnly = true,
                 ScrollBars = ScrollBars.Vertical,
                 BorderStyle = BorderStyle.FixedSingle,
-                BackColor = Color.FromArgb(250, 251, 253),
+                BackColor = Ui.Surface,
                 ForeColor = Ui.Text,
                 Font = new Font("Consolas", 8.5F),
                 Location = new Point(16, 406),

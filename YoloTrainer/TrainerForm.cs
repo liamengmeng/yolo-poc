@@ -14,8 +14,9 @@ using System.Windows.Forms;
 namespace YoloTrainer
 {
     /// <summary>
-    /// YOLO 训练工具：选数据集 -> 预检 -> 切片 -> 训练（实时轮次/指标）-> 导出/部署。
+    /// YOLO 训练工具：选数据集 -> 自动预检 -> 自动推荐参数 -> 切片 -> 训练（实时指标/日志）-> 导出/部署。
     /// 训练本体在 Python 侧 train_server.py 跑，本界面只发请求、读 JSON 进度行。
+    /// 交互原则：用户只做「选目录 → 点开始训练」两件事，其余（探测硬件、推荐参数、检查数据）都自动完成。
     /// </summary>
     public partial class TrainerForm : Form
     {
@@ -26,15 +27,18 @@ namespace YoloTrainer
         private string _best;          // 训练完成的 best.pt
         private string _onnx;
         private string _ov;
-        private Dictionary<string, object> _hw;    // 硬件探测结果（ready 阶段带回）
-
-        // ---- 动态创建的第二行参数控件（Designer 不动，运行时 Add 到 cardParam） ----
-        private ComboBox _cboImgsz, _cboDevice, _cboOptimizer;
-        private NumericUpDown _numWorkers, _numLr0;
-        private CheckBox _chkCosAnneal;
-        private Label _lblHw, _lblImgsz, _lblDevice, _lblOpt, _lblWorkers, _lblLr0;
-        private UiButton _btnPreset;
-        private Label _lblModelDesc, _lblParamTip;
+        private string _workDir;       // 本次训练输出目录
+        private string _logPath;       // 本次训练日志文件
+        private Dictionary<string, object> _hw;      // 硬件探测结果
+        private Dictionary<string, object> _lastScan; // 最近一次数据集检查报告
+        private bool _scanOk;
+        private bool _serviceReady;
+        private int _presetSeq;
+        private DateTime _t0;          // 本次训练开始时间
+        private DateTime _phaseT0;     // 当前阶段开始时间
+        private int _savedDeviceIdx = -1;
+        private bool _loading;
+        private readonly System.Windows.Forms.Timer _presetTimer = new System.Windows.Forms.Timer { Interval = 350 };
         private ToolTip _tip;
 
         /// <summary>各模型的规模/速度/显存特点，选中时显示在参数卡底部。</summary>
@@ -61,17 +65,35 @@ namespace YoloTrainer
         public TrainerForm()
         {
             InitializeComponent();
-            BuildExtraControls();
-            ApplyResponsiveLayout();
 
-            cboModel.SelectedIndex = 0;
-            FormClosing += (s, e) => KillProc();
+            // 下拉默认值（稍后可能被上次保存的设置覆盖）
+            cboModel.SelectedItem = "yolo26l";
+            cboImgsz.SelectedIndex = 0;
+            cboDevice.SelectedIndex = 0;
+            cboOptimizer.SelectedIndex = 0;
+
+            LoadSettings();
+
+            cboModel.SelectedIndexChanged += (s, e) =>
+            {
+                UpdateModelDesc();
+                if (_loading) return;
+                SchedulePreset();
+                SaveSettings();
+            };
+            _presetTimer.Tick += (s, e) =>
+            {
+                _presetTimer.Stop();
+                RequestPreset();
+            };
+            FormClosing += OnFormClosing;
+            UpdateModelDesc();
+            SetupTooltips();
             PlaceOnPrimaryScreen();
         }
 
         /// <summary>
         /// 主屏工作区居中；放不下时退到左上角，保证标题栏始终可拖动。
-        /// 避免 CenterScreen 在多屏 / 已断开副屏的情况下把窗口算到屏幕外。
         /// </summary>
         private void PlaceOnPrimaryScreen()
         {
@@ -89,221 +111,128 @@ namespace YoloTrainer
                 Location = new Point(wa.Left, wa.Top);
         }
 
-        // ============================================================
-        // 第二行参数控件（动态创建，保持 Designer 文件零改动）
-        // ============================================================
-
-        private void BuildExtraControls()
+        private void SetupTooltips()
         {
-            // ---- 先把原来在行 1 的 batch/patience 挪到行 2 右侧（行 1 现在让给 imgsz + device） ----
-            lblBatch.Location = new Point(16, 86);
-            numBatch.Location = new Point(54, 82);
-
-            lblPatience.Location = new Point(126, 86);
-            numPatience.Location = new Point(168, 82);
-
-            // ---- 行 2 中间：imgsz ----
-            _lblImgsz = new Label { Text = "尺寸", AutoSize = true,
-                Location = new Point(246, 86), ForeColor = Ui.Muted, BackColor = Color.Transparent,
-                Font = Ui.Font(9F) };
-            _cboImgsz = new ComboBox
-            {
-                FlatStyle = FlatStyle.Flat,
-                Font = Ui.Font(9F),
-                Location = new Point(282, 81),
-                Size = new Size(72, 25),
-                DropDownStyle = ComboBoxStyle.DropDownList
-            };
-            _cboImgsz.Items.AddRange(new object[] { 640, 960, 1280, 1920, 2560 });
-            _cboImgsz.SelectedIndex = 0;   // 默认 640
-
-            // ---- 行 2 右侧：device ----
-            _lblDevice = new Label { Text = "设备", AutoSize = true,
-                Location = new Point(366, 86), ForeColor = Ui.Muted, BackColor = Color.Transparent,
-                Font = Ui.Font(9F) };
-            _cboDevice = new ComboBox
-            {
-                FlatStyle = FlatStyle.Flat,
-                Font = Ui.Font(9F),
-                Location = new Point(402, 81),
-                Size = new Size(120, 25),
-                DropDownStyle = ComboBoxStyle.DropDownList
-            };
-            _cboDevice.Items.Add("auto");       // ready 之后根据探测动态填充
-            _cboDevice.SelectedIndex = 0;
-
-            // ---- 推荐按钮 ----
-            _btnPreset = new UiButton
-            {
-                Kind = UiButtonKind.Secondary,
-                Text = "自动推荐",
-                Location = new Point(532, 80),
-                Size = new Size(100, 30),
-                Anchor = AnchorStyles.Top | AnchorStyles.Right
-            };
-            _btnPreset.Click += (s, e) => RequestPreset();
-
-            // ---- workers ----
-            _lblWorkers = new Label { Text = "进程", AutoSize = true,
-                Location = new Point(644, 86), ForeColor = Ui.Muted, BackColor = Color.Transparent,
-                Font = Ui.Font(9F) };
-            _numWorkers = new NumericUpDown
-            {
-                BorderStyle = BorderStyle.FixedSingle,
-                Font = Ui.Font(9F),
-                Location = new Point(680, 82),
-                Size = new Size(54, 23),
-                Minimum = 0, Maximum = 16, Value = 4
-            };
-
-            // ---- lr0 ----
-            _lblLr0 = new Label { Text = "LR", AutoSize = true,
-                Location = new Point(742, 86), ForeColor = Ui.Muted, BackColor = Color.Transparent,
-                Font = Ui.Font(9F) };
-            _numLr0 = new NumericUpDown
-            {
-                BorderStyle = BorderStyle.FixedSingle,
-                Font = Ui.Font(9F),
-                Location = new Point(770, 82),
-                Size = new Size(68, 23),
-                DecimalPlaces = 4, Increment = 0.001M,
-                Minimum = 0.0001M, Maximum = 0.1M, Value = 0.01M
-            };
-
-            // ---- cos annealing ----
-            _chkCosAnneal = new CheckBox
-            {
-                Text = "余弦退火",
-                AutoSize = true,
-                Location = new Point(848, 84),
-                ForeColor = Ui.Text, BackColor = Color.Transparent,
-                Font = Ui.Font(9F)
-            };
-
-            // ---- optimizer：藏在右下角一个小下拉（默认 auto，大部分人不用改） ----
-            _lblOpt = new Label { Text = "优化器", AutoSize = true,
-                Location = new Point(126, 50), ForeColor = Ui.Muted, BackColor = Color.Transparent,
-                Font = Ui.Font(9F), Visible = false };   // 先隐藏，有需要再开
-            _cboOptimizer = new ComboBox
-            {
-                FlatStyle = FlatStyle.Flat,
-                Font = Ui.Font(9F),
-                Location = new Point(176, 45),
-                Size = new Size(96, 25),
-                DropDownStyle = ComboBoxStyle.DropDownList,
-                Visible = false
-            };
-            _cboOptimizer.Items.AddRange(new object[] { "auto", "SGD", "AdamW", "Adam" });
-            _cboOptimizer.SelectedIndex = 0;
-
-            // ---- 全部加到 cardParam ----
-            cardParam.Controls.AddRange(new Control[] {
-                _lblImgsz, _cboImgsz,
-                _lblDevice, _cboDevice,
-                _btnPreset,
-                _lblWorkers, _numWorkers,
-                _lblLr0, _numLr0,
-                _chkCosAnneal,
-                _lblOpt, _cboOptimizer,
-            });
-
-            // ---- 硬件信息标签（放在标题下面） ----
-            _lblHw = new Label
-            {
-                AutoSize = true,
-                BackColor = Color.Transparent,
-                Font = Ui.Font(9F),
-                ForeColor = Ui.Accent,
-                Location = new Point(22, 66),
-                Text = "点击“开始训练”将自动探测硬件…"
-            };
-            this.Controls.Add(_lblHw);
-
-            // ---- 参数卡底部常驻说明：左边跟着模型变，右边是固定要点 ----
-            _lblModelDesc = new Label
-            {
-                AutoSize = false,
-                Size = new Size(516, 16),
-                Location = new Point(16, 108),
-                ForeColor = Ui.Muted,
-                BackColor = Color.Transparent,
-                Font = Ui.Font(8F),
-                AutoEllipsis = true,
-            };
-            _lblParamTip = new Label
-            {
-                AutoSize = false,
-                Size = new Size(400, 16),
-                Location = new Point(538, 108),
-                ForeColor = Ui.Muted,
-                BackColor = Color.Transparent,
-                Font = Ui.Font(8F),
-                AutoEllipsis = true,
-                Text = "尺寸 = 训练时把图缩放到的边长，越大越准越慢 · 余弦退火 = 学习率平滑衰减",
-            };
-            cardParam.Controls.AddRange(new Control[] { _lblModelDesc, _lblParamTip });
-
-            cboModel.SelectedIndexChanged += (s, e) => UpdateModelDesc();
-            UpdateModelDesc();
-
-            // ---- 悬停说明 ----
-            _tip = new ToolTip { AutoPopDelay = 20000, InitialDelay = 200, ReshowDelay = 100 };
+            _tip = new ToolTip { AutoPopDelay = 20000, InitialDelay = 220, ReshowDelay = 120 };
             _tip.SetToolTip(cboModel,
                 "n / s = 小模型，速度快，适合 K230 等边缘设备\n" +
                 "m = 中等，精度与速度平衡\n" +
                 "l / x = 大模型，精度最高，但需要大显存\n" +
-                "YOLO11 与 YOLOv8 用法相同，同规模下 YOLO11 精度通常更好");
-            _tip.SetToolTip(_cboImgsz,
+                "切换模型后会自动重新推荐 batch 等参数");
+            _tip.SetToolTip(cboImgsz,
                 "尺寸 imgsz：训练/推理时把图像缩放到的边长（像素）。\n" +
-                "图像会先等比缩放到 imgsz×imgsz 再送进网络。\n" +
-                "640：最快，小目标容易糊\n" +
-                "960 / 1280：针脚这类小目标更清晰，推荐\n" +
-                "1920 / 2560：细节最全，但速度慢、显存占用成倍增加");
-            _tip.SetToolTip(_chkCosAnneal,
+                "本项目先切成 640×640 小块再训练，所以这里固定 640 即可。");
+            _tip.SetToolTip(chkCosAnneal,
                 "余弦退火 cos_lr：学习率按余弦曲线从 lr0 平滑衰减到很小。\n" +
-                "训练前期步子大、收敛快；后期步子小、更精细。\n" +
-                "一般比阶梯式衰减收敛更稳，建议勾选。");
-            _tip.SetToolTip(_numLr0,
-                "初始学习率 lr0：控制每步更新幅度。\n" +
-                "0.01 = 常用起点；太大容易发散，太小收敛很慢。");
+                "前期步子大收敛快，后期步子小更精细，一般比阶梯衰减更稳。可勾选试试。");
+            _tip.SetToolTip(numLr0,
+                "初始学习率 lr0：控制每步更新幅度。\n0.01 = 常用起点；太大容易发散，太小收敛很慢。");
             _tip.SetToolTip(numBatch,
-                "批大小 batch：一次喂给网络多少张图，凑满一批才更新一次权重。\n" +
-                "大一点：梯度更稳、吞吐更高，但显存占用成倍增加\n" +
-                "小一点：显存省，但每步噪声大、训练更慢\n" +
-                "显存不足报 OOM 时，第一个就降它。");
+                "批大小 batch：一次喂给网络多少张图。\n" +
+                "大一点梯度更稳、吞吐更高，但显存占用成倍增加；显存不足时第一个降它。\n" +
+                "不用自己算：换模型 / 点「恢复推荐值」会按本机显存自动给。");
             _tip.SetToolTip(numPatience,
                 "耐心值 patience（早停）：连续多少轮 mAP 没有变好就自动停训。\n" +
-                "例如设 20、总轮数 60：第 15 轮出现最好成绩，之后 20 轮都没超过，\n" +
-                "就在第 35 轮自动停止，省下剩余时间，也避免过拟合。\n" +
-                "样本少（几十张）时前期波动大，别设太小，20~30 比较稳。");
-            _tip.SetToolTip(_numWorkers,
-                "数据加载进程数 workers。Windows 上 GPU 训练 8 左右够用，CPU 训练建议 4。");
-            _tip.SetToolTip(_btnPreset,
-                "根据本机显卡/CPU 自动推荐 batch、尺寸、进程数和学习率");
-            _tip.SetToolTip(btnProbe,
-                "重新探测本机是否可用 CUDA、显卡型号与显存，结果会显示在标题下方");
+                "设 20、共 60 轮：若第 15 轮最好，之后 20 轮没超过，就在第 35 轮自动停止。\n" +
+                "样本少时波动大，20~30 比较稳。");
+            _tip.SetToolTip(numWorkers,
+                "数据加载进程数 workers。Windows 上 GPU 训练 8 左右够用。");
+            _tip.SetToolTip(btnPreset, "按当前模型 + 本机显卡重新推荐 batch / 尺寸 / 进程数 / 学习率");
+            _tip.SetToolTip(btnEnv, "检查 Python、Torch、CUDA、YOLO 依赖是否完整");
+            _tip.SetToolTip(btnScan, "重新读取图片目录和标注目录，统计可用样本与类别分布");
+            _tip.SetToolTip(btnClearLog, "清空界面上的日志文字（已写入磁盘的日志文件不受影响）");
         }
 
-        private void ApplyResponsiveLayout()
+        // ============================================================
+        // 记住上次的目录和参数
+        // ============================================================
+
+        private static string SettingsPath
         {
-            // cardParam 从单行 84px 扩展到两行 128px
-            cardParam.Height = 132;
+            get
+            {
+                string dir = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "YoloTrainer");
+                return Path.Combine(dir, "settings.json");
+            }
+        }
 
-            // cardParam 下面的控件整体下移 +48px，让出第二行
-            progressBar.Top += 48;
-            lblEpoch.Top += 48;
-            lblEta.Top += 48;
-            cardEpochs.Top += 48;
-            cardLog.Top += 48;
+        private void LoadSettings()
+        {
+            try
+            {
+                if (!File.Exists(SettingsPath)) return;
+                var d = _json.Deserialize<Dictionary<string, object>>(File.ReadAllText(SettingsPath, Encoding.UTF8));
+                if (d == null) return;
+                _loading = true;
+                object v;
 
-            // cardEpochs / cardLog 高度相应缩短，避开底部按钮
-            cardEpochs.Height -= 44;
-            cardLog.Height -= 44;
+                if (d.TryGetValue("images", out v) && v != null) txtImages.Text = S(v);
+                if (d.TryGetValue("labels", out v) && v != null) txtLabels.Text = S(v);
 
-            // Form 整体加高
-            this.ClientSize = new Size(this.ClientSize.Width, this.ClientSize.Height + 48);
-            // 最小尺寸放宽到 1366x768 也能打开（原 1000x828 在低分屏会超出工作区）
-            this.MinimumSize = new Size(880, 600);
+                if (d.TryGetValue("model", out v) && v != null && cboModel.Items.Contains(S(v)))
+                    cboModel.SelectedItem = S(v);
+
+                if (d.TryGetValue("epochs", out v)) numEpochs.Value = Clamp(D(v), numEpochs.Minimum, numEpochs.Maximum);
+                if (d.TryGetValue("batch", out v)) numBatch.Value = Clamp(D(v), numBatch.Minimum, numBatch.Maximum);
+                if (d.TryGetValue("lr0", out v)) numLr0.Value = Clamp(D(v), numLr0.Minimum, numLr0.Maximum);
+                if (d.TryGetValue("workers", out v)) numWorkers.Value = Clamp(D(v), numWorkers.Minimum, numWorkers.Maximum);
+                if (d.TryGetValue("patience", out v)) numPatience.Value = Clamp(D(v), numPatience.Minimum, numPatience.Maximum);
+
+                if (d.TryGetValue("imgsz", out v) && v != null && cboImgsz.Items.Contains(S(v)))
+                    cboImgsz.SelectedItem = S(v);
+
+                if (d.TryGetValue("optimizer", out v) && v != null && cboOptimizer.Items.Contains(S(v)))
+                    cboOptimizer.SelectedItem = S(v);
+
+                if (d.TryGetValue("cos", out v)) chkCosAnneal.Checked = D(v) > 0;
+                if (d.TryGetValue("savedDeviceIdx", out v)) _savedDeviceIdx = I(v);
+            }
+            catch { }
+            finally { _loading = false; }
+        }
+
+        private void SaveSettings()
+        {
+            if (_loading) return;
+            try
+            {
+                var d = new Dictionary<string, object>
+                {
+                    { "images", txtImages.Text },
+                    { "labels", txtLabels.Text },
+                    { "model", S(cboModel.SelectedItem) },
+                    { "epochs", (int)numEpochs.Value },
+                    { "batch", (int)numBatch.Value },
+                    { "imgsz", S(cboImgsz.SelectedItem) },
+                    { "lr0", (double)numLr0.Value },
+                    { "workers", (int)numWorkers.Value },
+                    { "patience", (int)numPatience.Value },
+                    { "optimizer", S(cboOptimizer.SelectedItem) },
+                    { "cos", chkCosAnneal.Checked ? 1 : 0 },
+                    { "savedDeviceIdx", _savedDeviceIdx >= 0 ? _savedDeviceIdx : (cboDevice.SelectedIndex < 0 ? 0 : cboDevice.SelectedIndex) },
+                };
+                Directory.CreateDirectory(Path.GetDirectoryName(SettingsPath));
+                File.WriteAllText(SettingsPath, _json.Serialize(d), new UTF8Encoding(false));
+            }
+            catch { }
+        }
+
+        // ============================================================
+        // 日志
+        // ============================================================
+
+        private void AppendLog(string s)
+        {
+            string line = DateTime.Now.ToString("HH:mm:ss ") + s;
+            txtLog.AppendText(line + Environment.NewLine);
+            if (!string.IsNullOrEmpty(_logPath))
+            {
+                try { File.AppendAllText(_logPath, line + Environment.NewLine, Encoding.UTF8); }
+                catch { }
+            }
+            txtLog.SelectionStart = txtLog.TextLength;
+            txtLog.ScrollToCaret();
         }
 
         // ============================================================
@@ -341,7 +270,7 @@ namespace YoloTrainer
             if (string.IsNullOrEmpty(py) || !File.Exists(py) ||
                 string.IsNullOrEmpty(script) || !File.Exists(script))
             {
-                AppendLog("配置缺失：请在 App.config 设置 YoloPython / YoloTrainScript");
+                AppendLog("配置缺失：找不到 Python 或 train_server.py（请检查 App.config 的 YoloPython / YoloTrainScript）");
                 return false;
             }
             ProcessStartInfo psi = new ProcessStartInfo
@@ -362,6 +291,8 @@ namespace YoloTrainer
 
             Thread reader = new Thread(ReaderLoop) { IsBackground = true };
             reader.Start();
+            AppendLog("已启动训练服务（Python 进程 pid=" + _proc.Id + "），正在探测硬件…");
+            _serviceReady = false;
             return true;
         }
 
@@ -381,11 +312,17 @@ namespace YoloTrainer
             catch { }
             BeginInvoke((Action)(() =>
             {
+                _serviceReady = false;
                 if (_running)
                 {
                     _running = false;
                     SetBusy(false);
-                    AppendLog("训练进程已退出（可能被取消）");
+                    AppendLog("训练进程意外退出（可能被取消或崩溃），请查看日志末尾的报错");
+                    lblEta.Text = "训练中断";
+                }
+                else
+                {
+                    AppendLog("训练服务已退出");
                 }
             }));
         }
@@ -403,16 +340,11 @@ namespace YoloTrainer
         private const string DefaultTrainScript = "train_server.py";
         private const string DefaultWeightsDir = @"runs\poc\weights";
 
-        /// <summary>
-        /// 项目根目录：从 exe 所在目录向上查找包含 train_server.py 的目录。
-        /// 这样整个 yolo-poc 目录可以随意搬迁/改名，无需改配置。
-        /// </summary>
         internal static string AppRoot
         {
             get
             {
                 if (_appRoot != null) return _appRoot;
-                // 优先用 exe 实际所在目录（BaseDirectory 在宿主加载场景下可能是宿主目录）
                 string start = null;
                 try { start = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location); }
                 catch { }
@@ -438,7 +370,6 @@ namespace YoloTrainer
             string v = ConfigurationManager.AppSettings[key];
             if (string.IsNullOrEmpty(v)) v = fallback;
             if (string.IsNullOrEmpty(v)) return v;
-            // 绝对路径直接用；相对路径按项目根解析
             if (Path.IsPathRooted(v)) return Path.GetFullPath(v);
             return Path.GetFullPath(Path.Combine(AppRoot, v));
         }
@@ -447,10 +378,6 @@ namespace YoloTrainer
         private static double D(object o) { double v; return double.TryParse(S(o), out v) ? v : 0; }
         private static int I(object o) { return (int)Math.Round(D(o)); }
 
-        /// <summary>
-        /// JavaScriptSerializer 把 JSON 数组反序列化成 object[]，不是 List&lt;object&gt;。
-        /// 统一转成 List，避免 as List&lt;object&gt; 恒为 null。
-        /// </summary>
         internal static List<object> AsList(object o)
         {
             if (o == null) return null;
@@ -463,8 +390,14 @@ namespace YoloTrainer
             return null;
         }
 
+        private static string Fmt(object o, string fmt)
+        {
+            if (o == null || S(o) == "") return "-";
+            return D(o).ToString(fmt);
+        }
+
         // ============================================================
-        // 进度行处理（新增 ready/preset/device 阶段）
+        // 进度行处理
         // ============================================================
 
         private void HandleLine(Dictionary<string, object> m)
@@ -474,38 +407,55 @@ namespace YoloTrainer
             string stage = S(stageObj);
             switch (stage)
             {
+                case "ready":
                 case "hw":
                 {
-                    // 「检测设备」按钮的返回
                     _hw = m.ContainsKey("hw") ? m["hw"] as Dictionary<string, object> : null;
-                    _lblHw.Text = FormatHw(_hw);
+                    lblHw.Text = FormatHw(_hw);
+                    LogEnv(_hw, stage == "hw");
                     PopulateDeviceCombo(_hw);
-                    AppendLog("设备检测：" + FormatHw(_hw));
-                    break;
-                }
-
-                case "ready":
-                {
-                    _hw = m["hw"] as Dictionary<string, object>;
-                    _lblHw.Text = FormatHw(_hw);
-                    PopulateDeviceCombo(_hw);
-                    AppendLog("训练服务就绪：" + FormatHw(_hw));
+                    if (!_serviceReady)
+                    {
+                        _serviceReady = true;
+                        // 第一次连上且没有历史参数：自动按硬件推荐一次
+                        if (!File.Exists(SettingsPath)) RequestPreset();
+                    }
                     break;
                 }
 
                 case "preset":
                 {
                     ApplyPreset(m);
-                    AppendLog("自动推荐：" + (m.ContainsKey("reason") ? S(m["reason"]) : ""));
+                    string reason = m.ContainsKey("reason") ? S(m["reason"]) : "";
+                    AppendLog("自动推荐参数：" + reason);
+                    AppendLog(string.Format("  → Batch {0} · 尺寸 {1} · 进程 {2} · 学习率 {3} · 设备 {4}",
+                        S(m["batch"]), S(m["imgsz"]), S(m["workers"]), S(m["lr0"]), S(m["device"])));
                     break;
                 }
 
                 case "device":
                 {
-                    string info = string.Format("实际使用 device={0} amp={1} imgsz={2} batch={3} workers={4} optimizer={5} lr0={6}",
-                        S(m["device"]), S(m["amp"]), S(m["imgsz"]), S(m["batch"]),
-                        S(m["workers"]), S(m["optimizer"]), S(m["lr0"]));
-                    AppendLog("训练配置：" + info);
+                    string uiBatch = ((int)numBatch.Value).ToString();
+                    string uiImgsz = S(cboImgsz.SelectedItem);
+                    bool changed = uiBatch != S(m["batch"]) || uiImgsz != S(m["imgsz"]);
+                    AppendLog("实际训练配置：device=" + S(m["device"]) + " · amp=" + S(m["amp"]) +
+                              " · imgsz=" + S(m["imgsz"]) + " · batch=" + S(m["batch"]) +
+                              " · workers=" + S(m["workers"]) + " · optimizer=" + S(m["optimizer"]) +
+                              " · lr0=" + S(m["lr0"]) + " · patience=" + S(m["patience"]) +
+                              " · close_mosaic=" + S(m["close_mosaic"]) + " · cos_lr=" + S(m["cos_lr"]));
+                    if (changed)
+                        AppendLog("  注意：为适配显存，后端把界面参数自动调整为 Batch " + uiBatch + "→" + S(m["batch"]) +
+                                  "，尺寸 " + uiImgsz + "→" + S(m["imgsz"]));
+                    break;
+                }
+
+                case "info":
+                {
+                    bool exists = m.ContainsKey("weights_exists") && m["weights_exists"] is bool && (bool)m["weights_exists"];
+                    AppendLog("模型权重：" + S(m["weights"]) + (exists ? "（已找到）" : "（本地没有，训练时将自动下载）"));
+                    var names = AsList(m.ContainsKey("names") ? m["names"] : null);
+                    if (names != null && names.Count > 0)
+                        AppendLog("类别：" + string.Join(" / ", names.Select(S).ToArray()));
                     break;
                 }
 
@@ -514,34 +464,72 @@ namespace YoloTrainer
                     break;
 
                 case "split":
-                    AppendLog("划分完成：train " + I(m["train"]) + " 张 / val " + I(m["val"]) + " 张（按整图划分，防泄漏）");
+                {
+                    int tr = I(m["train"]), va = I(m["val"]);
+                    AppendLog("数据划分：train " + tr + " 张 / val " + va + " 张（按整图划分，同一张图的切片不会跨训练/验证）");
+                    if (va == 0) AppendLog("  警告：验证集为空，训练后无法评估 mAP，建议至少标注 2 张以上图片");
+                    _phaseT0 = DateTime.Now;
+                    lblEta.Text = "正在切片（640×640，重叠 128）…";
                     break;
+                }
+
+                case "tile_progress":
+                {
+                    int done = I(m["done"]), total = I(m["total"]);
+                    AppendLog(string.Format("切片 {0}/{1}：{2}（{3}，{4} 框）→ 保留正块 {5}，累计 {6} 块",
+                        done, total, S(m["image"]), m.ContainsKey("split") && S(m["split"]) == "val" ? "验证" : "训练",
+                        I(m["img_boxes"]), I(m["img_pos"]), I(m["tiles"])));
+                    lblEta.Text = "正在切片 " + done + "/" + total + " 张，已生成 " + I(m["tiles"]) + " 块…";
+                    break;
+                }
 
                 case "tile":
-                    AppendLog("切片完成：" + I(m["tiles"]) + " 块（正 " + I(m["pos"]) + " / 负 " + I(m["neg"]) + "），共 " + I(m["boxes"]) + " 个框实例");
+                {
+                    double sec = (DateTime.Now - _phaseT0).TotalSeconds;
+                    AppendLog(string.Format("切片完成：共 {0} 块（正样本 {1} / 负样本 {2}），{3} 个框实例，用时 {4:F1}s",
+                        I(m["tiles"]), I(m["pos"]), I(m["neg"]), I(m["boxes"]), sec));
                     break;
+                }
 
                 case "train_start":
                     progressBar.Maximum = Math.Max(1, I(m["epochs"]));
                     progressBar.Value = 0;
                     lvEpochs.Items.Clear();
-                    AppendLog("训练开始，共 " + I(m["epochs"]) + " 轮…");
+                    AppendLog("开始训练：共 " + I(m["epochs"]) + " 轮（首轮含初始化，会稍慢）…");
+                    lblEpoch.Text = "第 0/" + I(m["epochs"]) + " 轮";
+                    lblEta.Text = "第 1 轮进行中…";
                     break;
 
                 case "epoch":
                 {
                     int ep = I(m["epoch"]);
+                    int total = I(m["total"]);
                     double sec = D(m["seconds"]);
-                    double eta = D(m["eta_min"]);
-                    string lossTxt = m["box_loss"] == null ? "-" : D(m["box_loss"]).ToString("F3");
-                    string mapTxt = m["map50"] == null ? "-" : D(m["map50"]).ToString("F3");
+                    double etaMin = D(m["eta_min"]);
+                    bool best = m.ContainsKey("best") && m["best"] is bool && (bool)m["best"];
+                    string boxTxt = Fmt(m.ContainsKey("box_loss") ? m["box_loss"] : null, "F3");
+                    string clsTxt = Fmt(m.ContainsKey("cls_loss") ? m["cls_loss"] : null, "F3");
+                    string pTxt = Fmt(m.ContainsKey("precision") ? m["precision"] : null, "F2");
+                    string rTxt = Fmt(m.ContainsKey("recall") ? m["recall"] : null, "F2");
+                    string mapTxt = Fmt(m.ContainsKey("map50") ? m["map50"] : null, "F3");
+                    string map95Txt = Fmt(m.ContainsKey("map50_95") ? m["map50_95"] : null, "F3");
+
                     progressBar.Value = Math.Min(ep, progressBar.Maximum);
-                    lblEpoch.Text = "第 " + ep + "/" + I(m["total"]) + " 轮";
-                    lblEta.Text = "本轮 " + sec.ToString("F0") + "s  预计剩余 " + eta.ToString("F1") + " 分钟";
-                    lvEpochs.Items.Add(new ListViewItem(new[]
+                    lblEpoch.Text = "第 " + ep + "/" + total + " 轮";
+                    lblEta.Text = "本轮 " + sec.ToString("F1") + "s · 已用 " + ((DateTime.Now - _t0).TotalMinutes).ToString("F1") +
+                                  " min · 预计剩余 " + etaMin.ToString("F1") + " min";
+                    lvEpochs.BeginUpdate();
+                    var item = new ListViewItem(new[]
                     {
-                        ep.ToString(), lossTxt, mapTxt, sec.ToString("F0"), eta.ToString("F1"),
-                    }));
+                        ep.ToString(), boxTxt, clsTxt, pTxt, rTxt, mapTxt, map95Txt,
+                        sec.ToString("F1"), etaMin.ToString("F1"),
+                    });
+                    lvEpochs.Items.Add(item);
+                    lvEpochs.EndUpdate();
+                    lvEpochs.EnsureVisible(lvEpochs.Items.Count - 1);
+
+                    AppendLog(string.Format("第 {0}/{1} 轮 | box {2} cls {3} | P {4} R {5} | mAP50 {6} mAP50-95 {7} | {8:F1}s | 余 {9:F1} min{10}",
+                        ep, total, boxTxt, clsTxt, pTxt, rTxt, mapTxt, map95Txt, sec, etaMin, best ? "  ★最佳" : ""));
                     break;
                 }
 
@@ -552,43 +540,72 @@ namespace YoloTrainer
                     _best = S(m["best"]);
                     btnExport.Enabled = true;
                     btnDeploy.Enabled = true;
+                    btnOpenWork.Enabled = !string.IsNullOrEmpty(_workDir);
+
+                    double totalSec = (DateTime.Now - _t0).TotalSeconds;
+                    int epRun = m.ContainsKey("epochs_run") ? I(m["epochs_run"]) : 0;
+                    int epPlan = m.ContainsKey("epochs_planned") ? I(m["epochs_planned"]) : 0;
+                    int bestEp = m.ContainsKey("best_epoch") && m["best_epoch"] != null ? I(m["best_epoch"]) : 0;
                     var met = m["metrics"] as Dictionary<string, object>;
+                    double map50 = met != null && met.ContainsKey("map50") ? D(met["map50"]) : 0;
+                    double map95 = met != null && met.ContainsKey("map50_95") ? D(met["map50_95"]) : 0;
+
+                    AppendLog("════════ 训练结束 ════════");
+                    if (epRun > 0)
+                        AppendLog(string.Format("轮次：实际完成 {0}/{1} 轮（{2}）· 最佳第 {3} 轮 · 总用时 {4:F0}s",
+                            epRun, epPlan, epRun < epPlan ? "提前停止 / 早停" : "全部跑完", bestEp, totalSec));
                     if (met != null)
                     {
-                        AppendLog("训练完成：mAP50=" + D(met["map50"]).ToString("F3") +
-                                  "  mAP50-95=" + D(met["map50_95"]).ToString("F3"));
-                        var per = met["per_class"] as List<object>;
+                        AppendLog("验证结果：mAP50 = " + map50.ToString("F3") + " · mAP50-95 = " + map95.ToString("F3"));
+                        var per = AsList(met.ContainsKey("per_class") ? met["per_class"] : null);
                         if (per != null)
-                            foreach (var pc in per.OfType<Dictionary<string, object>>())
-                                AppendLog("  类 " + S(pc["name"]) + ": mAP50=" + D(pc["map50"]).ToString("F3"));
+                        {
+                            foreach (var o in per)
+                            {
+                                var pc = o as Dictionary<string, object>;
+                                if (pc == null) continue;
+                                AppendLog("  类别 " + S(pc["name"]) + "：mAP50 = " + Fmt(pc["map50"], "F3"));
+                            }
+                        }
+                        if (met.ContainsKey("val_error") && met["val_error"] != null)
+                            AppendLog("  验证阶段异常：" + S(met["val_error"]));
                     }
-                    lblResult.Text = "完成：" + _best + "（device=" + S(m["device"]) + "）";
-                    AppendLog("权重：" + _best);
+                    AppendLog("最佳权重：" + _best);
+                    AppendLog("输出目录：" + _workDir + "（runs\\train 下有 results.png、混淆矩阵、PR 曲线）");
+                    lblResult.Text = string.Format("完成 · mAP50 {0:F3} · 最佳第 {1} 轮 · best.pt 已生成", map50, bestEp);
+                    lblEta.Text = "训练完成，可导出或部署";
                     break;
                 }
 
                 case "exported":
+                {
                     _onnx = S(m["onnx"]);
                     _ov = S(m["openvino"]);
-                    AppendLog("导出完成：" + _onnx + (_ov == null ? "" : " / " + _ov));
+                    AppendLog("导出完成：");
+                    AppendLog("  ONNX：" + _onnx);
+                    if (!string.IsNullOrEmpty(_ov)) AppendLog("  OpenVINO：" + _ov);
+                    else AppendLog("  OpenVINO 未导出" + (m.ContainsKey("ov_error") && m["ov_error"] != null ? "：" + S(m["ov_error"]) : ""));
+                    lblEta.Text = "导出完成";
                     break;
+                }
 
                 case "error":
+                {
                     _running = false;
                     SetBusy(false);
-                    AppendLog("错误：" + S(m["error"]));
+                    AppendLog("✖ 错误：" + S(m["error"]));
+                    lblEta.Text = "出错了，看日志末尾";
+                    if (lblEpoch.Text == "准备中…" || lblEpoch.Text == "未开始")
+                        lblEpoch.Text = "已中止";
                     break;
+                }
 
                 default:
-                    AppendLog("未知行：" + string.Join(" ", m.Select(kv => kv.Key + "=" + kv.Value)));
+                    AppendLog("[" + stage + "] " + string.Join(" ", m.Select(kv => kv.Key + "=" + kv.Value).ToArray()));
                     break;
             }
         }
 
-        /// <summary>
-        /// 把后端探测结果格式化成一行文字。所有字段都按"可能缺失"处理：
-        /// 早期版本 probe_hw 在 CPU 机器上不返回 gpus，直接取键会抛 KeyNotFoundException。
-        /// </summary>
         private string FormatHw(Dictionary<string, object> hw)
         {
             if (hw == null) return "未知硬件";
@@ -605,7 +622,8 @@ namespace YoloTrainer
             object gv;
             if (hw.TryGetValue("gpus", out gv)) gpus = AsList(gv);
 
-            string torch = S(hw.ContainsKey("torch") ? hw["torch"] : "?");
+            string torch = hw.ContainsKey("torch") && hw["torch"] != null ? S(hw["torch"]) : "?";
+            string ul = hw.ContainsKey("ultralytics") && hw["ultralytics"] != null ? S(hw["ultralytics"]) : null;
 
             if (cuda && gpus != null && gpus.Count > 0)
             {
@@ -613,16 +631,42 @@ namespace YoloTrainer
                 string name = g != null && g.ContainsKey("name") ? S(g["name"]) : "GPU";
                 string mem = g != null && g.ContainsKey("mem_gb") ? S(g["mem_gb"]) : "?";
                 string more = gpus.Count > 1 ? "（共 " + gpus.Count + " 块）" : "";
-                return "CUDA ✓ | " + name + " | " + mem + "GB" + more + " | Torch " + torch;
+                return "CUDA ✓  " + name + " " + mem + "GB" + more + "  ·  Torch " + torch +
+                       (ul != null ? "  ·  Ultralytics " + ul : "");
             }
-            return "CPU 模式（未检测到 CUDA） | Torch " + torch;
+            return "CPU 模式（未检测到 CUDA）  ·  Torch " + torch + (ul != null ? "  ·  Ultralytics " + ul : "");
+        }
+
+        private void LogEnv(Dictionary<string, object> hw, bool reprobe)
+        {
+            if (hw == null) return;
+            AppendLog((reprobe ? "重新检测设备：" : "训练服务就绪：") + FormatHw(hw));
+            string py = hw.ContainsKey("python") ? S(hw["python"]) : null;
+            string exe = hw.ContainsKey("python_exe") ? S(hw["python_exe"]) : null;
+            if (!string.IsNullOrEmpty(py)) AppendLog("  Python " + py + (exe != null ? "（" + exe + "）" : ""));
+            string ul = hw.ContainsKey("ultralytics") ? S(hw["ultralytics"]) : null;
+            string torch = hw.ContainsKey("torch") ? S(hw["torch"]) : null;
+            string cu = hw.ContainsKey("cuda_version") ? S(hw["cuda_version"]) : null;
+            AppendLog("  Torch " + (torch ?? "未安装") + (cu != null ? "（CUDA " + cu + "）" : "") +
+                      (ul != null ? " · Ultralytics " + ul : ""));
+            var gpus = hw.ContainsKey("gpus") ? AsList(hw["gpus"]) : null;
+            if (gpus != null)
+                foreach (var o in gpus)
+                {
+                    var g = o as Dictionary<string, object>;
+                    if (g == null) continue;
+                    AppendLog("  GPU " + S(g["idx"]) + "：" + S(g["name"]) + " · " + S(g["mem_gb"]) + "GB");
+                }
         }
 
         private void PopulateDeviceCombo(Dictionary<string, object> hw)
         {
-            _cboDevice.Items.Clear();
-            _cboDevice.Items.Add("auto");
-            _cboDevice.Items.Add("CPU");
+            int keep = cboDevice.SelectedIndex;
+            if (_savedDeviceIdx >= 0) { keep = _savedDeviceIdx; _savedDeviceIdx = -1; }
+
+            cboDevice.Items.Clear();
+            cboDevice.Items.Add("自动（推荐）");
+            cboDevice.Items.Add("CPU");
 
             bool cuda = false;
             object cv;
@@ -638,94 +682,138 @@ namespace YoloTrainer
                     {
                         var g = gpus[i] as Dictionary<string, object>;
                         if (g == null) continue;
-                        _cboDevice.Items.Add(string.Format("GPU {0}: {1} ({2}GB)",
+                        cboDevice.Items.Add(string.Format("GPU {0}: {1}（{2}GB）",
                             i,
                             g.ContainsKey("name") ? S(g["name"]) : "GPU",
                             g.ContainsKey("mem_gb") ? S(g["mem_gb"]) : "?"));
                     }
             }
-            _cboDevice.SelectedIndex = 0;
+            if (keep < 0 || keep >= cboDevice.Items.Count) keep = 0;
+            cboDevice.SelectedIndex = keep;
         }
 
-        /// <summary>模型下拉变化时更新底部说明文字。</summary>
         private void UpdateModelDesc()
         {
             string m = S(cboModel.SelectedItem);
-            if (m == null || _lblModelDesc == null) return;
+            if (m == null || lblModelDesc == null) return;
             string desc;
-            _lblModelDesc.Text = ModelDesc.TryGetValue(m, out desc)
-                ? desc
-                : m + " · 自定义模型";
+            lblModelDesc.Text = ModelDesc.TryGetValue(m, out desc) ? desc : m + " · 自定义模型";
         }
 
         private void ApplyPreset(Dictionary<string, object> p)
         {
-            // batch / imgsz / workers / lr / cos / optimizer 全部由 Python 端推荐
             numBatch.Value = Clamp(D(p["batch"]), numBatch.Minimum, numBatch.Maximum);
-            _cboImgsz.Text = S(p["imgsz"]);
-            _numWorkers.Value = Clamp(D(p["workers"]), _numWorkers.Minimum, _numWorkers.Maximum);
-            _numLr0.Value = Clamp(D(p["lr0"]), _numLr0.Minimum, _numLr0.Maximum);
+            SetCombo(cboImgsz, S(p["imgsz"]));
+            numWorkers.Value = Clamp(D(p["workers"]), numWorkers.Minimum, numWorkers.Maximum);
+            numLr0.Value = Clamp(D(p["lr0"]), numLr0.Minimum, numLr0.Maximum);
+            chkCosAnneal.Checked = D(p.ContainsKey("cos_lr") ? p["cos_lr"] : false) > 0;
+            if (p.ContainsKey("optimizer"))
+            {
+                string opt = S(p["optimizer"]);
+                if (cboOptimizer.Items.Contains(opt)) cboOptimizer.SelectedItem = opt;
+            }
 
             if (p.ContainsKey("device") && S(p["device"]) == "cpu")
             {
-                _cboDevice.SelectedIndex = _cboDevice.Items.IndexOf("CPU");
+                int idx = cboDevice.Items.IndexOf("CPU");
+                if (idx >= 0) cboDevice.SelectedIndex = idx;
             }
             else if (p.ContainsKey("device"))
             {
-                // GPU 0 / GPU 1 ...
                 string s = "GPU " + S(p["device"]);
-                int idx = _cboDevice.Items.Cast<string>().ToList().FindIndex(x => x.StartsWith(s));
-                if (idx < 0) idx = 0;
-                _cboDevice.SelectedIndex = idx;
+                int idx = cboDevice.Items.Cast<object>().Select(S).ToList().FindIndex(x => x.StartsWith(s));
+                cboDevice.SelectedIndex = idx < 0 ? 0 : idx;
             }
+            SaveSettings();
+        }
 
-            _chkCosAnneal.Checked = D(p.ContainsKey("cos_lr") ? p["cos_lr"] : false) > 0;
+        private static void SetCombo(ComboBox cb, string text)
+        {
+            if (text == null) return;
+            int idx = cb.Items.Cast<object>().Select(S).ToList().IndexOf(text);
+            if (idx >= 0) cb.SelectedIndex = idx;
+            else if (cb.Items.Count > 0) cb.SelectedIndex = 0;
         }
 
         private static decimal Clamp(double v, decimal min, decimal max)
         {
-            decimal d = (decimal)v;
+            decimal d;
+            try { d = (decimal)v; } catch { d = min; }
             if (d < min) return min;
             if (d > max) return max;
             return d;
         }
 
         // ============================================================
-        // 扫描结果展示
+        // 数据集检查结果展示
         // ============================================================
 
         private void PrintScan(Dictionary<string, object> r)
         {
             if (r == null) return;
-            AppendLog("预检：图片 " + I(r["images"]) + " 张，有标注 " + I(r["labeled"]) + " 张");
+            _lastScan = r;
+            int dirImages = r.ContainsKey("dir_images") ? I(r["dir_images"]) : I(r["images"]);
+            int labelFiles = r.ContainsKey("label_files") ? I(r["label_files"]) : 0;
+            int labeled = I(r["labeled"]);
+            int emptyCnt = AsList(r.ContainsKey("empty_label") ? r["empty_label"] : null) != null
+                ? AsList(r["empty_label"]).Count : 0;
+            int unlabeledCnt = AsList(r.ContainsKey("unlabeled") ? r["unlabeled"] : null) != null
+                ? AsList(r["unlabeled"]).Count : 0;
+            var missing = AsList(r.ContainsKey("missing_image") ? r["missing_image"] : null);
+            int missingCnt = missing != null ? missing.Count : 0;
+
+            AppendLog(string.Format("数据检查：图片目录 {0} 张 · 标注文件 {1} 个 → 有框可用 {2} 张，空标签 {3} 张，缺图片 {4} 张",
+                dirImages, labelFiles, labeled, emptyCnt, missingCnt));
+            if (unlabeledCnt > 0)
+                AppendLog("  有 " + unlabeledCnt + " 张图片没有对应标注，不会参与训练（若是待标注数据，请先补标注）");
+            if (missingCnt > 0)
+                AppendLog("  警告：" + missingCnt + " 个标注找不到同名图片，已被忽略，例如：" + S(missing[0]));
+
             var cls = r["classes"] as Dictionary<string, object>;
-            if (cls != null)
+            int totalBoxes = 0;
+            if (cls != null && cls.Count > 0)
             {
                 foreach (var kv in cls.OrderBy(k => I(k.Value)))
                 {
-                    string warn = I(kv.Value) < 5 ? "  <- 警告：框数过少，该类几乎学不会" : "";
-                    AppendLog("  类 " + kv.Key + ": " + I(kv.Value) + " 个框" + warn);
+                    int n = I(kv.Value);
+                    totalBoxes += n;
+                    string warn = n < 5 ? "   ← 框数过少，该类几乎学不会" : "";
+                    AppendLog("  类别 class" + kv.Key + "：" + n + " 个框" + warn);
                 }
             }
-            var mw = r["missing_image"] as List<object>;
-            if (mw != null && mw.Count > 0)
-                AppendLog("  警告：" + mw.Count + " 个标注找不到对应图片");
-            var bwList = r["box_w"] as List<object>;
+            var bwList = AsList(r.ContainsKey("box_w") ? r["box_w"] : null);
+            var bhList = AsList(r.ContainsKey("box_h") ? r["box_h"] : null);
             if (bwList != null && bwList.Count > 0)
             {
                 var bw = bwList.Select(D).ToList();
-                AppendLog("  框尺寸：宽 " + bw.Min().ToString("F0") + "~" + bw.Max().ToString("F0") + "px（小目标将自动切块训练）");
+                string hTxt = "";
+                if (bhList != null && bhList.Count > 0)
+                {
+                    var bh = bhList.Select(D).ToList();
+                    hTxt = "，高 " + bh.Min().ToString("F0") + "~" + bh.Max().ToString("F0") + "px";
+                }
+                AppendLog("  框尺寸：宽 " + bw.Min().ToString("F0") + "~" + bw.Max().ToString("F0") + "px" + hTxt);
+            }
+
+            _scanOk = labeled > 0;
+            if (_scanOk)
+            {
+                lblStatus.Text = string.Format("图片 {0} 张 · 有标注 {1} 张 / {2} 框 · 空标签 {3} 张 · 未标注 {4} 张",
+                    dirImages, labeled, totalBoxes, emptyCnt, unlabeledCnt);
+                lblStatus.ForeColor = Ui.Muted;
+                lblEta.Text = "数据就绪，可直接点右下角「开始训练」";
+            }
+            else
+            {
+                lblStatus.Text = "未找到可用的带框标注：请检查标注目录是否正确（YOLO 格式 .txt）";
+                lblStatus.ForeColor = Ui.Danger;
+                lblEta.Text = "没有可用于训练的标注";
             }
         }
 
         // ============================================================
         // 界面动作
         // ============================================================
-
-        private void AppendLog(string s)
-        {
-            txtLog.AppendText(DateTime.Now.ToString("HH:mm:ss ") + s + Environment.NewLine);
-        }
 
         private void SetBusy(bool busy)
         {
@@ -738,43 +826,43 @@ namespace YoloTrainer
             numBatch.Enabled = !busy;
             numPatience.Enabled = !busy;
             cboModel.Enabled = !busy;
-            // 新增控件
-            _cboImgsz.Enabled = !busy;
-            _cboDevice.Enabled = !busy;
-            _numWorkers.Enabled = !busy;
-            _numLr0.Enabled = !busy;
-            _chkCosAnneal.Enabled = !busy;
-            _cboOptimizer.Enabled = !busy;
-            _btnPreset.Enabled = !busy;
-            btnProbe.Enabled = !busy;
+            cboImgsz.Enabled = !busy;
+            cboDevice.Enabled = !busy;
+            numWorkers.Enabled = !busy;
+            numLr0.Enabled = !busy;
+            chkCosAnneal.Enabled = !busy;
+            cboOptimizer.Enabled = !busy;
+            btnPreset.Enabled = !busy;
         }
 
-        private void btnPickImages_Click(object sender, EventArgs e)
+        private void OnPathsChanged()
         {
-            using (var dlg = new FolderBrowserDialog { Description = "选择图片文件夹" })
-                if (dlg.ShowDialog(this) == DialogResult.OK) txtImages.Text = dlg.SelectedPath;
+            SaveSettings();
+            _lastScan = null;
+            _scanOk = false;
+            if (Directory.Exists(txtImages.Text) && Directory.Exists(txtLabels.Text))
+            {
+                RequestScan();
+            }
+            else
+            {
+                _scanOk = false;
+                lblStatus.Text = "尚未选择数据集";
+                lblStatus.ForeColor = Ui.Muted;
+            }
         }
 
-        private void btnPickLabels_Click(object sender, EventArgs e)
+        private void RequestScan()
         {
-            using (var dlg = new FolderBrowserDialog { Description = "选择标注文件夹（YOLO txt）" })
-                if (dlg.ShowDialog(this) == DialogResult.OK) txtLabels.Text = dlg.SelectedPath;
-        }
-
-        private bool CheckPaths()
-        {
+            if (_running) return;
             if (!Directory.Exists(txtImages.Text) || !Directory.Exists(txtLabels.Text))
             {
-                AppendLog("请先选择有效的图片文件夹和标注文件夹");
-                return false;
+                AppendLog("请先选择有效的图片目录和标注目录");
+                return;
             }
-            return true;
-        }
-
-        private void btnScan_Click(object sender, EventArgs e)
-        {
-            if (!CheckPaths() || !EnsureProc()) return;
-            AppendLog("开始检查数据集…");
+            if (!EnsureProc()) return;
+            AppendLog("正在检查数据集…");
+            lblEta.Text = "正在检查数据集…";
             Send(new Dictionary<string, object>
             {
                 { "cmd", "scan" },
@@ -783,11 +871,159 @@ namespace YoloTrainer
             });
         }
 
-        private void btnProbe_Click(object sender, EventArgs e)
+        private void btnScan_Click(object sender, EventArgs e)
         {
-            if (!EnsureProc()) return;
-            AppendLog("正在检测设备（CUDA / 显卡 / 显存）…");
-            Send(new Dictionary<string, object> { { "cmd", "probe" } });
+            RequestScan();
+        }
+
+        private void btnPickImages_Click(object sender, EventArgs e)
+        {
+            using (var dlg = new FolderBrowserDialog
+            {
+                Description = "选择图片目录",
+                SelectedPath = Directory.Exists(txtImages.Text) ? txtImages.Text : null,
+            })
+            {
+                if (dlg.ShowDialog(this) != DialogResult.OK) return;
+                txtImages.Text = dlg.SelectedPath;
+                if (!LooksLikeLabelDir(txtLabels.Text))
+                    TryAutoFillLabels(dlg.SelectedPath);
+                OnPathsChanged();
+            }
+        }
+
+        private void btnPickLabels_Click(object sender, EventArgs e)
+        {
+            using (var dlg = new FolderBrowserDialog
+            {
+                Description = "选择标注目录（YOLO .txt，文件名与图片同名）",
+                SelectedPath = Directory.Exists(txtLabels.Text) ? txtLabels.Text : null,
+            })
+            {
+                if (dlg.ShowDialog(this) != DialogResult.OK) return;
+                txtLabels.Text = dlg.SelectedPath;
+                if (!LooksLikeImageDir(txtImages.Text))
+                    TryAutoFillImages(dlg.SelectedPath);
+                OnPathsChanged();
+            }
+        }
+
+        private static bool LooksLikeImageDir(string dir)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return false;
+                foreach (string f in Directory.EnumerateFiles(dir))
+                {
+                    string ext = Path.GetExtension(f).ToLowerInvariant();
+                    if (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".bmp") return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private static bool LooksLikeLabelDir(string dir)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return false;
+                foreach (string f in Directory.EnumerateFiles(dir))
+                    if (string.Equals(Path.GetExtension(f), ".txt", StringComparison.OrdinalIgnoreCase)) return true;
+            }
+            catch { }
+            return false;
+        }
+
+        private static HashSet<string> ImageBases(string dir)
+        {
+            var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                foreach (string f in Directory.EnumerateFiles(dir))
+                {
+                    string ext = Path.GetExtension(f).ToLowerInvariant();
+                    if (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".bmp")
+                        set.Add(Path.GetFileNameWithoutExtension(f));
+                }
+            }
+            catch { }
+            return set;
+        }
+
+        private static HashSet<string> LabelBases(string dir)
+        {
+            var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                foreach (string f in Directory.EnumerateFiles(dir))
+                    if (string.Equals(Path.GetExtension(f), ".txt", StringComparison.OrdinalIgnoreCase))
+                        set.Add(Path.GetFileNameWithoutExtension(f));
+            }
+            catch { }
+            return set;
+        }
+
+        /// <summary>选了图片目录后，自动找同名/同级标注目录（labels、标注* 等），省掉手动再选一次。</summary>
+        private void TryAutoFillLabels(string imagesDir)
+        {
+            try
+            {
+                var imgs = ImageBases(imagesDir);
+                string best = null; int bestScore = 0;
+
+                // 1) 图片目录里的 labels 子目录
+                string sub = Path.Combine(imagesDir, "labels");
+                int sc = LabelBases(sub).Intersect(imgs).Count();
+                if (sc > 0) { best = sub; bestScore = sc; }
+
+                // 2) 与图片目录同级的、名字像标注的目录
+                DirectoryInfo parent = Directory.GetParent(imagesDir);
+                if (parent != null)
+                {
+                    foreach (var d in parent.GetDirectories())
+                    {
+                        if (string.Equals(d.FullName, imagesDir, StringComparison.OrdinalIgnoreCase)) continue;
+                        string name = d.Name.ToLowerInvariant();
+                        bool looks = name.Contains("label") || d.Name.Contains("标注");
+                        if (!looks) continue;
+                        int score = LabelBases(d.FullName).Intersect(imgs).Count();
+                        if (score > bestScore) { best = d.FullName; bestScore = score; }
+                    }
+                }
+                if (best != null)
+                {
+                    txtLabels.Text = best;
+                    AppendLog("已自动识别标注目录：" + best + "（匹配 " + bestScore + " 个同名标注）");
+                }
+            }
+            catch { }
+        }
+
+        /// <summary>选了标注目录后，若图片目录还没定，自动找同级图片目录。</summary>
+        private void TryAutoFillImages(string labelsDir)
+        {
+            try
+            {
+                var lbls = LabelBases(labelsDir);
+                string best = null; int bestScore = 0;
+                DirectoryInfo parent = Directory.GetParent(labelsDir);
+                if (parent != null)
+                {
+                    foreach (var d in parent.GetDirectories())
+                    {
+                        if (string.Equals(d.FullName, labelsDir, StringComparison.OrdinalIgnoreCase)) continue;
+                        int score = ImageBases(d.FullName).Intersect(lbls).Count();
+                        if (score > bestScore) { best = d.FullName; bestScore = score; }
+                    }
+                }
+                if (best != null)
+                {
+                    txtImages.Text = best;
+                    AppendLog("已自动识别图片目录：" + best + "（匹配 " + bestScore + " 张图片）");
+                }
+            }
+            catch { }
         }
 
         private void btnEnv_Click(object sender, EventArgs e)
@@ -799,7 +1035,9 @@ namespace YoloTrainer
         protected override void OnShown(EventArgs e)
         {
             base.OnShown(e);
-            // 后台静默体检：缺环境才弹窗引导（新电脑第一次打开的主要入口）
+            // 打开即自动连训练服务、探测硬件；上次的目录还在就自动检查
+            EnsureProc();
+
             ThreadPool.QueueUserWorkItem(_ =>
             {
                 try
@@ -814,12 +1052,27 @@ namespace YoloTrainer
                 }
                 catch { }
             });
+
+            if (Directory.Exists(txtImages.Text) && Directory.Exists(txtLabels.Text))
+            {
+                // 等 ready 回来再扫（扫描不依赖硬件，其实随时可发）
+                RequestScan();
+            }
+        }
+
+        private void SchedulePreset()
+        {
+            if (!EnsureProc()) return;
+            _presetTimer.Stop();
+            _presetTimer.Start();
         }
 
         private void RequestPreset()
         {
+            if (_running) return;
             if (!EnsureProc()) return;
-            AppendLog("请求自动推荐…");
+            _presetSeq++;
+            AppendLog("根据当前硬件和模型重新计算推荐参数…");
             Send(new Dictionary<string, object>
             {
                 { "cmd", "preset" },
@@ -827,27 +1080,36 @@ namespace YoloTrainer
             });
         }
 
-        private void btnStart_Click(object sender, EventArgs e)
+        private void btnPreset_Click(object sender, EventArgs e)
         {
-            if (!CheckPaths() || !EnsureProc()) return;
-            string scriptDir = Path.GetDirectoryName(Cfg("YoloTrainScript", DefaultTrainScript));
-            string work = Path.Combine(scriptDir, "train_runs", "ui_" + DateTime.Now.ToString("yyyyMMdd_HHmmss"));
-            Directory.CreateDirectory(work);
+            RequestPreset();
+        }
 
-            _running = true;
-            SetBusy(true);
-            btnExport.Enabled = false;
-            btnDeploy.Enabled = false;
-            lblResult.Text = "";
+        private void btnClearLog_Click(object sender, EventArgs e)
+        {
             txtLog.Clear();
-            lvEpochs.Items.Clear();
-            AppendLog("工作目录：" + work);
+        }
 
-            // device 下拉的"auto"、"CPU"、"GPU X: 名称(GB)"全部映射成 Python 端能解析的字符串
-            string device = _cboDevice.SelectedIndex < 0 ? "auto" : _cboDevice.SelectedItem.ToString();
+        private void btnOpenWork_Click(object sender, EventArgs e)
+        {
+            try
+            {
+                if (!string.IsNullOrEmpty(_workDir) && Directory.Exists(_workDir))
+                    Process.Start(new ProcessStartInfo("explorer.exe", "\"" + _workDir + "\"") { UseShellExecute = true });
+                else
+                    AppendLog("还没有可打开的输出目录（先训练一次）");
+            }
+            catch (Exception ex)
+            {
+                AppendLog("打开目录失败：" + ex.Message);
+            }
+        }
+
+        private string CurrentDeviceArg()
+        {
+            string device = cboDevice.SelectedItem == null ? "auto" : cboDevice.SelectedItem.ToString();
             if (device.StartsWith("GPU"))
             {
-                // "GPU 0: RTX 4070 (12GB)" -> "0"
                 int colon = device.IndexOf(':');
                 if (colon > 4) device = device.Substring(4, colon - 4).Trim();
                 else device = "0";
@@ -856,6 +1118,55 @@ namespace YoloTrainer
             {
                 device = "cpu";
             }
+            else
+            {
+                device = "auto";
+            }
+            return device;
+        }
+
+        private void btnStart_Click(object sender, EventArgs e)
+        {
+            if (_running) return;
+            if (!Directory.Exists(txtImages.Text) || !Directory.Exists(txtLabels.Text))
+            {
+                AppendLog("请先选择有效的图片目录和标注目录（点上面的「选择图片目录」「选择标注目录」）");
+                return;
+            }
+            if (_lastScan != null && !_scanOk)
+            {
+                MessageBox.Show(this,
+                    "当前数据集检查没有发现可用的带框标注，无法训练。\n请检查标注目录是否选对（YOLO .txt，文件名与图片同名）。",
+                    "无法开始", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            if (!EnsureProc()) return;
+
+            string scriptDir = Path.GetDirectoryName(Cfg("YoloTrainScript", DefaultTrainScript));
+            string work = Path.Combine(scriptDir, "train_runs", "ui_" + DateTime.Now.ToString("yyyyMMdd_HHmmss"));
+            Directory.CreateDirectory(work);
+            _workDir = work;
+            _logPath = Path.Combine(work, "train.log");
+
+            _running = true;
+            _t0 = DateTime.Now;
+            SetBusy(true);
+            btnExport.Enabled = false;
+            btnDeploy.Enabled = false;
+            btnOpenWork.Enabled = true;
+            lblResult.Text = "";
+            progressBar.Value = 0;
+            lblEpoch.Text = "准备中…";
+            lblEta.Text = "正在检查数据集并切片…";
+            lvEpochs.Items.Clear();
+
+            AppendLog("────────── 开始训练 " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " ──────────");
+            AppendLog("工作目录：" + work);
+            AppendLog("日志文件：" + _logPath);
+            AppendLog(string.Format("界面参数：模型 {0} · 轮数 {1} · Batch {2} · 尺寸 {3} · 设备 {4} · 学习率 {5} · 进程 {6} · 早停 {7} · 优化器 {8} · 余弦退火 {9}",
+                S(cboModel.SelectedItem), (int)numEpochs.Value, (int)numBatch.Value, S(cboImgsz.SelectedItem),
+                cboDevice.SelectedItem, numLr0.Value, (int)numWorkers.Value, (int)numPatience.Value,
+                S(cboOptimizer.SelectedItem), chkCosAnneal.Checked ? "开" : "关"));
 
             var req = new Dictionary<string, object>
             {
@@ -867,34 +1178,47 @@ namespace YoloTrainer
                 { "model", S(cboModel.SelectedItem) },
                 { "batch", (int)numBatch.Value },
                 { "patience", (int)numPatience.Value },
-                { "device", device },
-                { "imgsz", (int)_cboImgsz.SelectedItem },
-                { "workers", (int)_numWorkers.Value },
-                { "lr0", (double)_numLr0.Value },
-                { "cos_lr", _chkCosAnneal.Checked },
+                { "device", CurrentDeviceArg() },
+                { "imgsz", I(cboImgsz.SelectedItem) },
+                { "workers", (int)numWorkers.Value },
+                { "lr0", (double)numLr0.Value },
+                { "cos_lr", chkCosAnneal.Checked },
                 { "names", null },
             };
-            // optimizer 只有非 auto 才带过去
-            string opt = _cboOptimizer.SelectedItem.ToString();
-            if (opt != "auto") req["optimizer"] = opt;
+            string opt = S(cboOptimizer.SelectedItem);
+            if (!string.IsNullOrEmpty(opt) && opt != "auto") req["optimizer"] = opt;
 
             Send(req);
+            SaveSettings();
         }
 
         private void btnCancel_Click(object sender, EventArgs e)
         {
+            if (!_running)
+            {
+                SetBusy(false);
+                return;
+            }
+            if (MessageBox.Show(this,
+                    "确定要取消当前训练吗？\n已完成的轮次不会保留（本次输出目录会留下半成品）。",
+                    "取消训练", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK)
+                return;
             KillProc();
             _proc = null;
             _running = false;
             SetBusy(false);
-            AppendLog("已取消训练");
+            AppendLog("已取消训练（手动终止）");
+            lblEpoch.Text = "已取消";
+            lblEta.Text = "训练已取消";
         }
 
         private void btnExport_Click(object sender, EventArgs e)
         {
-            if (string.IsNullOrEmpty(_best) || !EnsureProc()) return;
-            AppendLog("导出中（ONNX + OpenVINO，约半分钟）…");
-            Send(new Dictionary<string, object> { { "cmd", "export" }, { "weights", _best } });
+            if (string.IsNullOrEmpty(_best)) return;
+            if (!EnsureProc()) return;
+            AppendLog("开始导出 ONNX（动态 batch）与 OpenVINO，可能需要半分钟到两分钟…");
+            lblEta.Text = "正在导出模型…";
+            Send(new Dictionary<string, object> { { "cmd", "export" }, { "weights", _best }, { "imgsz", 640 } });
         }
 
         private void btnDeploy_Click(object sender, EventArgs e)
@@ -902,24 +1226,49 @@ namespace YoloTrainer
             if (string.IsNullOrEmpty(_best)) return;
             string weightsDir = Cfg("YoloWeightsDir", DefaultWeightsDir);
             if (MessageBox.Show(this,
-                    "将把本次训练的权重覆盖到检测页使用的权重目录：" + weightsDir +
-                    "\n\n检测页下次识别即启用新模型。继续？",
-                    "部署确认", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK)
+                    "将把本次训练的权重复制到检测页使用的权重目录：\n" + weightsDir +
+                    "\n\n将覆盖：best.pt" + (_onnx != null && File.Exists(_onnx) ? "、best.onnx" : "") +
+                    "\n检测页下次识别即启用新模型。继续？",
+                    "部署到检测页", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK)
                 return;
             try
             {
                 Directory.CreateDirectory(weightsDir);
                 File.Copy(_best, Path.Combine(weightsDir, "best.pt"), true);
+                AppendLog("已部署 best.pt → " + Path.Combine(weightsDir, "best.pt"));
                 if (_onnx != null && File.Exists(_onnx))
+                {
                     File.Copy(_onnx, Path.Combine(weightsDir, "best.onnx"), true);
+                    AppendLog("已部署 best.onnx → " + Path.Combine(weightsDir, "best.onnx"));
+                }
                 if (_ov != null && Directory.Exists(_ov))
-                    CopyDir(_ov, Path.Combine(weightsDir, "best_openvino_model"));
+                {
+                    string dst = Path.Combine(weightsDir, "best_openvino_model");
+                    CopyDir(_ov, dst);
+                    AppendLog("已部署 OpenVINO 目录 → " + dst);
+                }
                 AppendLog("部署完成：检测页下次识别使用新权重");
+                lblEta.Text = "已部署到检测页权重目录";
             }
             catch (Exception ex)
             {
                 AppendLog("部署失败：" + ex.Message);
             }
+        }
+
+        private void OnFormClosing(object sender, FormClosingEventArgs e)
+        {
+            if (_running)
+            {
+                if (MessageBox.Show(this, "训练仍在进行，关闭窗口会立即终止训练。确定关闭？",
+                        "正在训练", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK)
+                {
+                    e.Cancel = true;
+                    return;
+                }
+            }
+            SaveSettings();
+            KillProc();
         }
 
         private static void CopyDir(string src, string dst)

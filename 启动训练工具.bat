@@ -1,17 +1,10 @@
 @echo off
-chcp 65001 >nul
 setlocal
-
 set "ROOT=%~dp0"
 set "EXE=%ROOT%YoloTrainer\bin\Debug\YoloTrainer.exe"
 
 if not exist "%EXE%" (
-    echo [é”™è¯¯] æœªæ‰¾åˆ°ï¼š
-    echo   %EXE%
-    echo.
-    echo è¯·å…ˆç¼–è¯‘ YoloTrainer å·¥ç¨‹ï¼š
-    echo   MSBuild YoloTrainer\YoloTrainer.csproj /p:Configuration=Debug
-    echo æˆ–ç›´æ¥ç”¨ Visual Studio æ‰“å¼€ YoloTrainer.sln ç¼–è¯‘ã€‚
+    echo [´íÎó] Î´ÕÒµ½ YoloTrainer.exe£¬ÇëÏÈÔËĞĞ ±àÒëÑµÁ·¹¤¾ß.bat Íê³É±àÒë¡£
     pause
     exit /b 1
 )
