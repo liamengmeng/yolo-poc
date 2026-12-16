@@ -277,6 +277,12 @@ def main():
           (len(rows), sum(r[1] for r in rows), empty, time.time() - t0))
     print("核对清单: %s" % manifest)
 
+    if args.limit and pending > len(todo):
+        print("\n本次是试跑（只处理 %d / %d 张），不自动合并到训练目录。" % (len(todo), pending))
+        print("自动合并目录（%s）保持原样未动；试跑结果只写在 %s。" % (merge_dir, args.out_dir))
+        print("要并入训练集，请把「先试跑」张数改成 0（全部）再跑一次。")
+        return
+
     manual, pseudo = merge_for_training(args.labeled_dir, args.out_dir, merge_dir)
     print("\n已合并成可直接训练的数据集: %s" % merge_dir)
     print("  = 你人工标注的 %d 张 + 模型自动标注的 %d 张（同名时以人工为准）" % (len(manual), len(pseudo)))
