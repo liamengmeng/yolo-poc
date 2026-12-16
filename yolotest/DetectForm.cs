@@ -46,6 +46,18 @@ namespace yolotest
             // 顶栏排布用代码算（Anchor 在卡片里容易把按钮挤出可视区）
             cardTop.Resize += (s, e) => LayoutTop();
             LayoutTop();
+
+            // 后台预先把常驻检测进程（含模型与 GPU 预热）拉起来，
+            // 这样第一次点「开始识别」不用再等 8~10 秒的冷启动
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try
+                {
+                    if (AppEnv.HasPython && File.Exists(Path.Combine(AppEnv.Root, "detect_server.py")))
+                        EnsureWorker(AppEnv.PythonExe, AppEnv.Root);
+                }
+                catch { }
+            });
         }
 
         /// <summary>顶栏三行布局：图片 / 模型+区域按钮 / 状态+开始识别</summary>
@@ -270,6 +282,8 @@ namespace yolotest
                 {
                     // 显示相对 yolo-poc 的路径：模型文件都叫 best.pt，靠前面的目录区分训练批次
                     string rel = files[j].Substring(scriptDir.Length).TrimStart('\\', '/');
+                    // .pt 走显卡推理；ONNX 目前是 CPU 版运行时，会明显慢，标出来避免误选
+                    if (rel.EndsWith(".onnx", StringComparison.OrdinalIgnoreCase)) rel += "（ONNX·仅 CPU，较慢）";
                     AddModelItem(rel, files[j]);
                 }
             }
@@ -556,6 +570,7 @@ namespace yolotest
             string model = modelItem == null ? null : modelItem.Path;
             Tuple<List<DetImage>, string> result = null;
             string error = null;
+            string tookTag = "";
             string scriptDir = AppEnv.Root;
             try
             {
@@ -566,6 +581,7 @@ namespace yolotest
                 DetResponse resp = new JavaScriptSerializer().Deserialize<DetResponse>(line);
                 if (!resp.ok) throw new Exception(resp.error);
                 result = Tuple.Create(resp.results, resp.@out);
+                tookTag = FormatCost(resp.seconds, resp.device);
             }
             catch (Exception ex)
             {
@@ -618,7 +634,15 @@ namespace yolotest
             }
             lstDetections.EndUpdate();
             viewer.Invalidate();
-            SetStatus($"识别完成：{img.boxes.Count} 处。点击右侧结果可放大定位    结果目录：{Path.GetDirectoryName(img.overview)}");
+            if (string.IsNullOrEmpty(tookTag)) tookTag = FormatCost(img.seconds, img.device);
+            SetStatus($"识别完成：{img.boxes.Count} 处 · {tookTag}。点击右侧结果可放大定位    结果目录：{Path.GetDirectoryName(img.overview)}");
+        }
+
+        private static string FormatCost(double seconds, string device)
+        {
+            if (seconds <= 0 && string.IsNullOrEmpty(device)) return "";
+            string dev = string.IsNullOrEmpty(device) ? "" : "（" + device + "）";
+            return (seconds > 0 ? seconds.ToString("F1") + " 秒" : "") + dev;
         }
 
         /// <summary>
@@ -738,6 +762,8 @@ namespace yolotest
         public int width { get; set; }
         public int height { get; set; }
         public List<DetBox> boxes { get; set; }
+        public double seconds { get; set; }
+        public string device { get; set; }
         public DetImage() { boxes = new List<DetBox>(); }
     }
 
@@ -747,6 +773,7 @@ namespace yolotest
         public bool ok { get; set; }
         public string error { get; set; }
         public double seconds { get; set; }
+        public string device { get; set; }
         public string @out { get; set; }
         public List<DetImage> results { get; set; }
         public DetResponse() { results = new List<DetImage>(); }

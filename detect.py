@@ -24,9 +24,19 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 WEIGHTS = os.path.join(HERE, "runs", "poc", "weights", "best.pt")
 
 
+def cuda_ok():
+    try:
+        return torch.cuda.is_available() and torch.cuda.device_count() > 0
+    except Exception:
+        return False
+
+
 def pick_weights():
-    """优先级：OpenVINO（Intel CPU 最快）> ONNX > PyTorch pt"""
+    """有 NVIDIA 显卡时优先 PyTorch .pt（直接吃 GPU，比 CPU 快 20 倍以上）；
+    没有显卡才退回 CPU 友好的 OpenVINO / ONNX。"""
     w = os.path.join(HERE, "runs", "poc", "weights")
+    if cuda_ok() and os.path.exists(WEIGHTS):
+        return WEIGHTS
     ov = os.path.join(w, "best_openvino_model")
     if os.path.isdir(ov):
         return ov
@@ -36,13 +46,28 @@ def pick_weights():
     return WEIGHTS
 
 
-def detect_files(files, conf, out_dir, model=None, roi=None, weights=None):
+def pick_device(model, device=None):
+    """.pt 模型且 CUDA 可用 → GPU 0；onnx / openvino 只能 CPU"""
+    if device is not None:
+        return device
+    try:
+        p = str(getattr(model, "ckpt_path", "") or "").lower()
+    except Exception:
+        p = ""
+    if p.endswith(".pt") and cuda_ok():
+        return 0
+    return "cpu"
+
+
+def detect_files(files, conf, out_dir, model=None, roi=None, weights=None, device=None):
     """对一批图片跑切块检测，返回结构化结果列表（供命令行和常驻进程共用）
     roi: 归一化 [x1,y1,x2,y2] 或 None；给出时只切与该区域相交的块
-    weights: 自定义模型路径，None 时按 pick_weights() 自动选择"""
+    weights: 自定义模型路径，None 时按 pick_weights() 自动选择
+    device: 0/“cuda:0”/“cpu” 或 None（自动：pt 且有显卡用 GPU）"""
     if model is None:
         model = YOLO(weights or pick_weights())
-    return [detect_one(model, f, conf, out_dir, roi=roi) for f in files]
+    dev = pick_device(model, device)
+    return [detect_one(model, f, conf, out_dir, roi=roi, device=dev) for f in files]
 NAMES = ["defect0", "defect1"]
 TILE = 640
 STRIDE = 512
@@ -72,7 +97,8 @@ def collect(paths):
     return files
 
 
-def detect_one(model, path, conf, out_dir, roi=None):
+def detect_one(model, path, conf, out_dir, roi=None, device="cpu"):
+    t_start = time.time()
     base = os.path.splitext(os.path.basename(path))[0]
     img = Image.open(path)
     W, H = img.size
@@ -94,7 +120,7 @@ def detect_one(model, path, conf, out_dir, roi=None):
             coords.append((tx, ty))
 
     preds = []
-    res = model.predict(tiles, conf=conf, device="cpu", verbose=False, imgsz=TILE)
+    res = model.predict(tiles, conf=conf, device=device, verbose=False, imgsz=TILE)
     for r, (tx, ty) in zip(res, coords):
         for b in r.boxes:
             x1, y1, x2, y2 = b.xyxy[0].tolist()
@@ -128,7 +154,9 @@ def detect_one(model, path, conf, out_dir, roi=None):
         cv2.imwrite(crop_path, cv2.cvtColor(crop, cv2.COLOR_RGB2BGR))
         boxes.append({"x1": m[0], "y1": m[1], "x2": m[2], "y2": m[3],
                       "conf": round(m[4], 4), "cls": m[5], "name": NAMES[m[5]], "crop": crop_path})
-    return {"file": path, "overview": overview, "width": W, "height": H, "boxes": boxes}
+    return {"file": path, "overview": overview, "width": W, "height": H, "boxes": boxes,
+            "seconds": round(time.time() - t_start, 2),
+            "device": "CPU" if str(device).lower() == "cpu" else "GPU"}
 
 
 def main():
@@ -139,6 +167,7 @@ def main():
     ap.add_argument("--open", action="store_true", help="完成后打开结果文件夹")
     ap.add_argument("--json", default=None, help="把结构化结果写到该 JSON 文件（供上位机读取）")
     ap.add_argument("--weights", default=None, help="自定义模型路径（.pt/.onnx），不填用默认模型")
+    ap.add_argument("--device", default=None, help="推理设备：0/GPU（NVIDIA）或 cpu，不填自动选（有显卡用 GPU）")
     args = ap.parse_args()
 
     files = collect(args.paths)
@@ -153,9 +182,9 @@ def main():
     print(f"图片数: {len(files)}  置信度阈值: {args.conf}")
     print(f"结果目录: {out_dir}\n")
 
-    results = detect_files(files, args.conf, out_dir, weights=args.weights)
+    results = detect_files(files, args.conf, out_dir, weights=args.weights, device=args.device)
     for r in results:
-        print(f"{os.path.basename(r['file'])}: 检出 {len(r['boxes'])} 处")
+        print(f"{os.path.basename(r['file'])}: 检出 {len(r['boxes'])} 处  {r.get('seconds')}s  {r.get('device')}")
 
     if args.json:
         with open(args.json, "w", encoding="utf-8") as fp:

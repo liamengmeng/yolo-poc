@@ -21,11 +21,14 @@ def main():
     import numpy as np
     cur_weights = D.pick_weights()
     model = D.YOLO(cur_weights)
-    # 预热：ultralytics 首次推理会往 stdout 打 "Loading ..." 日志并创建 ORT 会话，
+    cur_device = D.pick_device(model)
+    cur_seconds = None
+    # 预热：ultralytics 首次推理会往 stdout 打 "Loading ..." 日志并创建 ORT/CUDA 会话，
     # 提前跑一次空块把它消耗掉，保证之后 stdout 只有 JSON 行，协议不被污染
     model.predict(np.zeros((D.TILE, D.TILE, 3), dtype=np.uint8),
-                  device="cpu", verbose=False)
-    sys.stdout.write(json.dumps({"ready": True, "weights": cur_weights},
+                  device=cur_device, verbose=False)
+    sys.stdout.write(json.dumps({"ready": True, "weights": cur_weights,
+                                 "device": "CPU" if str(cur_device) == "cpu" else "GPU"},
                                 ensure_ascii=False) + "\n")
     sys.stdout.flush()
 
@@ -47,15 +50,18 @@ def main():
             weights = (req.get("model") or D.pick_weights()) if "model" in req else cur_weights
             if weights != cur_weights:
                 new_model = D.YOLO(weights)
+                new_device = D.pick_device(new_model)
                 new_model.predict(np.zeros((D.TILE, D.TILE, 3), dtype=np.uint8),
-                                  device="cpu", verbose=False)
-                model = new_model
-                cur_weights = weights
+                                  device=new_device, verbose=False)
+                model, cur_weights, cur_device = new_model, weights, new_device
 
             t0 = time.time()
-            results = D.detect_files(images, conf, out_dir, model=model, roi=req.get("roi"))
+            results = D.detect_files(images, conf, out_dir, model=model, roi=req.get("roi"),
+                                     device=cur_device)
             resp = {"ok": True, "seconds": round(time.time() - t0, 2),
-                    "out": out_dir, "weights": cur_weights, "results": results}
+                    "out": out_dir, "weights": cur_weights,
+                    "device": "CPU" if str(cur_device) == "cpu" else "GPU",
+                    "results": results}
         except Exception as ex:  # 单次请求失败不杀进程，回错误让调用方兜底
             resp = {"ok": False, "error": f"{type(ex).__name__}: {ex}"}
 
