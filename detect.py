@@ -36,11 +36,12 @@ def pick_weights():
     return WEIGHTS
 
 
-def detect_files(files, conf, out_dir, model=None, roi=None):
+def detect_files(files, conf, out_dir, model=None, roi=None, weights=None):
     """对一批图片跑切块检测，返回结构化结果列表（供命令行和常驻进程共用）
-    roi: 归一化 [x1,y1,x2,y2] 或 None；给出时只切与该区域相交的块"""
+    roi: 归一化 [x1,y1,x2,y2] 或 None；给出时只切与该区域相交的块
+    weights: 自定义模型路径，None 时按 pick_weights() 自动选择"""
     if model is None:
-        model = YOLO(pick_weights())
+        model = YOLO(weights or pick_weights())
     return [detect_one(model, f, conf, out_dir, roi=roi) for f in files]
 NAMES = ["defect0", "defect1"]
 TILE = 640
@@ -137,6 +138,7 @@ def main():
     ap.add_argument("--out", default=None)
     ap.add_argument("--open", action="store_true", help="完成后打开结果文件夹")
     ap.add_argument("--json", default=None, help="把结构化结果写到该 JSON 文件（供上位机读取）")
+    ap.add_argument("--weights", default=None, help="自定义模型路径（.pt/.onnx），不填用默认模型")
     args = ap.parse_args()
 
     files = collect(args.paths)
@@ -146,11 +148,12 @@ def main():
 
     out_dir = args.out or os.path.join(HERE, "检测结果", time.strftime("%Y%m%d_%H%M%S"))
     os.makedirs(out_dir, exist_ok=True)
-    print(f"模型: {pick_weights()}")
+    weights = args.weights or pick_weights()
+    print(f"模型: {weights}")
     print(f"图片数: {len(files)}  置信度阈值: {args.conf}")
     print(f"结果目录: {out_dir}\n")
 
-    results = detect_files(files, args.conf, out_dir)
+    results = detect_files(files, args.conf, out_dir, weights=args.weights)
     for r in results:
         print(f"{os.path.basename(r['file'])}: 检出 {len(r['boxes'])} 处")
 

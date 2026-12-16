@@ -23,6 +23,7 @@ vis/
 
 # 运行时临时
 roi.json
+model.json
 data.yaml
 *.cache
 *.part
