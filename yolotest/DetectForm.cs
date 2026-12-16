@@ -1,20 +1,35 @@
 using System;
 using System.Collections.Generic;
-using System.Configuration;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
 namespace yolotest
 {
-    public partial class Form1 : Form
+    /// <summary>
+    /// 缺陷检测页：选图 / 框 ROI / 选模型 → 调 detect_server.py（常驻）或 detect.py（回退）→
+    /// 可缩放的大图上叠检测框，右侧列表点击放大定位。
+    /// </summary>
+    public partial class DetectForm : Form
     {
-        public Form1()
+        private string _detectImagePath;   // 当前选中的待检图片
+        private bool _detecting;           // 识别进行中，禁止重复点击
+        private float[] _roiNorm;          // 归一化检测区域 [x1,y1,x2,y2]，null = 全图
+
+        // ---- 检测区域（ROI）持久化：存在项目根目录的 roi.json，重启后仍在 ----
+
+        private string RoiFilePath()
+        {
+            return Path.Combine(AppEnv.Root, "roi.json");
+        }
+
+        public DetectForm()
         {
             InitializeComponent();
 
@@ -28,26 +43,53 @@ namespace yolotest
             cboModel.DropDown += cboModel_DropDown;
             LoadModels();
 
-            // 顶栏排布用代码算（Anchor 在 Dock 顶栏里容易把按钮挤出可视区）
-            panelDetectTop.Resize += (s, e) => LayoutDetectTop();
-            LayoutDetectTop();
+            // 顶栏排布用代码算（Anchor 在卡片里容易把按钮挤出可视区）
+            cardTop.Resize += (s, e) => LayoutTop();
+            LayoutTop();
         }
 
-        // ================= 缺陷检测 =================
-        // 识别不在 C# 里跑模型，而是调用 yolo_poc 下的检测服务（切块+YOLO+NMS 已验证）。
-        // 优先走常驻进程 detect_server.py：模型只加载一次，省掉每次 6~7 秒的冷启动；
-        // 常驻进程起不来时回退到一次性进程 detect.py（慢但可靠）。模型升级时本程序不用改。
-
-        private string _detectImagePath;   // 当前选中的待检图片
-        private bool _detecting;           // 识别进行中，禁止重复点击
-        private float[] _roiNorm;          // 归一化检测区域 [x1,y1,x2,y2]，null = 全图
-
-        // ---- 检测区域（ROI）持久化：存在 detect.py 同目录的 roi.json，重启后仍在 ----
-
-        private string RoiFilePath()
+        /// <summary>顶栏三行布局：图片 / 模型+区域按钮 / 状态+开始识别</summary>
+        private void LayoutTop()
         {
-            string script = ConfigurationManager.AppSettings["YoloScript"];
-            return Path.Combine(Path.GetDirectoryName(script), "roi.json");
+            if (cardTop == null || btnPickImage == null) return;
+            int W = cardTop.ClientSize.Width;
+            int right = W - 16;
+
+            // 第一行：图片路径 + 选择图片
+            int row1 = 38;
+            btnPickImage.Top = row1;
+            btnPickImage.Left = right - btnPickImage.Width;
+            txtImagePath.Top = row1;
+            txtImagePath.Left = 72;
+            txtImagePath.Width = Math.Max(120, btnPickImage.Left - 12 - txtImagePath.Left);
+            lblImage.Top = row1 + 7;
+
+            // 第二行：模型下拉 + 选择模型 / 框检测区域 / 清除区域（右对齐）
+            int row2 = 84;
+            int x = right;
+            btnClearRoi.Top = row2;
+            btnClearRoi.Left = x - btnClearRoi.Width; x = btnClearRoi.Left - 8;
+            btnSetRoi.Top = row2;
+            btnSetRoi.Left = x - btnSetRoi.Width; x = btnSetRoi.Left - 8;
+            btnPickModel.Top = row2;
+            btnPickModel.Left = x - btnPickModel.Width; x = btnPickModel.Left - 10;
+            cboModel.Top = row2 + 2;
+            cboModel.Left = 72;
+            cboModel.Width = Math.Max(140, x - cboModel.Left);
+            lblModel.Top = row2 + 7;
+
+            // 第三行：状态 + 开始识别
+            btnDetect.Top = 126;
+            btnDetect.Left = right - btnDetect.Width;
+            lblDetectStatus.Top = 132;
+            lblDetectStatus.Left = 72;
+            lblDetectStatus.Width = Math.Max(100, btnDetect.Left - 12 - lblDetectStatus.Left);
+        }
+
+        private void SetStatus(string text, bool error = false)
+        {
+            lblDetectStatus.Text = text;
+            lblDetectStatus.ForeColor = error ? Ui.Danger : Ui.Muted;
         }
 
         private void LoadRoi()
@@ -104,27 +146,14 @@ namespace yolotest
             SaveRoi();
             btnClearRoi.Enabled = true;
             btnSetRoi.Text = "框检测区域";
-            lblDetectStatus.Text = "检测区域已保存：之后只检绿框内，速度约快 3 倍";
+            SetStatus("检测区域已保存：之后只检绿框内，速度约快 3 倍");
         }
 
-        /// <summary>顶栏手动排布：开始识别贴右、框选按钮在其左、路径框吃掉剩余宽度</summary>
-        private void LayoutDetectTop()
-        {
-            int right = panelDetectTop.ClientSize.Width - 8;
-            btnDetect.Left = right - btnDetect.Width;
-            right = btnDetect.Left - 8;
-            btnSetRoi.Left = right - btnSetRoi.Width;
-            right = btnSetRoi.Left - 8;
-            txtImagePath.Width = Math.Max(120, right - txtImagePath.Left);
-            cboModel.Width = Math.Max(120, panelDetectTop.ClientSize.Width - 8 - cboModel.Left);
-        }
-
-        // ---- 模型导入/选择：已选模型持久化在 detect.py 同目录的 model.json ----
+        // ---- 模型导入/选择：已选模型持久化在项目根目录的 model.json ----
 
         private string ModelSettingPath()
         {
-            string script = ConfigurationManager.AppSettings["YoloScript"];
-            return Path.Combine(Path.GetDirectoryName(script), "model.json");
+            return Path.Combine(AppEnv.Root, "model.json");
         }
 
         private string LoadSelectedModelPath()
@@ -222,25 +251,24 @@ namespace yolotest
             cboModel.DropDownWidth = Math.Min(w, 1400);
         }
 
-        /// <summary>初始化/刷新模型下拉框：默认模型 + 自动扫描 yolo_poc 下所有模型 + 上次选中的模型</summary>
+        /// <summary>初始化/刷新模型下拉框：默认模型 + 自动扫描 yolo-poc 下所有模型 + 上次选中的模型</summary>
         private void LoadModels()
         {
             ModelItem cur = cboModel.SelectedItem as ModelItem;
             string keepPath = cur == null ? null : cur.Path;
 
             cboModel.Items.Clear();
-            cboModel.Items.Add(new ModelItem { Display = "默认模型（yolo_poc 自动选择）", Path = null });
+            cboModel.Items.Add(new ModelItem { Display = "默认模型（runs\\poc\\weights 自动选择）", Path = null });
 
-            string script = ConfigurationManager.AppSettings["YoloScript"];
-            string scriptDir = string.IsNullOrEmpty(script) ? null : Path.GetDirectoryName(script);
-            if (!string.IsNullOrEmpty(scriptDir) && Directory.Exists(scriptDir))
+            string scriptDir = AppEnv.Root;
+            if (Directory.Exists(scriptDir))
             {
                 List<string> files = new List<string>();
                 CollectModelFiles(scriptDir, files);
                 files.Sort(StringComparer.OrdinalIgnoreCase);
                 for (int j = 0; j < files.Count; j++)
                 {
-                    // 显示相对 yolo_poc 的路径：模型文件都叫 best.pt，靠前面的目录区分训练批次
+                    // 显示相对 yolo-poc 的路径：模型文件都叫 best.pt，靠前面的目录区分训练批次
                     string rel = files[j].Substring(scriptDir.Length).TrimStart('\\', '/');
                     AddModelItem(rel, files[j]);
                 }
@@ -265,7 +293,7 @@ namespace yolotest
                 SelectModel(null);
             }
             if (savedMissing)
-                lblDetectStatus.Text = "上次选择的模型不存在：" + saved + "（已回退默认模型）";
+                SetStatus("上次选择的模型不存在：" + saved + "（已回退默认模型）", true);
             AdjustModelDropDownWidth();
         }
 
@@ -317,13 +345,13 @@ namespace yolotest
                 string path = FindModelInFolder(dlg.SelectedPath);
                 if (string.IsNullOrEmpty(path))
                 {
-                    lblDetectStatus.Text = "该文件夹下未找到模型文件（.pt / .onnx）：" + dlg.SelectedPath;
+                    SetStatus("该文件夹下未找到模型文件（.pt / .onnx）：" + dlg.SelectedPath, true);
                     return;
                 }
                 AddModelItem(path, path);
                 SelectModel(path);
                 SaveSelectedModelPath(path);
-                lblDetectStatus.Text = "已导入模型：" + path;
+                SetStatus("已导入模型：" + path);
             }
         }
 
@@ -331,22 +359,22 @@ namespace yolotest
         {
             ModelItem it = cboModel.SelectedItem as ModelItem;
             if (it == null) return;
-            lblDetectStatus.Text = string.IsNullOrEmpty(it.Path)
-                ? "当前模型：默认模型（yolo_poc 自动选择）"
-                : "当前模型：" + it.Path;
+            SetStatus(string.IsNullOrEmpty(it.Path)
+                ? "当前模型：默认模型（runs\\poc\\weights 自动选择）"
+                : "当前模型：" + it.Path);
         }
 
         private void btnSetRoi_Click(object sender, EventArgs e)
         {
             if (!viewer.HasImage)
             {
-                lblDetectStatus.Text = "请先选择图片再框区域";
+                SetStatus("请先选择图片再框区域", true);
                 return;
             }
             viewer.RoiMode = !viewer.RoiMode;
             btnSetRoi.Text = viewer.RoiMode ? "取消框选" : "框检测区域";
             if (viewer.RoiMode)
-                lblDetectStatus.Text = "框选模式：在大图上拖出针脚区域，松开鼠标即生效";
+                SetStatus("框选模式：在大图上拖出检测区域，松开鼠标即生效");
         }
 
         private void btnClearRoi_Click(object sender, EventArgs e)
@@ -356,7 +384,7 @@ namespace yolotest
             viewer.Invalidate();
             SaveRoi();
             btnClearRoi.Enabled = false;
-            lblDetectStatus.Text = "已清除检测区域，恢复全图检测";
+            SetStatus("已清除检测区域，恢复全图检测");
         }
 
         // 常驻检测进程（懒启动，全窗体共用一个）
@@ -389,31 +417,50 @@ namespace yolotest
                 if (_worker != null && !_worker.HasExited) return;
                 KillWorker();
                 string script = Path.Combine(scriptDir, "detect_server.py");
-                ProcessStartInfo psi = new ProcessStartInfo
-                {
-                    FileName = py,
-                    Arguments = $"-B -X utf8 \"{script}\"",
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                    RedirectStandardInput = true,
-                    RedirectStandardOutput = true,
-                    StandardOutputEncoding = Encoding.UTF8,
-                };
-                _worker = new Process { StartInfo = psi };
-                _worker.Start();
-                // .NET Framework 没有 StandardInputEncoding：手动用 UTF-8 包装 stdin，
-                // 否则默认按系统 ANSI(GBK) 写，Python 的 UTF-8 模式会把中文路径读成乱码
-                _workerIn = new StreamWriter(_worker.StandardInput.BaseStream,
-                    new UTF8Encoding(false)) { AutoFlush = true };
-                _workerOut = _worker.StandardOutput;
+                if (!File.Exists(script)) throw new Exception("找不到 detect_server.py：" + script);
 
-                while (true)
+                Exception last = null;
+                for (int attempt = 0; attempt < 3; attempt++)
                 {
-                    Task<string> read = _workerOut.ReadLineAsync();
-                    if (!read.Wait(180000)) { KillWorker(); throw new TimeoutException("检测服务启动超时"); }
-                    if (read.Result == null) { KillWorker(); throw new Exception("检测服务意外退出"); }
-                    if (read.Result.StartsWith("{") && read.Result.Contains("\"ready\"")) break;
+                    try
+                    {
+                        ProcessStartInfo psi = new ProcessStartInfo
+                        {
+                            FileName = py,
+                            Arguments = "-B -X utf8 \"" + script + "\"",
+                            WorkingDirectory = scriptDir,
+                            UseShellExecute = false,
+                            CreateNoWindow = true,
+                            RedirectStandardInput = true,
+                            RedirectStandardOutput = true,
+                            StandardOutputEncoding = Encoding.UTF8,
+                        };
+                        _worker = new Process { StartInfo = psi };
+                        _worker.Start();
+                        // .NET Framework 没有 StandardInputEncoding：手动用 UTF-8 包装 stdin，
+                        // 否则默认按系统 ANSI(GBK) 写，Python 的 UTF-8 模式会把中文路径读成乱码
+                        _workerIn = new StreamWriter(_worker.StandardInput.BaseStream,
+                            new UTF8Encoding(false)) { AutoFlush = true };
+                        _workerOut = _worker.StandardOutput;
+
+                        while (true)
+                        {
+                            Task<string> read = _workerOut.ReadLineAsync();
+                            if (!read.Wait(180000)) { KillWorker(); throw new TimeoutException("检测服务启动超时"); }
+                            if (read.Result == null) { KillWorker(); throw new Exception("检测服务意外退出"); }
+                            if (read.Result.StartsWith("{") && read.Result.Contains("\"ready\"")) return;
+                        }
+                    }
+                    catch (TimeoutException) { KillWorker(); throw; }
+                    catch (Exception ex)
+                    {
+                        // 进程刚启动就退出（偶发的创建失败等）：稍等后重试
+                        last = ex;
+                        KillWorker();
+                        if (attempt < 2) Thread.Sleep(400);
+                    }
                 }
+                throw last ?? new Exception("检测服务启动失败");
             }
         }
 
@@ -466,11 +513,11 @@ namespace yolotest
                 {
                     viewer.LoadFile(_detectImagePath);
                     ApplyRoiToViewer();   // 画上已保存的检测区域（绿虚线）
-                    lblDetectStatus.Text = "图片已加载：滚轮缩放 / 拖动平移 / 双击适应。点击「开始识别」叠加检测框";
+                    SetStatus("图片已加载：滚轮缩放 / 拖动平移 / 双击适应。点击「开始识别」叠加检测框");
                 }
                 catch (Exception ex)
                 {
-                    lblDetectStatus.Text = "图片加载失败：" + ex.Message;
+                    SetStatus("图片加载失败：" + ex.Message, true);
                 }
             }
         }
@@ -480,16 +527,16 @@ namespace yolotest
             if (_detecting) return;
             if (string.IsNullOrEmpty(_detectImagePath) || !File.Exists(_detectImagePath))
             {
-                lblDetectStatus.Text = "请先选择图片";
+                SetStatus("请先选择图片", true);
                 return;
             }
 
-            string py = ConfigurationManager.AppSettings["YoloPython"];
-            string script = ConfigurationManager.AppSettings["YoloScript"];
+            string py = AppEnv.PythonExe;
+            string script = AppEnv.DetectScript;
             if (string.IsNullOrEmpty(py) || !File.Exists(py) ||
                 string.IsNullOrEmpty(script) || !File.Exists(script))
             {
-                lblDetectStatus.Text = "配置缺失：请在 App.config 里设置 YoloPython / YoloScript 路径";
+                SetStatus("配置缺失：找不到 " + AppEnv.PythonHint + " 或 detect.py，请到「运行环境」检查", true);
                 return;
             }
 
@@ -501,14 +548,14 @@ namespace yolotest
             lstDetections.Items.Clear();
             viewer.Markers.Clear();      // 清掉上一轮检测框，原图保留可继续查看
             viewer.Invalidate();
-            lblDetectStatus.Text = "";
+            SetStatus("正在识别…", false);
 
             string image = _detectImagePath;
             ModelItem modelItem = cboModel.SelectedItem as ModelItem;
             string model = modelItem == null ? null : modelItem.Path;
             Tuple<List<DetImage>, string> result = null;
             string error = null;
-            string scriptDir = Path.GetDirectoryName(script);
+            string scriptDir = AppEnv.Root;
             try
             {
                 string outDir = Path.Combine(scriptDir, "检测结果",
@@ -540,14 +587,14 @@ namespace yolotest
 
             if (error != null)
             {
-                lblDetectStatus.Text = "识别失败：" + error;
+                SetStatus("识别失败：" + error, true);
                 return;
             }
 
             List<DetImage> list = result.Item1;
             if (list.Count == 0)
             {
-                lblDetectStatus.Text = "识别完成：无结果";
+                SetStatus("识别完成：无结果");
                 return;
             }
 
@@ -564,13 +611,13 @@ namespace yolotest
                 {
                     Rect = rect,
                     Label = $"#{i + 1} {b.name} {b.conf:F2}",
-                    Color = Color.Red,
+                    Color = Color.FromArgb(255, 64, 64),
                 });
                 lstDetections.Items.Add(new DetListItem($"#{i + 1}  {b.name}  置信度 {b.conf:F2}", b.crop, rect));
             }
             lstDetections.EndUpdate();
             viewer.Invalidate();
-            lblDetectStatus.Text = $"识别完成：{img.boxes.Count} 处。点击右侧列表可放大跳转到对应位置    结果目录：{Path.GetDirectoryName(img.overview)}";
+            SetStatus($"识别完成：{img.boxes.Count} 处。点击右侧结果可放大定位    结果目录：{Path.GetDirectoryName(img.overview)}");
         }
 
         /// <summary>
@@ -588,6 +635,7 @@ namespace yolotest
             {
                 FileName = py,
                 Arguments = $"-B \"{script}\" \"{image}\" --out \"{outDir}\" --json \"{json}\"{weightsArg}",
+                WorkingDirectory = scriptDir,
                 UseShellExecute = false,
                 CreateNoWindow = true,
                 RedirectStandardOutput = true,
@@ -631,6 +679,21 @@ namespace yolotest
             DetListItem item = lstDetections.SelectedItem as DetListItem;
             if (item == null) return;
             viewer.ZoomToRect(item.Rect);
+        }
+
+        private void lstDetections_DrawItem(object sender, DrawItemEventArgs e)
+        {
+            if (e.Index < 0) return;
+            bool sel = (e.State & DrawItemState.Selected) == DrawItemState.Selected;
+            using (var b = new SolidBrush(sel ? Ui.AccentSoft : Ui.Card))
+                e.Graphics.FillRectangle(b, e.Bounds);
+            object o = lstDetections.Items[e.Index];
+            string text = o == null ? "" : o.ToString();
+            Rectangle tr = new Rectangle(e.Bounds.X + 12, e.Bounds.Y, e.Bounds.Width - 16, e.Bounds.Height);
+            TextRenderer.DrawText(e.Graphics, text, lstDetections.Font, tr, Ui.Text,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+            using (var pen = new Pen(Ui.Border))
+                e.Graphics.DrawLine(pen, e.Bounds.X + 12, e.Bounds.Bottom - 1, e.Bounds.Right - 12, e.Bounds.Bottom - 1);
         }
     }
 

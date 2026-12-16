@@ -11,7 +11,7 @@ using System.Threading;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
-namespace YoloTrainer
+namespace yolotest
 {
     /// <summary>
     /// YOLO 训练工具：选数据集 -> 自动预检 -> 自动推荐参数 -> 切片 -> 训练（实时指标/日志）-> 导出/部署。
@@ -33,6 +33,8 @@ namespace YoloTrainer
         private Dictionary<string, object> _lastScan; // 最近一次数据集检查报告
         private bool _scanOk;
         private bool _serviceReady;
+        private int _svcRetries;      // 服务刚启动就退出时的自动重试次数
+        private bool _closing;        // 窗体正在关闭（此时不自动重启服务）
         private int _presetSeq;
         private DateTime _t0;          // 本次训练开始时间
         private DateTime _phaseT0;     // 当前阶段开始时间
@@ -40,6 +42,9 @@ namespace YoloTrainer
         private bool _loading;
         private readonly System.Windows.Forms.Timer _presetTimer = new System.Windows.Forms.Timer { Interval = 350 };
         private ToolTip _tip;
+
+        /// <summary>是否正在训练（主窗口关闭前用来确认）</summary>
+        public bool IsTraining { get { return _running; } }
 
         /// <summary>各模型的规模/速度/显存特点，选中时显示在参数卡底部。</summary>
         private static readonly Dictionary<string, string> ModelDesc =
@@ -65,6 +70,8 @@ namespace YoloTrainer
         public TrainerForm()
         {
             InitializeComponent();
+            btnStart.Enabled = false;   // 等训练服务 ready 后才允许开始
+            btnCancel.Enabled = false;
 
             // 下拉默认值（稍后可能被上次保存的设置覆盖）
             cboModel.SelectedItem = "yolo26l";
@@ -151,9 +158,20 @@ namespace YoloTrainer
         {
             get
             {
-                string dir = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "YoloTrainer");
-                return Path.Combine(dir, "settings.json");
+                string p = Path.Combine(AppEnv.SettingsDir, "settings.json");
+                // 首次运行：把旧版 YoloTrainer 保存的目录/参数迁移过来
+                if (!File.Exists(p))
+                {
+                    try
+                    {
+                        string old = Path.Combine(
+                            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                            "YoloTrainer", "settings.json");
+                        if (File.Exists(old)) File.Copy(old, p, false);
+                    }
+                    catch { }
+                }
+                return p;
             }
         }
 
@@ -161,7 +179,7 @@ namespace YoloTrainer
         {
             try
             {
-                if (!File.Exists(SettingsPath)) return;
+                if (!File.Exists(SettingsPath)) { FillPathsFromDataset(); return; }
                 var d = _json.Deserialize<Dictionary<string, object>>(File.ReadAllText(SettingsPath, Encoding.UTF8));
                 if (d == null) return;
                 _loading = true;
@@ -187,9 +205,29 @@ namespace YoloTrainer
 
                 if (d.TryGetValue("cos", out v)) chkCosAnneal.Checked = D(v) > 0;
                 if (d.TryGetValue("savedDeviceIdx", out v)) _savedDeviceIdx = I(v);
+                FillPathsFromDataset();
             }
             catch { }
             finally { _loading = false; }
+        }
+
+        /// <summary>训练页还没记住目录时，沿用「数据集 / 伪标签」页里已选好的图片与标注目录。</summary>
+        private void FillPathsFromDataset()
+        {
+            if (!string.IsNullOrEmpty(txtImages.Text) && !string.IsNullOrEmpty(txtLabels.Text)) return;
+            try
+            {
+                string dp = Path.Combine(AppEnv.SettingsDir, "dataset.json");
+                if (!File.Exists(dp)) return;
+                var dd = _json.Deserialize<Dictionary<string, object>>(File.ReadAllText(dp, Encoding.UTF8));
+                if (dd == null) return;
+                object v;
+                if (string.IsNullOrEmpty(txtImages.Text) && dd.TryGetValue("images", out v) && v != null && Directory.Exists(S(v)))
+                    txtImages.Text = S(v);
+                if (string.IsNullOrEmpty(txtLabels.Text) && dd.TryGetValue("labels", out v) && v != null && Directory.Exists(S(v)))
+                    txtLabels.Text = S(v);
+            }
+            catch { }
         }
 
         private void SaveSettings()
@@ -277,23 +315,53 @@ namespace YoloTrainer
             {
                 FileName = py,
                 Arguments = "-B -X utf8 \"" + script + "\"",
+                WorkingDirectory = AppEnv.Root,
                 UseShellExecute = false,
                 CreateNoWindow = true,
                 RedirectStandardInput = true,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
                 StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8,
             };
             _proc = new Process { StartInfo = psi };
+            _proc.ErrorDataReceived += (s, e) =>
+            {
+                if (string.IsNullOrEmpty(e.Data)) return;
+                try { BeginInvoke((Action)(() => AppendLog("  [py] " + e.Data))); } catch { }
+            };
             _proc.Start();
             _in = new StreamWriter(_proc.StandardInput.BaseStream, new UTF8Encoding(false)) { AutoFlush = true };
-            _proc.StandardError.ReadToEndAsync();
+            _proc.BeginErrorReadLine();
+            _proc.EnableRaisingEvents = true;
+            _proc.Exited += (s, e) => Dbg("process exited, code=" + SafeExitCode());
 
             Thread reader = new Thread(ReaderLoop) { IsBackground = true };
             reader.Start();
             AppendLog("已启动训练服务（Python 进程 pid=" + _proc.Id + "），正在探测硬件…");
             _serviceReady = false;
+            UpdateStartEnabled();
             return true;
+        }
+
+        private int SafeExitCode()
+        {
+            try { return _proc != null && _proc.HasExited ? _proc.ExitCode : int.MinValue; } catch { return int.MinValue; }
+        }
+
+        private void UpdateStartEnabled()
+        {
+            btnStart.Enabled = _serviceReady && !_running;
+        }
+
+        private static void Dbg(string s)
+        {
+            try
+            {
+                File.AppendAllText(Path.Combine(AppEnv.SettingsDir, "svc_debug.log"),
+                    DateTime.Now.ToString("HH:mm:ss.fff ") + s + Environment.NewLine, Encoding.UTF8);
+            }
+            catch { }
         }
 
         private void ReaderLoop()
@@ -309,20 +377,47 @@ namespace YoloTrainer
                     BeginInvoke((Action)(() => HandleLine(msg)));
                 }
             }
-            catch { }
+            catch (Exception ex) { Dbg("ReaderLoop exception: " + ex); }
+            int exitCode = -1;
+            try { if (_proc != null) exitCode = _proc.ExitCode; } catch { }
+            bool wasReady = _serviceReady;
+            bool wasRunning = _running;
             BeginInvoke((Action)(() =>
             {
+                if (IsDisposed) return;
                 _serviceReady = false;
-                if (_running)
+                UpdateStartEnabled();
+                if (wasRunning || _running)
                 {
                     _running = false;
                     SetBusy(false);
-                    AppendLog("训练进程意外退出（可能被取消或崩溃），请查看日志末尾的报错");
+                    AppendLog("训练进程意外退出（退出码 " + exitCode + "，可能被取消或崩溃），请查看日志末尾的报错");
                     lblEta.Text = "训练中断";
+                }
+                else if (!wasReady && !_closing && _svcRetries < 3)
+                {
+                    // 刚启动就退出（没收到 ready）：偶发性的进程创建失败 / 环境瞬时占用，自动重试
+                    _svcRetries++;
+                    AppendLog("训练服务启动失败（退出码 " + exitCode + "），0.8 秒后自动重试（第 " + _svcRetries + "/3 次）…");
+                    var t = new System.Windows.Forms.Timer { Interval = 800 };
+                    t.Tick += (s2, e2) =>
+                    {
+                        t.Stop();
+                        t.Dispose();
+                        if (_closing || _serviceReady) return;
+                        if (_proc == null || _proc.HasExited) EnsureProc();
+                    };
+                    t.Start();
                 }
                 else
                 {
-                    AppendLog("训练服务已退出");
+                    AppendLog("训练服务已退出（退出码 " + exitCode + "）" +
+                              (exitCode != 0 ? "，请查看日志中的 [py] 报错，或到「运行环境」页检查 Python / Torch" : ""));
+                    if (!wasReady)
+                    {
+                        lblHw.Text = "训练服务未连接";
+                        lblHw.ForeColor = Ui.Danger;
+                    }
                 }
             }));
         }
@@ -342,36 +437,12 @@ namespace YoloTrainer
 
         internal static string AppRoot
         {
-            get
-            {
-                if (_appRoot != null) return _appRoot;
-                string start = null;
-                try { start = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location); }
-                catch { }
-                if (string.IsNullOrEmpty(start)) start = AppDomain.CurrentDomain.BaseDirectory;
-
-                DirectoryInfo dir = new DirectoryInfo(start);
-                for (int i = 0; i < 8 && dir != null; i++, dir = dir.Parent)
-                {
-                    if (File.Exists(Path.Combine(dir.FullName, "train_server.py")))
-                    {
-                        _appRoot = dir.FullName;
-                        return _appRoot;
-                    }
-                }
-                _appRoot = AppDomain.CurrentDomain.BaseDirectory;
-                return _appRoot;
-            }
+            get { return AppEnv.Root; }
         }
-        private static string _appRoot;
 
         private static string Cfg(string key, string fallback)
         {
-            string v = ConfigurationManager.AppSettings[key];
-            if (string.IsNullOrEmpty(v)) v = fallback;
-            if (string.IsNullOrEmpty(v)) return v;
-            if (Path.IsPathRooted(v)) return Path.GetFullPath(v);
-            return Path.GetFullPath(Path.Combine(AppRoot, v));
+            return AppEnv.Cfg(key, fallback);
         }
 
         private static string S(object o) { return o == null ? null : o.ToString(); }
@@ -417,6 +488,8 @@ namespace YoloTrainer
                     if (!_serviceReady)
                     {
                         _serviceReady = true;
+                        _svcRetries = 0;
+                        UpdateStartEnabled();
                         // 第一次连上且没有历史参数：自动按硬件推荐一次
                         if (!File.Exists(SettingsPath)) RequestPreset();
                     }
@@ -682,10 +755,11 @@ namespace YoloTrainer
                     {
                         var g = gpus[i] as Dictionary<string, object>;
                         if (g == null) continue;
-                        cboDevice.Items.Add(string.Format("GPU {0}: {1}（{2}GB）",
-                            i,
-                            g.ContainsKey("name") ? S(g["name"]) : "GPU",
-                            g.ContainsKey("mem_gb") ? S(g["mem_gb"]) : "?"));
+                        string gname = g.ContainsKey("name") ? S(g["name"]) : "GPU";
+                        if (gname.StartsWith("NVIDIA ")) gname = gname.Substring(7);
+                        if (gname.StartsWith("GeForce ")) gname = gname.Substring(8);
+                        cboDevice.Items.Add(string.Format("GPU {0} · {1} {2}GB",
+                            i, gname, g.ContainsKey("mem_gb") ? S(g["mem_gb"]).Replace(".0", "") : "?"));
                     }
             }
             if (keep < 0 || keep >= cboDevice.Items.Count) keep = 0;
@@ -817,7 +891,7 @@ namespace YoloTrainer
 
         private void SetBusy(bool busy)
         {
-            btnStart.Enabled = !busy;
+            btnStart.Enabled = !busy && _serviceReady;
             btnScan.Enabled = !busy;
             btnCancel.Enabled = busy;
             btnPickImages.Enabled = !busy;
@@ -1258,6 +1332,7 @@ namespace YoloTrainer
 
         private void OnFormClosing(object sender, FormClosingEventArgs e)
         {
+            _closing = true;
             if (_running)
             {
                 if (MessageBox.Show(this, "训练仍在进行，关闭窗口会立即终止训练。确定关闭？",

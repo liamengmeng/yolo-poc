@@ -1,0 +1,770 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Web.Script.Serialization;
+using System.Windows.Forms;
+
+namespace yolotest
+{
+    /// <summary>
+    /// 数据集 / 伪标签页：查看图片与标注的配对情况；
+    /// 用已训练模型对未标注图片跑 auto_pseudo_label.py 生成 YOLO 伪标签，人工核对后并入训练集。
+    /// </summary>
+    public class DatasetPage : Form
+    {
+        private readonly JavaScriptSerializer _json = new JavaScriptSerializer();
+
+        private UiCard _cardData, _cardPseudo, _cardLog;
+        private UiTextBox _txtImages, _txtLabels, _txtOut, _txtWeights;
+        private NumericUpDown _numConf;
+        private CheckBox _chkVis;
+        private ComboBox _cboDevice;
+        private UiButton _btnPickImages, _btnPickLabels, _btnPickOut, _btnPickWeights, _btnScan;
+        private UiButton _btnStart, _btnStop, _btnClearLog;
+        private Label _lblDataSummary, _lblPseudoStatus, _lblTitle, _lblSubtitle;
+        private TextBox _txtLog;
+
+        private Process _proc;
+        private bool _running;
+        private bool _loading;
+        private string _logPath;
+
+        public DatasetPage()
+        {
+            BuildUi();
+            LoadSettings();
+            FillDefaultPaths();
+
+            _btnPickImages.Click += (s, e) => PickFolder(_txtImages, "选择图片目录", true);
+            _btnPickLabels.Click += (s, e) => PickFolder(_txtLabels, "选择标注目录（YOLO .txt，文件名与图片同名）", false);
+            _btnPickOut.Click += (s, e) => PickFolder(_txtOut, "选择伪标签输出目录", false);
+            _btnPickWeights.Click += (s, e) => PickWeights();
+            _btnScan.Click += (s, e) => RunScan();
+            _btnStart.Click += (s, e) => StartPseudo();
+            _btnStop.Click += (s, e) => StopPseudo(true);
+            _btnClearLog.Click += (s, e) => _txtLog.Clear();
+
+            _txtImages.TextChanged += (s, e) => OnSettingChanged();
+            _txtLabels.TextChanged += (s, e) => OnSettingChanged();
+            _txtOut.TextChanged += (s, e) => OnSettingChanged();
+            _txtWeights.TextChanged += (s, e) => OnSettingChanged();
+            _numConf.ValueChanged += (s, e) => OnSettingChanged();
+            _chkVis.CheckedChanged += (s, e) => OnSettingChanged();
+            _cboDevice.SelectedIndexChanged += (s, e) => OnSettingChanged();
+
+            FormClosing += (s, e) => StopPseudo(false);
+        }
+
+        // ============================================================
+        // 界面
+        // ============================================================
+
+        private void BuildUi()
+        {
+            Text = "数据集 / 伪标签";
+            BackColor = Ui.Bg;
+            Font = Ui.Font(9F);
+            ClientSize = new Size(1052, 792);
+
+            _lblTitle = new Label
+            {
+                Text = "数据集 / 伪标签",
+                Font = Ui.Font(16F, FontStyle.Bold),
+                ForeColor = Ui.Text, BackColor = Color.Transparent, AutoSize = true, Location = new Point(24, 16),
+            };
+            _lblSubtitle = new Label
+            {
+                Text = "检查标注配对情况；用现有模型给未标注图片自动生成 YOLO 伪标签，人工核对改框后并入训练集重训",
+                Font = Ui.Font(9F), ForeColor = Ui.Muted, BackColor = Color.Transparent, AutoSize = true,
+                Location = new Point(25, 46),
+            };
+
+            // ---------- 01 数据集概况 ----------
+            _cardData = new UiCard
+            {
+                Location = new Point(24, 74), Size = new Size(1004, 156),
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+            };
+            AddCardTitle(_cardData, "01   数据集概况", 20, 13);
+
+            _cardData.Controls.Add(MakeLabel("图片目录", 20, 47));
+            _txtImages = MakeTextBox(86, 40, 772, true);
+            _btnPickImages = MakeButton("选择图片目录", 872, 40, 116, 30, false);
+            _cardData.Controls.Add(_txtImages);
+            _cardData.Controls.Add(_btnPickImages);
+
+            _cardData.Controls.Add(MakeLabel("标注目录", 20, 87));
+            _txtLabels = MakeTextBox(86, 80, 772, true);
+            _btnPickLabels = MakeButton("选择标注目录", 872, 80, 116, 30, false);
+            _cardData.Controls.Add(_txtLabels);
+            _cardData.Controls.Add(_btnPickLabels);
+
+            _lblDataSummary = new Label
+            {
+                Text = "尚未检查。选好图片目录和标注目录后点「重新检查」",
+                Font = Ui.Font(8.5F), ForeColor = Ui.Muted, BackColor = Color.Transparent,
+                Location = new Point(20, 121), Size = new Size(840, 20), AutoEllipsis = true,
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+            };
+            _btnScan = MakeButton("重新检查", 872, 113, 116, 26, false);
+            _cardData.Controls.Add(_lblDataSummary);
+            _cardData.Controls.Add(_btnScan);
+
+            // ---------- 02 伪标签自动标注 ----------
+            _cardPseudo = new UiCard
+            {
+                Location = new Point(24, 242), Size = new Size(1004, 224),
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+            };
+            AddCardTitle(_cardPseudo, "02   伪标签自动标注", 20, 13);
+
+            _cardPseudo.Controls.Add(MakeLabel("模型权重", 20, 47));
+            _txtWeights = MakeTextBox(86, 40, 772, true);
+            _btnPickWeights = MakeButton("选择权重 .pt", 872, 40, 116, 30, false);
+            _cardPseudo.Controls.Add(_txtWeights);
+            _cardPseudo.Controls.Add(_btnPickWeights);
+
+            _cardPseudo.Controls.Add(MakeLabel("输出目录", 20, 87));
+            _txtOut = MakeTextBox(86, 80, 772, true);
+            _btnPickOut = MakeButton("选择输出目录", 872, 80, 116, 30, false);
+            _cardPseudo.Controls.Add(_txtOut);
+            _cardPseudo.Controls.Add(_btnPickOut);
+
+            _cardPseudo.Controls.Add(MakeLabel("置信度", 20, 131));
+            _numConf = new NumericUpDown
+            {
+                BorderStyle = BorderStyle.FixedSingle, Font = Ui.Font(9F),
+                DecimalPlaces = 2, Increment = new decimal(new[] { 5, 0, 0, 131072 }),
+                Minimum = new decimal(new[] { 5, 0, 0, 131072 }),
+                Maximum = new decimal(new[] { 95, 0, 0, 131072 }),
+                Value = new decimal(new[] { 25, 0, 0, 131072 }),
+                Location = new Point(86, 124), Size = new Size(70, 23),
+            };
+            _cardPseudo.Controls.Add(_numConf);
+            var lblConfHint = new Label
+            {
+                Text = "建议 0.25 左右，宜偏低保召回",
+                Font = Ui.Font(8F), ForeColor = Ui.Muted, BackColor = Color.Transparent, AutoSize = true,
+                Location = new Point(168, 130),
+            };
+            _cardPseudo.Controls.Add(lblConfHint);
+
+            _chkVis = new CheckBox
+            {
+                Text = "生成原分辨率核对图", Font = Ui.Font(9F), ForeColor = Ui.Text,
+                BackColor = Color.Transparent, AutoSize = true, Checked = true, Location = new Point(390, 128),
+            };
+            _cardPseudo.Controls.Add(_chkVis);
+
+            _cardPseudo.Controls.Add(MakeLabel("设备", 660, 131));
+            _cboDevice = new ComboBox
+            {
+                DropDownStyle = ComboBoxStyle.DropDownList, FlatStyle = FlatStyle.Flat,
+                Font = Ui.Font(9F), BackColor = Color.White, ForeColor = Ui.Text,
+                Location = new Point(700, 124), Size = new Size(116, 25),
+            };
+            _cboDevice.Items.AddRange(new object[] { "GPU 0（较快）", "CPU" });
+            _cboDevice.SelectedIndex = 0;
+            _cardPseudo.Controls.Add(_cboDevice);
+
+            _lblPseudoStatus = new Label
+            {
+                Text = "只处理未标注的图片；正常图会生成空 .txt 标签（不能删）",
+                Font = Ui.Font(8.5F), ForeColor = Ui.Muted, BackColor = Color.Transparent,
+                Location = new Point(20, 177), Size = new Size(700, 20), AutoEllipsis = true,
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+            };
+            _btnStop = MakeButton("停止", 740, 168, 100, 36, false);
+            _btnStop.Enabled = false;
+            _btnStop.Click += (s, e) => StopPseudo(true);
+            _btnStart = new UiButton
+            {
+                Kind = UiButtonKind.Primary, Text = "开始生成", Font = Ui.Font(9.5F, FontStyle.Bold),
+                Location = new Point(852, 166), Size = new Size(136, 40),
+                Anchor = AnchorStyles.Top | AnchorStyles.Right,
+            };
+            _cardPseudo.Controls.Add(_lblPseudoStatus);
+            _cardPseudo.Controls.Add(_btnStop);
+            _cardPseudo.Controls.Add(_btnStart);
+
+            // ---------- 运行日志 ----------
+            _cardLog = new UiCard
+            {
+                Location = new Point(24, 482), Size = new Size(1004, 286),
+                Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right,
+            };
+            AddCardTitle(_cardLog, "运行日志", 18, 14);
+            _btnClearLog = MakeButton("清空日志", 890, 8, 96, 24, false);
+            _btnClearLog.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            _txtLog = new TextBox
+            {
+                Multiline = true, ReadOnly = true, BorderStyle = BorderStyle.None,
+                BackColor = Ui.Surface, ForeColor = Ui.Text, Font = new Font("Consolas", 9F),
+                ScrollBars = ScrollBars.Vertical, WordWrap = false,
+                Location = new Point(14, 44), Size = new Size(976, 226),
+                Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right,
+            };
+            _cardLog.Controls.Add(_btnClearLog);
+            _cardLog.Controls.Add(_txtLog);
+
+            Controls.Add(_cardData);
+            Controls.Add(_cardPseudo);
+            Controls.Add(_cardLog);
+            Controls.Add(_lblSubtitle);
+            Controls.Add(_lblTitle);
+        }
+
+        private static void AddCardTitle(Control card, string text, int x, int y)
+        {
+            card.Controls.Add(new Label
+            {
+                Text = text, Font = Ui.Font(10F, FontStyle.Bold), ForeColor = Ui.Text,
+                BackColor = Color.Transparent, AutoSize = true, Location = new Point(x, y),
+            });
+        }
+
+        private static Label MakeLabel(string text, int x, int y)
+        {
+            return new Label
+            {
+                Text = text, Font = Ui.Font(9F), ForeColor = Ui.Muted,
+                BackColor = Color.Transparent, AutoSize = true, Location = new Point(x, y),
+            };
+        }
+
+        private static UiTextBox MakeTextBox(int x, int y, int w, bool readOnly)
+        {
+            return new UiTextBox
+            {
+                Location = new Point(x, y), Size = new Size(w, 30), ReadOnly = readOnly,
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+            };
+        }
+
+        private static UiButton MakeButton(string text, int x, int y, int w, int h, bool primary)
+        {
+            return new UiButton
+            {
+                Kind = primary ? UiButtonKind.Primary : UiButtonKind.Secondary,
+                Text = text, Location = new Point(x, y), Size = new Size(w, h),
+                Anchor = AnchorStyles.Top | AnchorStyles.Right,
+            };
+        }
+
+        // ============================================================
+        // 设置持久化（%APPDATA%\YoloPOC\dataset.json）
+        // ============================================================
+
+        private static string SettingsPath
+        {
+            get { return Path.Combine(AppEnv.SettingsDir, "dataset.json"); }
+        }
+
+        private void LoadSettings()
+        {
+            _loading = true;
+            try
+            {
+                string images = null, labels = null;
+                // 先读训练页的共享设置，拿到上次用的图片/标注目录
+                string trainSettings = Path.Combine(AppEnv.SettingsDir, "settings.json");
+                if (File.Exists(trainSettings))
+                {
+                    try
+                    {
+                        var t = _json.Deserialize<Dictionary<string, object>>(File.ReadAllText(trainSettings, Encoding.UTF8));
+                        if (t != null)
+                        {
+                            object v;
+                            if (t.TryGetValue("images", out v) && v != null) images = v.ToString();
+                            if (t.TryGetValue("labels", out v) && v != null) labels = v.ToString();
+                        }
+                    }
+                    catch { }
+                }
+
+                if (File.Exists(SettingsPath))
+                {
+                    var d = _json.Deserialize<Dictionary<string, object>>(File.ReadAllText(SettingsPath, Encoding.UTF8));
+                    if (d != null)
+                    {
+                        object v;
+                        if (d.TryGetValue("images", out v) && v != null && v.ToString() != "") images = v.ToString();
+                        if (d.TryGetValue("labels", out v) && v != null && v.ToString() != "") labels = v.ToString();
+                        if (d.TryGetValue("out", out v) && v != null) _txtOut.Text = v.ToString();
+                        if (d.TryGetValue("weights", out v) && v != null) _txtWeights.Text = v.ToString();
+                        if (d.TryGetValue("conf", out v)) _numConf.Value = Clamp(ToDouble(v), _numConf.Minimum, _numConf.Maximum);
+                        if (d.TryGetValue("vis", out v)) _chkVis.Checked = ToDouble(v) > 0;
+                        if (d.TryGetValue("device", out v)) _cboDevice.SelectedIndex = ToDouble(v) > 0 ? 1 : 0;
+                    }
+                }
+                if (!string.IsNullOrEmpty(images)) _txtImages.Text = images;
+                if (!string.IsNullOrEmpty(labels)) _txtLabels.Text = labels;
+            }
+            catch { }
+            finally { _loading = false; }
+        }
+
+        private void SaveSettings()
+        {
+            if (_loading) return;
+            try
+            {
+                var d = new Dictionary<string, object>
+                {
+                    { "images", _txtImages.Text },
+                    { "labels", _txtLabels.Text },
+                    { "out", _txtOut.Text },
+                    { "weights", _txtWeights.Text },
+                    { "conf", (double)_numConf.Value },
+                    { "vis", _chkVis.Checked ? 1 : 0 },
+                    { "device", _cboDevice.SelectedIndex },
+                };
+                File.WriteAllText(SettingsPath, _json.Serialize(d), new UTF8Encoding(false));
+            }
+            catch { }
+        }
+
+        private void OnSettingChanged()
+        {
+            if (_loading) return;
+            SaveSettings();
+        }
+
+        /// <summary>首次打开时补齐默认目录 / 默认权重：优先从项目同级目录里找图片与标注</summary>
+        private void FillDefaultPaths()
+        {
+            _loading = true;
+            try
+            {
+                if (string.IsNullOrEmpty(_txtImages.Text))
+                {
+                    try
+                    {
+                        DirectoryInfo rootParent = Directory.GetParent(AppEnv.Root);
+                        if (rootParent != null)
+                        {
+                            foreach (var d in rootParent.GetDirectories().OrderBy(x => x.Name))
+                            {
+                                if (ListImages(d.FullName).Count >= 5) { _txtImages.Text = d.FullName; break; }
+                            }
+                        }
+                    }
+                    catch { }
+                }
+                if (string.IsNullOrEmpty(_txtLabels.Text) && !string.IsNullOrEmpty(_txtImages.Text))
+                    TryAutoFillLabels(_txtImages.Text);
+
+                if (string.IsNullOrEmpty(_txtOut.Text) && Directory.Exists(_txtImages.Text))
+                {
+                    DirectoryInfo parent = Directory.GetParent(_txtImages.Text);
+                    if (parent != null) _txtOut.Text = Path.Combine(parent.FullName, "标注-伪标签");
+                }
+                if (string.IsNullOrEmpty(_txtWeights.Text))
+                {
+                    string w = FindDefaultWeights();
+                    if (w != null) _txtWeights.Text = w;
+                }
+            }
+            catch { }
+            finally { _loading = false; }
+            SaveSettings();
+        }
+
+        private static string FindDefaultWeights()
+        {
+            try
+            {
+                string deployed = Path.Combine(AppEnv.WeightsDir, "best.pt");
+                if (File.Exists(deployed)) return deployed;
+                string trainRuns = Path.Combine(AppEnv.Root, "train_runs");
+                if (!Directory.Exists(trainRuns)) return null;
+                var files = Directory.GetFiles(trainRuns, "best.pt", SearchOption.AllDirectories)
+                                     .OrderByDescending(File.GetLastWriteTimeUtc).ToList();
+                return files.Count > 0 ? files[0] : null;
+            }
+            catch { return null; }
+        }
+
+        // ============================================================
+        // 目录选择与扫描
+        // ============================================================
+
+        private void PickFolder(UiTextBox target, string description, bool isImages)
+        {
+            using (var dlg = new FolderBrowserDialog
+            {
+                Description = description,
+                SelectedPath = Directory.Exists(target.Text) ? target.Text : null,
+            })
+            {
+                if (dlg.ShowDialog(this) != DialogResult.OK) return;
+                target.Text = dlg.SelectedPath;
+                if (isImages)
+                {
+                    if (string.IsNullOrEmpty(_txtLabels.Text) || !Directory.Exists(_txtLabels.Text))
+                        TryAutoFillLabels(dlg.SelectedPath);
+                    if (string.IsNullOrEmpty(_txtOut.Text) || !Directory.Exists(Path.GetDirectoryName(_txtOut.Text)))
+                    {
+                        DirectoryInfo parent = Directory.GetParent(dlg.SelectedPath);
+                        if (parent != null && string.IsNullOrEmpty(_txtOut.Text))
+                        {
+                            _txtOut.Text = Path.Combine(parent.FullName, "标注-伪标签");
+                            SaveSettings();
+                        }
+                    }
+                }
+                RunScan();
+            }
+        }
+
+        private void PickWeights()
+        {
+            using (var dlg = new OpenFileDialog
+            {
+                Title = "选择模型权重",
+                Filter = "YOLO 权重|*.pt;*.onnx|所有文件|*.*",
+                InitialDirectory = Directory.Exists(Path.GetDirectoryName(_txtWeights.Text))
+                    ? Path.GetDirectoryName(_txtWeights.Text) : AppEnv.WeightsDir,
+            })
+            {
+                if (dlg.ShowDialog(this) != DialogResult.OK) return;
+                _txtWeights.Text = dlg.FileName;
+            }
+        }
+
+        private static readonly string[] ImgExts = { ".png", ".jpg", ".jpeg", ".bmp" };
+
+        private static HashSet<string> ListImages(string dir)
+        {
+            var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return set;
+                foreach (string f in Directory.EnumerateFiles(dir))
+                    if (ImgExts.Contains(Path.GetExtension(f).ToLowerInvariant()))
+                        set.Add(Path.GetFileNameWithoutExtension(f));
+            }
+            catch { }
+            return set;
+        }
+
+        private static HashSet<string> ListLabels(string dir)
+        {
+            var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return set;
+                foreach (string f in Directory.EnumerateFiles(dir))
+                    if (string.Equals(Path.GetExtension(f), ".txt", StringComparison.OrdinalIgnoreCase))
+                        set.Add(Path.GetFileNameWithoutExtension(f));
+            }
+            catch { }
+            return set;
+        }
+
+        private void TryAutoFillLabels(string imagesDir)
+        {
+            try
+            {
+                var imgs = ListImages(imagesDir);
+                string best = null; int bestScore = 0;
+                string sub = Path.Combine(imagesDir, "labels");
+                int sc = ListLabels(sub).Intersect(imgs).Count();
+                if (sc > 0) { best = sub; bestScore = sc; }
+                DirectoryInfo parent = Directory.GetParent(imagesDir);
+                if (parent != null)
+                {
+                    foreach (var d in parent.GetDirectories())
+                    {
+                        if (string.Equals(d.FullName, imagesDir, StringComparison.OrdinalIgnoreCase)) continue;
+                        string name = d.Name.ToLowerInvariant();
+                        if (!name.Contains("label") && !d.Name.Contains("标注")) continue;
+                        int score = ListLabels(d.FullName).Intersect(imgs).Count();
+                        if (score > bestScore) { best = d.FullName; bestScore = score; }
+                    }
+                }
+                if (best != null)
+                {
+                    _txtLabels.Text = best;
+                    SaveSettings();
+                }
+            }
+            catch { }
+        }
+
+        /// <summary>扫描图片与标注配对情况（纯 C#，不启动 Python），日志与摘要一起更新</summary>
+        private void RunScan()
+        {
+            if (_running) return;
+            string imgDir = _txtImages.Text, lblDir = _txtLabels.Text;
+            if (!Directory.Exists(imgDir) || !Directory.Exists(lblDir))
+            {
+                _lblDataSummary.Text = "请先选择有效的图片目录和标注目录";
+                _lblDataSummary.ForeColor = Ui.Muted;
+                return;
+            }
+
+            HashSet<string> imgs = ListImages(imgDir);
+            HashSet<string> lbls = ListLabels(lblDir);
+
+            int labeled = 0, empty = 0, missing = 0;
+            var clsCount = new Dictionary<int, int>();
+            int totalBoxes = 0;
+
+            foreach (string lb in lbls)
+            {
+                if (!imgs.Contains(lb)) { missing++; continue; }
+                string p = Path.Combine(lblDir, lb + ".txt");
+                int boxes = 0;
+                try
+                {
+                    foreach (string line in File.ReadAllLines(p, Encoding.UTF8))
+                    {
+                        string t = line.Trim();
+                        if (t.Length == 0) continue;
+                        string[] parts = t.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+                        if (parts.Length < 5) continue;
+                        int c;
+                        if (!int.TryParse(parts[0], out c)) continue;
+                        int n;
+                        clsCount.TryGetValue(c, out n);
+                        clsCount[c] = n + 1;
+                        boxes++;
+                    }
+                }
+                catch { }
+                if (boxes > 0) { labeled++; totalBoxes += boxes; }
+                else empty++;
+            }
+            int unlabeled = imgs.Count - lbls.Intersect(imgs).Count();
+
+            AppendLog(string.Format("数据检查：图片目录 {0} 张 · 标注文件 {1} 个 → 有框可用 {2} 张 / {3} 框，空标签 {4} 张，缺图片 {5} 张，未标注 {6} 张",
+                imgs.Count, lbls.Count, labeled, totalBoxes, empty, missing, unlabeled));
+            if (unlabeled > 0)
+                AppendLog("  有 " + unlabeled + " 张图片没有对应标注，不会参与训练（可用下方伪标签功能先自动标注）");
+            if (missing > 0)
+                AppendLog("  警告：" + missing + " 个标注找不到同名图片，训练时会被忽略");
+            foreach (var kv in clsCount.OrderBy(k => k.Key))
+            {
+                AppendLog("  类别 class" + kv.Key + "：" + kv.Value + " 个框" + (kv.Value < 5 ? "   ← 框数过少，该类几乎学不会" : ""));
+            }
+
+            _lblDataSummary.Text = string.Format("图片 {0} 张 · 有标注 {1} 张 / {2} 框 · 空标签 {3} 张 · 未标注 {4} 张",
+                imgs.Count, labeled, totalBoxes, empty, unlabeled);
+            _lblDataSummary.ForeColor = labeled > 0 ? Ui.Muted : Ui.Danger;
+            if (labeled == 0)
+                _lblDataSummary.Text = "未找到可用的带框标注：请检查标注目录是否正确（YOLO 格式 .txt）";
+        }
+
+        // ============================================================
+        // 伪标签生成
+        // ============================================================
+
+        private void AppendLog(string s)
+        {
+            if (IsDisposed) return;
+            if (InvokeRequired)
+            {
+                try { BeginInvoke((Action)(() => AppendLog(s))); } catch { }
+                return;
+            }
+            string line = DateTime.Now.ToString("HH:mm:ss ") + s;
+            _txtLog.AppendText(line + Environment.NewLine);
+            if (!string.IsNullOrEmpty(_logPath))
+            {
+                try { File.AppendAllText(_logPath, line + Environment.NewLine, Encoding.UTF8); }
+                catch { }
+            }
+            _txtLog.SelectionStart = _txtLog.TextLength;
+            _txtLog.ScrollToCaret();
+        }
+
+        private void StartPseudo()
+        {
+            if (_running) return;
+
+            string py = AppEnv.PythonExe;
+            string script = AppEnv.PseudoScript;
+            string weights = _txtWeights.Text.Trim();
+            string imgDir = _txtImages.Text.Trim();
+            string lblDir = _txtLabels.Text.Trim();
+            string outDir = _txtOut.Text.Trim();
+
+            if (!File.Exists(py)) { AppendLog("✖ 找不到 Python：" + AppEnv.PythonHint + "，请先到「运行环境」检查安装"); return; }
+            if (!File.Exists(script)) { AppendLog("✖ 找不到脚本：" + script); return; }
+            if (!File.Exists(weights)) { AppendLog("✖ 找不到模型权重：" + weights + "（先训练或点「选择权重 .pt」）"); return; }
+            if (!Directory.Exists(imgDir)) { AppendLog("✖ 图片目录不存在：" + imgDir); return; }
+            if (!Directory.Exists(lblDir)) { AppendLog("✖ 标注目录不存在：" + lblDir); return; }
+            if (string.IsNullOrEmpty(outDir)) { AppendLog("✖ 请先选择伪标签输出目录"); return; }
+            if (!Path.IsPathRooted(outDir)) outDir = Path.GetFullPath(Path.Combine(AppEnv.Root, outDir));
+
+            double conf = (double)_numConf.Value;
+            string device = _cboDevice.SelectedIndex == 1 ? "cpu" : "0";
+            var sb = new StringBuilder();
+            sb.Append("-B -u -X utf8 \"").Append(script).Append("\"");
+            sb.Append(" --weights \"").Append(weights).Append("\"");
+            sb.Append(" --img-dir \"").Append(imgDir).Append("\"");
+            sb.Append(" --labeled-dir \"").Append(lblDir).Append("\"");
+            sb.Append(" --out-dir \"").Append(outDir).Append("\"");
+            sb.Append(" --conf ").Append(conf.ToString("0.##", CultureInfo.InvariantCulture));
+            sb.Append(" --device ").Append(device);
+            if (_chkVis.Checked) sb.Append(" --vis");
+
+            Directory.CreateDirectory(outDir);
+            _logPath = Path.Combine(outDir, "伪标签运行.log");
+            SaveSettings();
+
+            AppendLog("────────── 开始生成伪标签 " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " ──────────");
+            AppendLog("权重：" + weights);
+            AppendLog("图片：" + imgDir);
+            AppendLog("已标注：" + lblDir + "（已有标注的图不会被覆盖）");
+            AppendLog("输出：" + outDir);
+            AppendLog("参数：conf=" + conf.ToString("0.##") + " · device=" + device + (_chkVis.Checked ? " · 生成核对图" : ""));
+            AppendLog("提示：正常图会生成空 .txt 标签，人工核对时不要删除");
+
+            var psi = new ProcessStartInfo
+            {
+                FileName = py,
+                Arguments = sb.ToString(),
+                WorkingDirectory = AppEnv.Root,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8,
+            };
+            var p = new Process { StartInfo = psi, EnableRaisingEvents = true };
+            p.OutputDataReceived += (s, e) => { if (e.Data != null) AppendLog(e.Data); };
+            p.ErrorDataReceived += (s, e) => { if (!string.IsNullOrEmpty(e.Data)) AppendLog("  " + e.Data); };
+            p.Exited += (s, e) =>
+            {
+                int code = -1;
+                try { code = p.ExitCode; } catch { }
+                if (IsDisposed) return;
+                try
+                {
+                    BeginInvoke((Action)(() =>
+                    {
+                        if (_proc != p) return;
+                        _proc = null;
+                        _running = false;
+                        SetBusy(false);
+                        if (code == 0)
+                        {
+                            AppendLog("════════ 伪标签生成完成 ════════");
+                            AppendLog("输出目录：" + outDir + "（_核对清单.csv 可逐张核对；_核对图 下是缩略图与原分辨率裁块）");
+                            _lblPseudoStatus.Text = "生成完成：" + outDir + "，请人工核对改框后再并入训练集";
+                            _lblPseudoStatus.ForeColor = Ui.Accent;
+                        }
+                        else
+                        {
+                            AppendLog("✖ 伪标签脚本退出码 " + code + "（看日志上方报错）");
+                            _lblPseudoStatus.Text = "生成失败，查看日志末尾";
+                            _lblPseudoStatus.ForeColor = Ui.Danger;
+                        }
+                    }));
+                }
+                catch { }
+            };
+
+            _proc = p;
+            _running = true;
+            SetBusy(true);
+            _lblPseudoStatus.Text = "正在生成伪标签…";
+            _lblPseudoStatus.ForeColor = Ui.Muted;
+            try
+            {
+                p.Start();
+                p.BeginOutputReadLine();
+                p.BeginErrorReadLine();
+            }
+            catch (Exception ex)
+            {
+                _proc = null;
+                _running = false;
+                SetBusy(false);
+                AppendLog("✖ 启动失败：" + ex.Message);
+            }
+        }
+
+        private void StopPseudo(bool log)
+        {
+            Process p = _proc;
+            if (p == null) return;
+            try
+            {
+                if (!p.HasExited)
+                {
+                    using (var k = Process.Start(new ProcessStartInfo("taskkill", "/PID " + p.Id + " /T /F")
+                    {
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                    }))
+                    {
+                        if (k != null) k.WaitForExit(5000);
+                    }
+                }
+            }
+            catch { }
+            _proc = null;
+            _running = false;
+            if (!IsDisposed)
+            {
+                SetBusy(false);
+                if (log)
+                {
+                    AppendLog("已停止伪标签生成");
+                    _lblPseudoStatus.Text = "已停止";
+                    _lblPseudoStatus.ForeColor = Ui.Muted;
+                }
+            }
+        }
+
+        private void SetBusy(bool busy)
+        {
+            _btnStart.Enabled = !busy;
+            _btnStop.Enabled = busy;
+            _btnScan.Enabled = !busy;
+            _btnPickImages.Enabled = !busy;
+            _btnPickLabels.Enabled = !busy;
+            _btnPickOut.Enabled = !busy;
+            _btnPickWeights.Enabled = !busy;
+            _txtImages.Enabled = !busy;
+            _txtLabels.Enabled = !busy;
+            _txtOut.Enabled = !busy;
+            _txtWeights.Enabled = !busy;
+            _numConf.Enabled = !busy;
+            _chkVis.Enabled = !busy;
+            _cboDevice.Enabled = !busy;
+        }
+
+        private static double ToDouble(object o)
+        {
+            double v;
+            return o != null && double.TryParse(o.ToString(), out v) ? v : 0;
+        }
+
+        private static decimal Clamp(double v, decimal min, decimal max)
+        {
+            decimal d;
+            try { d = (decimal)v; } catch { d = min; }
+            if (d < min) return min;
+            if (d > max) return max;
+            return d;
+        }
+
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
+            if (!_running && Directory.Exists(_txtImages.Text) && Directory.Exists(_txtLabels.Text))
+                RunScan();
+        }
+    }
+}

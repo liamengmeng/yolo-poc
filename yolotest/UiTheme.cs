@@ -3,7 +3,7 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Windows.Forms;
 
-namespace YoloTrainer
+namespace yolotest
 {
     /// <summary>
     /// 界面配色与绘制工具：极简几何风（Microsoft Fluent / Apple / NVIDIA 气质）

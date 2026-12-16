@@ -10,7 +10,7 @@ using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
-namespace YoloTrainer
+namespace yolotest
 {
     /// <summary>
     /// 运行环境检查与一键安装。
@@ -53,6 +53,15 @@ namespace YoloTrainer
         {
             InitUi();
             FormClosing += (s, e) => { _closing = true; KillProc(); };
+        }
+
+        /// <summary>作为主界面里的一个页面嵌入时调用：去掉对话框边框和关闭按钮。</summary>
+        public void ApplyHostedMode()
+        {
+            FormBorderStyle = FormBorderStyle.None;
+            StartPosition = FormStartPosition.Manual;
+            ShowInTaskbar = false;
+            if (_btnClose != null) _btnClose.Visible = false;
         }
 
         // ============================================================
@@ -191,7 +200,7 @@ namespace YoloTrainer
                 MarqueeAnimationSpeed = 24,
                 Location = new Point(16, 554),
                 Size = new Size(868, 14),
-                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+                Anchor = AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right,
                 Visible = false,
             };
 
@@ -345,7 +354,7 @@ namespace YoloTrainer
                     }
                     string output = RunCapture(_pyExe, _pyPre + " -X utf8 \"" + script + "\"", 180000);
                     string line = LastJsonLine(output);
-                    if (line == null) { ShowError("检查脚本没有返回结果：\n" + output); return; }
+                    if (line == null) { ShowError("检查脚本没有返回结果：\n" + output); AppendLog("env_check 输出长度：" + (output ?? "").Length + "，Python：" + _pyExe); return; }
 
                     var result = _json.Deserialize<Dictionary<string, object>>(line);
                     UiInvoke(() => ShowResult(result));
@@ -1136,7 +1145,7 @@ namespace YoloTrainer
             {
                 var sb = new StringBuilder();
                 p.OutputDataReceived += (s, e) => { if (e.Data != null) sb.AppendLine(e.Data); };
-                p.ErrorDataReceived += (s, e) => { };
+                p.ErrorDataReceived += (s, e) => { if (e.Data != null) sb.AppendLine(e.Data); };
                 p.BeginOutputReadLine();
                 p.BeginErrorReadLine();
                 if (!p.WaitForExit(timeoutMs))
@@ -1144,6 +1153,7 @@ namespace YoloTrainer
                     try { p.Kill(); } catch { }
                     throw new Exception("检查超时（" + (timeoutMs / 1000) + " 秒）");
                 }
+                p.WaitForExit();   // 等异步输出回调把剩下的行读完
                 return sb.ToString();
             }
         }
@@ -1183,6 +1193,7 @@ namespace YoloTrainer
                     KillProc();
                     throw new Exception("读取超时（" + (timeoutMs / 1000) + " 秒）");
                 }
+                p.WaitForExit();
                 return sb.ToString();
             }
         }
