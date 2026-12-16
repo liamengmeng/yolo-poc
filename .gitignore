@@ -1,0 +1,16 @@
+# 编译中间产物
+yolotest/obj/
+.vs/
+*.user
+*.suo
+
+# bin 下只提交可直接运行的 exe 和配置，其余 dll/pdb 不提交
+yolotest/bin/*
+!yolotest/bin/Debug/
+yolotest/bin/Debug/*
+!yolotest/bin/Debug/yolotest.exe
+!yolotest/bin/Debug/yolotest.exe.config
+
+# 系统
+.DS_Store
+Thumbs.db
