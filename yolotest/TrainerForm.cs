@@ -34,6 +34,8 @@ namespace yolotest
         private bool _scanOk;
         private bool _serviceReady;
         private int _svcRetries;      // 服务刚启动就退出时的自动重试次数
+        private int _svcSlowRetries;  // 连续失败后转为慢速自动重连的次数
+        private bool _svcSlowLogged;  // 慢速重连只提示一次，避免刷屏
         private bool _closing;        // 窗体正在关闭（此时不自动重启服务）
         private int _presetSeq;
         private DateTime _t0;          // 本次训练开始时间
@@ -324,6 +326,11 @@ namespace yolotest
                 StandardOutputEncoding = Encoding.UTF8,
                 StandardErrorEncoding = Encoding.UTF8,
             };
+            AppEnv.ApplyPythonLaunch(psi, py);
+            Dbg("launch file=" + psi.FileName + " args=" + psi.Arguments
+                + " cwd=" + psi.WorkingDirectory
+                + " envL=" + (psi.EnvironmentVariables.ContainsKey("__PYVENV_LAUNCHER__")
+                              ? psi.EnvironmentVariables["__PYVENV_LAUNCHER__"] : "(none)"));
             _proc = new Process { StartInfo = psi };
             _proc.ErrorDataReceived += (s, e) =>
             {
@@ -342,6 +349,19 @@ namespace yolotest
             _serviceReady = false;
             UpdateStartEnabled();
             return true;
+        }
+
+        private void ScheduleEnsure(int ms)
+        {
+            var t = new System.Windows.Forms.Timer { Interval = ms };
+            t.Tick += (s2, e2) =>
+            {
+                t.Stop();
+                t.Dispose();
+                if (_closing || _serviceReady) return;
+                if (_proc == null || _proc.HasExited) EnsureProc();
+            };
+            t.Start();
         }
 
         private int SafeExitCode()
@@ -394,20 +414,34 @@ namespace yolotest
                     AppendLog("训练进程意外退出（退出码 " + exitCode + "，可能被取消或崩溃），请查看日志末尾的报错");
                     lblEta.Text = "训练中断";
                 }
-                else if (!wasReady && !_closing && _svcRetries < 3)
+                else if (!wasReady && !_closing)
                 {
-                    // 刚启动就退出（没收到 ready）：偶发性的进程创建失败 / 环境瞬时占用，自动重试
-                    _svcRetries++;
-                    AppendLog("训练服务启动失败（退出码 " + exitCode + "），0.8 秒后自动重试（第 " + _svcRetries + "/3 次）…");
-                    var t = new System.Windows.Forms.Timer { Interval = 800 };
-                    t.Tick += (s2, e2) =>
+                    if (_svcRetries < 3)
                     {
-                        t.Stop();
-                        t.Dispose();
-                        if (_closing || _serviceReady) return;
-                        if (_proc == null || _proc.HasExited) EnsureProc();
-                    };
-                    t.Start();
+                        // 刚启动就退出（没收到 ready）：偶发性的进程创建失败 / 环境瞬时占用，自动重试
+                        _svcRetries++;
+                        AppendLog("训练服务启动失败（退出码 " + exitCode + "），0.8 秒后自动重试（第 " + _svcRetries + "/3 次）…");
+                        ScheduleEnsure(800);
+                    }
+                    else if (_svcSlowRetries < 20)
+                    {
+                        // 快速重试没成功：不放弃，转成慢速重连（合计最多约 1 分钟），期间用户可直接点「开始训练」前的等待
+                        _svcSlowRetries++;
+                        if (!_svcSlowLogged)
+                        {
+                            _svcSlowLogged = true;
+                            AppendLog("训练服务连续启动失败（退出码 " + exitCode + "），转为每 3 秒自动重连（最多约 1 分钟），无需操作；也可到「运行环境」页确认 Python 正常");
+                        }
+                        lblHw.Text = "训练服务未连接，正在自动重连…";
+                        lblHw.ForeColor = Ui.Danger;
+                        ScheduleEnsure(3000);
+                    }
+                    else
+                    {
+                        AppendLog("训练服务已退出（退出码 " + exitCode + "），自动重连已停止；点「检查数据集」可重新连接");
+                        lblHw.Text = "训练服务未连接";
+                        lblHw.ForeColor = Ui.Danger;
+                    }
                 }
                 else
                 {
@@ -489,6 +523,8 @@ namespace yolotest
                     {
                         _serviceReady = true;
                         _svcRetries = 0;
+                        _svcSlowRetries = 0;
+                        _svcSlowLogged = false;
                         UpdateStartEnabled();
                         // 第一次连上且没有历史参数：自动按硬件推荐一次
                         if (!File.Exists(SettingsPath)) RequestPreset();

@@ -43,6 +43,7 @@
   <ItemGroup>
     <Compile Include="Program.cs" />
     <Compile Include="AppEnv.cs" />
+    <Compile Include="SelfTest.cs" />
     <Compile Include="UiTheme.cs" />
     <Compile Include="ImageViewer.cs" />
     <Compile Include="MainForm.cs">

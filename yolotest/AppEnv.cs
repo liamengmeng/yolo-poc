@@ -74,5 +74,54 @@ namespace yolotest
         {
             get { return HasPython ? PythonExe : "未找到 .venv\\Scripts\\python.exe"; }
         }
+
+        /// <summary>
+        /// 绕过 venv 重定向器。.venv\Scripts\python.exe 本质是个启动器（venvlauncher），
+        /// 它会再创建一个子进程去跑 pyvenv.cfg 里 home 指向的 base python；多这一层进程
+        /// 在个别机器/杀软环境下偶发失败（子进程启动约 0.1 秒即以退出码 5 结束、没有任何输出）。
+        /// 这里改为直接启动 base python，并按启动器的做法注入 __PYVENV_LAUNCHER__ 环境变量，
+        /// sys.prefix / sys.executable / 已装包与正常 venv python 完全一致。
+        /// </summary>
+        public static void ApplyPythonLaunch(System.Diagnostics.ProcessStartInfo psi, string pyExe)
+        {
+            try
+            {
+                if (psi == null || string.IsNullOrEmpty(pyExe)) return;
+                if (pyExe.IndexOf('\\') < 0 && pyExe.IndexOf('/') < 0) return; // "py" / "python" 之类的命令名，不动
+                string full = Path.GetFullPath(pyExe);
+                if (!string.Equals(full, Path.GetFullPath(PythonExe), StringComparison.OrdinalIgnoreCase)) return;
+                string basePy = ReadBasePython(full);
+                if (string.IsNullOrEmpty(basePy)) return;
+                psi.FileName = basePy;
+                psi.EnvironmentVariables["__PYVENV_LAUNCHER__"] = full;
+            }
+            catch { }
+        }
+
+        private static string ReadBasePython(string venvPy)
+        {
+            string dir = Path.GetDirectoryName(venvPy);
+            if (string.IsNullOrEmpty(dir)) return null;
+            string[] dirs = new string[2];
+            dirs[0] = dir;
+            DirectoryInfo parent = Directory.GetParent(dir);
+            dirs[1] = parent == null ? null : parent.FullName;
+            foreach (string cfgDir in dirs)
+            {
+                if (string.IsNullOrEmpty(cfgDir)) continue;
+                string cfg = Path.Combine(cfgDir, "pyvenv.cfg");
+                if (!File.Exists(cfg)) continue;
+                foreach (string raw in File.ReadAllLines(cfg))
+                {
+                    int i = raw.IndexOf('=');
+                    if (i <= 0) continue;
+                    if (!raw.Substring(0, i).Trim().Equals("home", StringComparison.OrdinalIgnoreCase)) continue;
+                    string home = raw.Substring(i + 1).Trim();
+                    string exe = Path.Combine(home, Path.GetFileName(venvPy));
+                    if (File.Exists(exe)) return exe;
+                }
+            }
+            return null;
+        }
     }
 }

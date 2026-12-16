@@ -435,6 +435,7 @@ namespace yolotest
                             RedirectStandardOutput = true,
                             StandardOutputEncoding = Encoding.UTF8,
                         };
+                        AppEnv.ApplyPythonLaunch(psi, py);
                         _worker = new Process { StartInfo = psi };
                         _worker.Start();
                         // .NET Framework 没有 StandardInputEncoding：手动用 UTF-8 包装 stdin，
@@ -643,6 +644,7 @@ namespace yolotest
                 StandardOutputEncoding = Encoding.UTF8,
                 StandardErrorEncoding = Encoding.UTF8,
             };
+            AppEnv.ApplyPythonLaunch(psi, py);
 
             string stdout, stderr;
             int exitCode;

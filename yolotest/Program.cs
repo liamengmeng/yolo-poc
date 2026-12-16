@@ -14,8 +14,14 @@ namespace yolotest
         private static readonly string LogPath = Path.Combine(LogDir, "crash.log");
 
         [STAThread]
-        static void Main()
+        static void Main(string[] args)
         {
+            if (args != null && Array.IndexOf(args, "--selftest") >= 0)
+            {
+                JobKeeper.Attach();
+                SelfTest.Run();
+                return;
+            }
             // 加入 Job：无论是正常关窗、崩溃还是被任务管理器强杀，
             // 所有子进程（python / pip / 训练 worker）都会随之结束
             JobKeeper.Attach();

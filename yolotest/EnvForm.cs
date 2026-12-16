@@ -1048,36 +1048,72 @@ namespace yolotest
 
         private void RunCmd(string exe, string args)
         {
-            var psi = new ProcessStartInfo(exe, args)
+            for (int attempt = 1; attempt <= 3; attempt++)
             {
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                StandardOutputEncoding = Encoding.UTF8,
-                StandardErrorEncoding = Encoding.UTF8,
-                WorkingDirectory = TrainerForm.AppRoot,
-            };
-            var p = new Process { StartInfo = psi };
-            p.OutputDataReceived += (s, e) =>
+                var psi = new ProcessStartInfo(exe, args)
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    StandardOutputEncoding = Encoding.UTF8,
+                    StandardErrorEncoding = Encoding.UTF8,
+                    WorkingDirectory = TrainerForm.AppRoot,
+                };
+                AppEnv.ApplyPythonLaunch(psi, exe);
+                var p = new Process { StartInfo = psi };
+                int lines = 0;
+                p.OutputDataReceived += (s, e) =>
+                {
+                    if (string.IsNullOrEmpty(e.Data)) return;
+                    Interlocked.Increment(ref lines);
+                    AppendLog("  " + e.Data);
+                    StageFromPip(e.Data);
+                };
+                p.ErrorDataReceived += (s, e) =>
+                {
+                    if (string.IsNullOrEmpty(e.Data)) return;
+                    Interlocked.Increment(ref lines);
+                    AppendLog("  " + e.Data);
+                    StageFromPip(e.Data);
+                };
+                _proc = p;
+                p.Start();
+                p.BeginOutputReadLine();
+                p.BeginErrorReadLine();
+                p.WaitForExit();
+                if (p.ExitCode == 0) return;
+
+                // 子进程一个字符都没输出就退出了，通常是安全软件瞬时拦截 / 进程创建被拒绝，
+                // 不是 pip 本身的报错（pip 出错一定会打印原因），稍等后自动重试。
+                if (lines == 0 && attempt < 3)
+                {
+                    Dbg("RunCmd 第 " + attempt + " 次启动即退 exit=" + p.ExitCode + " args=" + args);
+                    AppendLog("  （子进程未产生任何输出，退出码 " + p.ExitCode + "，可能被杀毒/安全软件瞬时拦截，自动重试 " + attempt + "/2 …）");
+                    Thread.Sleep(700);
+                    continue;
+                }
+                throw new Exception(exe + " 退出码 " + p.ExitCode + ExitHint(p.ExitCode));
+            }
+        }
+
+        private static string ExitHint(int code)
+        {
+            if (code == 5) return "（拒绝访问：多为安全软件拦截子进程或文件被占用，重试或把程序目录加入信任区）";
+            return "";
+        }
+
+        private static void Dbg(string s)
+        {
+            try
             {
-                if (string.IsNullOrEmpty(e.Data)) return;
-                AppendLog("  " + e.Data);
-                StageFromPip(e.Data);
-            };
-            p.ErrorDataReceived += (s, e) =>
-            {
-                if (string.IsNullOrEmpty(e.Data)) return;
-                AppendLog("  " + e.Data);
-                StageFromPip(e.Data);
-            };
-            _proc = p;
-            p.Start();
-            p.BeginOutputReadLine();
-            p.BeginErrorReadLine();
-            p.WaitForExit();
-            if (p.ExitCode != 0)
-                throw new Exception(exe + " 退出码 " + p.ExitCode);
+                string dir = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "YoloPOC");
+                Directory.CreateDirectory(dir);
+                File.AppendAllText(Path.Combine(dir, "env_debug.log"),
+                    DateTime.Now.ToString("HH:mm:ss.fff") + " " + s + Environment.NewLine);
+            }
+            catch { }
         }
 
         // ============================================================
@@ -1119,6 +1155,7 @@ namespace yolotest
                     RedirectStandardOutput = true,
                     RedirectStandardError = true,
                 };
+                AppEnv.ApplyPythonLaunch(psi, exe);
                 using (var p = Process.Start(psi))
                 {
                     string o = p.StandardOutput.ReadToEnd();
@@ -1131,6 +1168,23 @@ namespace yolotest
 
         private static string RunCapture(string exe, string args, int timeoutMs)
         {
+            string last = null;
+            for (int attempt = 1; attempt <= 5; attempt++)
+            {
+                int code;
+                string output = RunCaptureOnce(exe, args, timeoutMs, out code);
+                bool empty = string.IsNullOrEmpty((output ?? "").Trim());
+                if (!(code != 0 && empty)) return output;
+                last = output;
+                Dbg("RunCapture 第 " + attempt + " 次启动即退 exit=" + code + " exe=" + exe + " args=" + args);
+                if (attempt < 5) Thread.Sleep(400 + attempt * 300);
+            }
+            return last;
+        }
+
+        private static string RunCaptureOnce(string exe, string args, int timeoutMs, out int exitCode)
+        {
+            exitCode = 0;
             var psi = new ProcessStartInfo(exe, args)
             {
                 UseShellExecute = false,
@@ -1141,6 +1195,7 @@ namespace yolotest
                 StandardErrorEncoding = Encoding.UTF8,
                 WorkingDirectory = TrainerForm.AppRoot,
             };
+            AppEnv.ApplyPythonLaunch(psi, exe);
             using (var p = Process.Start(psi))
             {
                 var sb = new StringBuilder();
@@ -1154,6 +1209,7 @@ namespace yolotest
                     throw new Exception("检查超时（" + (timeoutMs / 1000) + " 秒）");
                 }
                 p.WaitForExit();   // 等异步输出回调把剩下的行读完
+                try { exitCode = p.ExitCode; } catch { }
                 return sb.ToString();
             }
         }
@@ -1171,6 +1227,7 @@ namespace yolotest
                 StandardErrorEncoding = Encoding.UTF8,
                 WorkingDirectory = TrainerForm.AppRoot,
             };
+            AppEnv.ApplyPythonLaunch(psi, exe);
             using (var p = Process.Start(psi))
             {
                 var sb = new StringBuilder();
