@@ -22,6 +22,7 @@ namespace yolotest
         private readonly List<Box> _boxes = new List<Box>();
         private readonly HashSet<string> _reviewed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private readonly string _reviewFile;
+        private List<string> _clsNames;
 
         private ListBox _list;
         private AnnotCanvas _canvas;
@@ -50,6 +51,9 @@ namespace yolotest
             _lblDir = lblDir;
             _outDir = outDir;
             _reviewFile = Path.Combine(outDir, "_已核对.txt");
+            // 类别名：优先用人工标注目录的 classes.txt，没有再看输出目录
+            _clsNames = ClassNames.Load(_lblDir);
+            if (_clsNames.Count == 0) _clsNames = ClassNames.Load(_outDir);
 
             Text = "核对并改框 — 伪标签";
             BackColor = Ui.Bg;
@@ -118,6 +122,7 @@ namespace yolotest
                 BackColor = Color.FromArgb(20, 21, 23),
             };
             _canvas.Boxes = _boxes;
+            _canvas.Names = _clsNames;
             _canvas.CurrentClass = 0;
             _canvas.Changed += () => { _dirty = true; UpdateEditLabel(); };
 
@@ -151,7 +156,9 @@ namespace yolotest
                 DropDownStyle = ComboBoxStyle.DropDownList, FlatStyle = FlatStyle.Flat, Font = Ui.Font(9F),
                 BackColor = Color.White, ForeColor = Ui.Text, Location = new Point(1000, 19), Size = new Size(122, 25),
             };
-            _cboCls.Items.AddRange(new object[] { "class0", "class1" });
+            int nCls = Math.Max(2, _clsNames.Count);
+            for (int ci = 0; ci < nCls; ci++)
+                _cboCls.Items.Add(ClassNames.Display(_clsNames, ci));
             _cboCls.SelectedIndex = 0;
             _cboCls.SelectedIndexChanged += (s, e) =>
             {
@@ -429,7 +436,7 @@ namespace yolotest
             else
             {
                 _lblEdit.Text = string.Format(CultureInfo.InvariantCulture,
-                    "选中框：class{0}  宽 {1:0} × 高 {2:0} 像素{3}", s.cls, s.W, s.H, _dirty ? "（未保存）" : "");
+                    "选中框：{0}  宽 {1:0} × 高 {2:0} 像素{3}", ClassNames.Short(_clsNames, s.cls), s.W, s.H, _dirty ? "（未保存）" : "");
                 int c = Math.Max(0, Math.Min(_cboCls.Items.Count - 1, s.cls));
                 if (_cboCls.SelectedIndex != c) _cboCls.SelectedIndex = c;
             }
@@ -489,6 +496,7 @@ namespace yolotest
         public class AnnotCanvas : Control
         {
             public List<Box> Boxes;
+            public IList<string> Names;
             public Box Selected;
             public int CurrentClass;
             public event Action Changed;
@@ -582,12 +590,18 @@ namespace yolotest
                                 g.FillRectangle(br, h.X - 4, h.Y - 4, 8, 8);
                         }
                     }
-                    // 左上角小标签显示类别
+                    // 左上角小标签显示类别（有 classes.txt 时就是真实缺陷名）
+                    string tag = ClassNames.Short(Names, b.cls);
                     using (var br = new SolidBrush(c))
-                        g.FillRectangle(br, r.X, Math.Max(0, r.Y - 15), 16, 15);
-                    using (var br2 = new SolidBrush(Color.White))
-                    using (var f = new Font("Arial", 8f, FontStyle.Bold))
-                        g.DrawString(b.cls.ToString(), f, br2, r.X + 4, Math.Max(0, r.Y - 15));
+                    using (var f = Ui.Font(8f, FontStyle.Bold))
+                    {
+                        SizeF sz = g.MeasureString(tag, f);
+                        float tw = (float)Math.Ceiling(sz.Width) + 6;
+                        float ty = Math.Max(0, r.Y - 16);
+                        g.FillRectangle(br, r.X, ty, tw, 16);
+                        using (var br2 = new SolidBrush(Color.White))
+                            g.DrawString(tag, f, br2, r.X + 3, ty + 1);
+                    }
                 }
             }
 

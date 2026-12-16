@@ -405,7 +405,8 @@ def do_train(req, hw):
         raise RuntimeError("没有可用标注：labels 目录里找不到带框且图片存在的样本")
 
     n_cls = (max(report["classes"]) + 1) if report["classes"] else 0
-    names = req.get("names") or [f"class{i}" for i in range(n_cls)]
+    # 类别名优先用标注目录里的 classes.txt（没有就退回 class0/class1）
+    names = req.get("names") or T.load_class_names(req["labels"], n_cls)
 
     train_imgs, val_imgs = T.split_train_val(req["labels"], req["images"])
     split_mode = "random"

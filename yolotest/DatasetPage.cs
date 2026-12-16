@@ -493,7 +493,8 @@ namespace yolotest
                 if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return set;
                 foreach (string f in Directory.EnumerateFiles(dir))
                     if (string.Equals(Path.GetExtension(f), ".txt", StringComparison.OrdinalIgnoreCase)
-                        && !Path.GetFileName(f).StartsWith("_"))
+                        && !Path.GetFileName(f).StartsWith("_")
+                        && !ClassNames.IsClassFile(f))
                         set.Add(Path.GetFileNameWithoutExtension(f));
             }
             catch { }
@@ -544,6 +545,7 @@ namespace yolotest
 
             HashSet<string> imgs = ListImages(imgDir);
             HashSet<string> lbls = ListLabels(lblDir);
+            List<string> clsNames = ClassNames.Load(lblDir);
 
             int labeled = 0, empty = 0, missing = 0;
             var clsCount = new Dictionary<int, int>();
@@ -584,7 +586,12 @@ namespace yolotest
                 AppendLog("  警告：" + missing + " 个标注找不到同名图片，训练时会被忽略");
             foreach (var kv in clsCount.OrderBy(k => k.Key))
             {
-                AppendLog("  类别 class" + kv.Key + "：" + kv.Value + " 个框" + (kv.Value < 5 ? "   ← 框数过少，该类几乎学不会" : ""));
+                AppendLog("  类别 " + ClassNames.Display(clsNames, kv.Key) + "：" + kv.Value + " 个框" + (kv.Value < 5 ? "   ← 框数过少，该类几乎学不会" : ""));
+            }
+            if (clsCount.Count > 0 && !ClassNames.Exists(lblDir))
+            {
+                AppendLog("  提示：标注里只有数字 0/1，还没写类别名。在标注目录 " + lblDir + " 里新建一个 classes.txt，");
+                AppendLog("        第一行写 class0 是什么缺陷、第二行写 class1 是什么缺陷（例如：划痕 / 断纤），保存后重新扫描即可显示真实名字。");
             }
 
             _lblDataSummary.Text = string.Format("图片 {0} 张 · 有标注 {1} 张 / {2} 框 · 空标签 {3} 张 · 未标注 {4} 张",

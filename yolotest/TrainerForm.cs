@@ -889,6 +889,7 @@ namespace yolotest
 
             var cls = r["classes"] as Dictionary<string, object>;
             int totalBoxes = 0;
+            List<string> clsNames = ClassNames.Load(txtLabels.Text);
             if (cls != null && cls.Count > 0)
             {
                 foreach (var kv in cls.OrderBy(k => I(k.Value)))
@@ -896,8 +897,10 @@ namespace yolotest
                     int n = I(kv.Value);
                     totalBoxes += n;
                     string warn = n < 5 ? "   ← 框数过少，该类几乎学不会" : "";
-                    AppendLog("  类别 class" + kv.Key + "：" + n + " 个框" + warn);
+                    AppendLog("  类别 " + ClassNames.Display(clsNames, I(kv.Key)) + "：" + n + " 个框" + warn);
                 }
+                if (!ClassNames.Exists(txtLabels.Text))
+                    AppendLog("  提示：标注里只有数字 0/1，还没写类别名。在标注目录里新建 classes.txt，第一行写 class0 的缺陷名、第二行写 class1 的缺陷名，保存后重新扫描即可显示真实名字。");
             }
             var bwList = AsList(r.ContainsKey("box_w") ? r["box_w"] : null);
             var bhList = AsList(r.ContainsKey("box_h") ? r["box_h"] : null);
@@ -1076,7 +1079,9 @@ namespace yolotest
             try
             {
                 foreach (string f in Directory.EnumerateFiles(dir))
-                    if (string.Equals(Path.GetExtension(f), ".txt", StringComparison.OrdinalIgnoreCase))
+                    if (string.Equals(Path.GetExtension(f), ".txt", StringComparison.OrdinalIgnoreCase)
+                        && !Path.GetFileName(f).StartsWith("_")
+                        && !ClassNames.IsClassFile(f))
                         set.Add(Path.GetFileNameWithoutExtension(f));
             }
             catch { }

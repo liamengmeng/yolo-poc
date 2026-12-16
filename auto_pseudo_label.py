@@ -49,7 +49,9 @@ def list_images(d):
 
 def labeled_bases(d):
     """已在 labeled-dir 里标过图的 basename 集合（含空标签图）"""
-    return {f[:-4] for f in os.listdir(d) if f.lower().endswith(".txt")}
+    return {f[:-4] for f in os.listdir(d)
+            if f.lower().endswith(".txt") and not f.startswith("_")
+            and f.lower() != "classes.txt"}
 
 
 def predict_boxes(model, arr, conf, device, tile, stride, nms_iou):
@@ -119,18 +121,36 @@ def merge_for_training(labeled_dir, out_dir, merge_dir):
     - 清掉合并目录里已不存在的旧 .txt，避免覆盖重跑后残留
     """
     os.makedirs(merge_dir, exist_ok=True)
-    manual = sorted(f[:-4] for f in os.listdir(labeled_dir) if f.lower().endswith(".txt"))
+    manual = sorted(f[:-4] for f in os.listdir(labeled_dir)
+                    if f.lower().endswith(".txt") and not f.startswith("_")
+                    and f.lower() != "classes.txt")
     manual_set = set(manual)
     pseudo = sorted(f[:-4] for f in os.listdir(out_dir)
-                    if f.lower().endswith(".txt") and f[:-4] not in manual_set)
+                    if f.lower().endswith(".txt") and not f.startswith("_")
+                    and f.lower() != "classes.txt" and f[:-4] not in manual_set)
     keep = {b + ".txt" for b in manual} | {b + ".txt" for b in pseudo}
 
     for f in os.listdir(merge_dir):
-        if f.lower().endswith(".txt") and f not in keep and not f.startswith("_"):
+        if f.lower().endswith(".txt") and f not in keep and not f.startswith("_") \
+                and f.lower() != "classes.txt":
             try:
                 os.remove(os.path.join(merge_dir, f))
             except OSError:
                 pass
+    # 类别名对照表跟着合并过去（优先用人工标注目录的），训练出的模型才能带可读的类名
+    dst_cls = os.path.join(merge_dir, "classes.txt")
+    copied = False
+    for src in (labeled_dir, out_dir):
+        p = os.path.join(src, "classes.txt")
+        if os.path.isfile(p):
+            shutil.copyfile(p, dst_cls)
+            copied = True
+            break
+    if not copied and os.path.isfile(dst_cls):
+        try:
+            os.remove(dst_cls)
+        except OSError:
+            pass
     for b in manual:
         shutil.copyfile(os.path.join(labeled_dir, b + ".txt"),
                         os.path.join(merge_dir, b + ".txt"))

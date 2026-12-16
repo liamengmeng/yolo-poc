@@ -9,6 +9,35 @@ import shutil
 from PIL import Image
 
 IMG_EXTS = (".png", ".jpg", ".jpeg", ".bmp")
+CLASS_FILE = "classes.txt"   # 类别名对照表：标注目录里每行一个名字，顺序对应 class 0、1…
+
+
+def is_label_file(name):
+    """是不是一张图的标注文件（排除 _人工标注.txt 这类说明文件和 classes.txt 类别表）"""
+    low = name.lower()
+    if not low.endswith(".txt") or name.startswith("_"):
+        return False
+    return low != CLASS_FILE
+
+
+def load_class_names(labels_dir, n_cls=None):
+    """读标注目录里的 classes.txt 得到类别名列表；没写的一律用 classN 占位。
+    n_cls 给出时保证返回长度至少为 n_cls；不给时返回文件里写的名字（没有文件则返回空列表）。"""
+    names = []
+    path = os.path.join(labels_dir, CLASS_FILE) if labels_dir else ""
+    if path and os.path.isfile(path):
+        try:
+            with open(path, encoding="utf-8-sig") as f:
+                for line in f:
+                    s = line.strip()
+                    if s and not s.startswith("#"):
+                        names.append(s)
+        except OSError:
+            names = []
+    if n_cls is not None:
+        while len(names) < n_cls:
+            names.append("class%d" % len(names))
+    return names
 
 
 def find_image(src_img, base):
@@ -54,8 +83,8 @@ def scan_dataset(src_img, src_lbl):
 
     labeled_bases = set()
     for lf in sorted(os.listdir(src_lbl)):
-        if not lf.endswith(".txt") or lf.startswith("_"):
-            continue   # 跳过 _人工标注.txt 这类说明/索引文件
+        if not is_label_file(lf):
+            continue   # 跳过 _人工标注.txt 这类说明/索引文件与 classes.txt 类别表
         report["label_files"] += 1
         base = lf[:-4]
         path = find_image(src_img, base)
@@ -76,6 +105,9 @@ def scan_dataset(src_img, src_lbl):
             report["box_w"].append(round(bw, 1))
             report["box_h"].append(round(bh, 1))
     report["unlabeled"] = sorted(img_bases - labeled_bases)
+    n_cls = (max(report["classes"]) + 1) if report["classes"] else 0
+    report["names"] = load_class_names(src_lbl, n_cls) if n_cls else load_class_names(src_lbl)
+    report["named"] = bool(load_class_names(src_lbl))   # 标注目录里有没有写 classes.txt
     return report
 
 
@@ -84,7 +116,7 @@ def split_train_val(src_lbl, src_img, val_ratio=0.2, seed=42):
     rnd = random.Random(seed)
     per_image = {}
     for lf in sorted(os.listdir(src_lbl)):
-        if not lf.endswith(".txt") or lf.startswith("_"):
+        if not is_label_file(lf):
             continue
         base = lf[:-4]
         if find_image(src_img, base) is None:
@@ -118,7 +150,7 @@ def split_by_manual(src_lbl, src_img, manual_bases):
     返回 (train, val)；人工标注图缺失或占满全部样本时返回 None，由调用方退回随机划分。"""
     usable = []
     for lf in sorted(os.listdir(src_lbl)):
-        if not lf.endswith(".txt") or lf.startswith("_"):
+        if not is_label_file(lf):
             continue
         base = lf[:-4]
         if find_image(src_img, base) is not None:
@@ -151,7 +183,7 @@ def tile_dataset(src_img, src_lbl, out, names, tile=640, overlap=128,
 
     label_files = []
     for lf in sorted(os.listdir(src_lbl)):
-        if lf.endswith(".txt") and find_image(src_img, lf[:-4]) is not None:
+        if is_label_file(lf) and find_image(src_img, lf[:-4]) is not None:
             label_files.append(lf)
     total_images = len(label_files)
 

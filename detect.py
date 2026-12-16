@@ -68,12 +68,42 @@ def detect_files(files, conf, out_dir, model=None, roi=None, weights=None, devic
         model = YOLO(weights or pick_weights())
     dev = pick_device(model, device)
     return [detect_one(model, f, conf, out_dir, roi=roi, device=dev) for f in files]
-NAMES = ["defect0", "defect1"]
+NAMES = ["defect0", "defect1"]   # 仅当模型自身没带类别名时兜底
 TILE = 640
 STRIDE = 512
 NMS_IOU = 0.5
 RED = (255, 0, 0)      # RGB
 OVERVIEW = 1600
+
+
+def model_names(model):
+    """取模型自带的类别名（训练时 data.yaml 的 names，来自标注目录的 classes.txt）"""
+    n = getattr(model, "names", None)
+    if isinstance(n, dict) and n:
+        top = max(int(k) for k in n.keys())
+        out = []
+        for i in range(top + 1):
+            v = n.get(i, n.get(str(i)))
+            out.append(str(v) if v else "class%d" % i)
+        return out
+    if isinstance(n, (list, tuple)) and n:
+        return [str(x) for x in n]
+    return list(NAMES)
+
+
+def ascii_label(name, cls):
+    """OpenCV 画字不支持中文：非 ASCII 类名在总览图上退回 classN"""
+    try:
+        str(name).encode("ascii")
+        return str(name)
+    except Exception:
+        return "class%d" % cls
+
+
+def safe_file_name(s):
+    for ch in '\\/:*?"<>|':
+        s = str(s).replace(ch, "_")
+    return s or "defect"
 
 
 def positions(size):
@@ -99,6 +129,7 @@ def collect(paths):
 
 def detect_one(model, path, conf, out_dir, roi=None, device="cpu"):
     t_start = time.time()
+    names = model_names(model)
     base = os.path.splitext(os.path.basename(path))[0]
     img = Image.open(path)
     W, H = img.size
@@ -138,7 +169,8 @@ def detect_one(model, path, conf, out_dir, roi=None, device="cpu"):
     for i, m in enumerate(merged):
         cx, cy = int((m[0] + m[2]) / 2 * k), int((m[1] + m[3]) / 2 * k)
         cv2.circle(canvas, (cx, cy), 22, RED, 3)
-        cv2.putText(canvas, f"{i} {NAMES[m[5]]} {m[4]:.2f}", (cx + 24, cy - 24),
+        label = names[m[5]] if m[5] < len(names) else "class%d" % m[5]
+        cv2.putText(canvas, f"{i} {ascii_label(label, m[5])} {m[4]:.2f}", (cx + 24, cy - 24),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.7, RED, 2)
     overview = os.path.join(out_dir, base + "_总览.png")
     cv2.imwrite(overview, cv2.cvtColor(canvas, cv2.COLOR_RGB2BGR))
@@ -150,10 +182,10 @@ def detect_one(model, path, conf, out_dir, roi=None, device="cpu"):
         x2, y2 = int(min(W, m[2] + pad)), int(min(H, m[3] + pad))
         crop = cv2.rectangle(arr[y1:y2, x1:x2].copy(),
                              (int(m[0]) - x1, int(m[1]) - y1), (int(m[2]) - x1, int(m[3]) - y1), RED, 3)
-        crop_path = os.path.join(out_dir, f"{base}_检出{i}_{NAMES[m[5]]}_{m[4]:.2f}.png")
+        crop_path = os.path.join(out_dir, f"{base}_检出{i}_{safe_file_name(label)}_{m[4]:.2f}.png")
         cv2.imwrite(crop_path, cv2.cvtColor(crop, cv2.COLOR_RGB2BGR))
         boxes.append({"x1": m[0], "y1": m[1], "x2": m[2], "y2": m[3],
-                      "conf": round(m[4], 4), "cls": m[5], "name": NAMES[m[5]], "crop": crop_path})
+                      "conf": round(m[4], 4), "cls": m[5], "name": label, "crop": crop_path})
     return {"file": path, "overview": overview, "width": W, "height": H, "boxes": boxes,
             "seconds": round(time.time() - t_start, 2),
             "device": "CPU" if str(device).lower() == "cpu" else "GPU"}
