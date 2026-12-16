@@ -261,11 +261,16 @@ def main():
         print("[%3d/%d] %s  检出 %2d 框  最高置信 %.2f%s" %
               (i, len(todo), base, len(lines), top, "  (空标签)" if not lines else ""))
 
+    if not todo:
+        print("提示：没有需要自动标注的图（全部图片都已有标注或伪标签）。")
+        print("      如果是换了新模型想重标，请勾选「重新生成并覆盖上次自动结果」再跑。")
+
     manifest = os.path.join(args.out_dir, "_核对清单.csv")
-    with open(manifest, "w", newline="", encoding="utf-8-sig") as fp:
-        w = csv.writer(fp)
-        w.writerow(["图片", "伪标签框数", "最高置信度", "备注"])
-        w.writerows(rows)
+    if todo:   # 没有处理任何图时不要覆盖上一次的核对清单
+        with open(manifest, "w", newline="", encoding="utf-8-sig") as fp:
+            w = csv.writer(fp)
+            w.writerow(["图片", "伪标签框数", "最高置信度", "备注"])
+            w.writerows(rows)
 
     empty = sum(1 for r in rows if r[1] == 0)
     print("\n本次自动标注: %d 张，共 %d 框，其中没有任何缺陷的图 %d 张，用时 %.1fs" %
