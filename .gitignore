@@ -35,6 +35,17 @@ YoloTrainer/bin/Debug/*
 !YoloTrainer/bin/Debug/YoloTrainer.exe
 !YoloTrainer/bin/Debug/YoloTrainer.exe.config
 YoloTrainer/obj/
+
+# yolotest 检测程序编译产物
+yolotest/obj/
+yolotest/bin/*
+!yolotest/bin/Debug/
+yolotest/bin/Debug/*
+!yolotest/bin/Debug/yolotest.exe
+!yolotest/bin/Debug/yolotest.exe.config
+
+# Visual Studio
+.vs/
 *.user
 *.suo
 
