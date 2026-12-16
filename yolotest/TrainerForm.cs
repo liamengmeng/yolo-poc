@@ -134,6 +134,10 @@ namespace yolotest
             _tip.SetToolTip(chkCosAnneal,
                 "余弦退火 cos_lr：学习率按余弦曲线从 lr0 平滑衰减到很小。\n" +
                 "前期步子大收敛快，后期步子小更精细，一般比阶梯衰减更稳。可勾选试试。");
+            _tip.SetToolTip(chkValManual,
+                "勾上：训练时只用你亲手标过的图来打分（验证）。\n" +
+                "伪标签是模型自己猜的，拿它当考卷会让成绩虚高，看不出真实水平。\n" +
+                "标注目录里需要有「_人工标注.txt」（自动合并生成时会写好）；没有时自动退回随机划分。");
             _tip.SetToolTip(numLr0,
                 "初始学习率 lr0：控制每步更新幅度。\n0.01 = 常用起点；太大容易发散，太小收敛很慢。");
             _tip.SetToolTip(numBatch,
@@ -575,7 +579,11 @@ namespace yolotest
                 case "split":
                 {
                     int tr = I(m["train"]), va = I(m["val"]);
-                    AppendLog("数据划分：train " + tr + " 张 / val " + va + " 张（按整图划分，同一张图的切片不会跨训练/验证）");
+                    bool manual = m.ContainsKey("mode") && S(m["mode"]) == "manual";
+                    if (manual)
+                        AppendLog("数据划分：训练 " + tr + " 张 / 验证 " + va + " 张（验证只用你人工标注的图，成绩更可信）");
+                    else
+                        AppendLog("数据划分：训练 " + tr + " 张 / 验证 " + va + " 张（按整图随机划分，同一张图的切片不会跨训练/验证）");
                     if (va == 0) AppendLog("  警告：验证集为空，训练后无法评估 mAP，建议至少标注 2 张以上图片");
                     _phaseT0 = DateTime.Now;
                     lblEta.Text = "正在切片（640×640，重叠 128）…";
@@ -941,6 +949,7 @@ namespace yolotest
             numWorkers.Enabled = !busy;
             numLr0.Enabled = !busy;
             chkCosAnneal.Enabled = !busy;
+            chkValManual.Enabled = !busy;
             cboOptimizer.Enabled = !busy;
             btnPreset.Enabled = !busy;
         }
@@ -1293,6 +1302,7 @@ namespace yolotest
                 { "workers", (int)numWorkers.Value },
                 { "lr0", (double)numLr0.Value },
                 { "cos_lr", chkCosAnneal.Checked },
+                { "val_manual", chkValManual.Checked },
                 { "names", null },
             };
             string opt = S(cboOptimizer.SelectedItem);

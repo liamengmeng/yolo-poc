@@ -52,6 +52,7 @@ namespace yolotest
             this.lblOpt = new System.Windows.Forms.Label();
             this.cboOptimizer = new System.Windows.Forms.ComboBox();
             this.chkCosAnneal = new System.Windows.Forms.CheckBox();
+            this.chkValManual = new System.Windows.Forms.CheckBox();
             this.lblModelDesc = new System.Windows.Forms.Label();
             this.btnPreset = new yolotest.UiButton();
             this.progressBar = new yolotest.UiProgressBar();
@@ -140,6 +141,7 @@ namespace yolotest
             this.cardData.Controls.Add(this.btnPickLabels);
             this.cardData.Controls.Add(this.lblStatus);
             this.cardData.Controls.Add(this.btnScan);
+            this.cardData.Controls.Add(this.chkValManual);
             this.cardData.Location = new System.Drawing.Point(24, 76);
             this.cardData.Name = "cardData";
             this.cardData.Size = new System.Drawing.Size(1072, 150);
@@ -152,6 +154,21 @@ namespace yolotest
             this.lblDataTitle.Location = new System.Drawing.Point(20, 13);
             this.lblDataTitle.Name = "lblDataTitle";
             this.lblDataTitle.Text = "01   数据集";
+            //
+            // 验证集只用人工标注：避免模型拿自己标的伪标签当考卷，成绩虚高
+            //
+            this.chkValManual.Anchor = ((System.Windows.Forms.AnchorStyles)((System.Windows.Forms.AnchorStyles.Top | System.Windows.Forms.AnchorStyles.Right)));
+            this.chkValManual.AutoSize = true;
+            this.chkValManual.BackColor = System.Drawing.Color.Transparent;
+            this.chkValManual.Checked = true;
+            this.chkValManual.CheckState = System.Windows.Forms.CheckState.Checked;
+            this.chkValManual.Font = yolotest.Ui.Font(8.5F);
+            this.chkValManual.ForeColor = yolotest.Ui.Muted;
+            this.chkValManual.Location = new System.Drawing.Point(760, 10);
+            this.chkValManual.Name = "chkValManual";
+            this.chkValManual.Size = new System.Drawing.Size(298, 21);
+            this.chkValManual.TabIndex = 5;
+            this.chkValManual.Text = "只用人工标注的图做验证（成绩更可信）";
             //
             this.lblImages.AutoSize = true;
             this.lblImages.BackColor = System.Drawing.Color.Transparent;
@@ -720,6 +737,7 @@ namespace yolotest
         private System.Windows.Forms.Label lblOpt;
         private System.Windows.Forms.ComboBox cboOptimizer;
         private System.Windows.Forms.CheckBox chkCosAnneal;
+        private System.Windows.Forms.CheckBox chkValManual;
         private System.Windows.Forms.Label lblModelDesc;
         private yolotest.UiButton btnPreset;
         private yolotest.UiProgressBar progressBar;

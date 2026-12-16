@@ -54,8 +54,8 @@ def scan_dataset(src_img, src_lbl):
 
     labeled_bases = set()
     for lf in sorted(os.listdir(src_lbl)):
-        if not lf.endswith(".txt"):
-            continue
+        if not lf.endswith(".txt") or lf.startswith("_"):
+            continue   # 跳过 _人工标注.txt 这类说明/索引文件
         report["label_files"] += 1
         base = lf[:-4]
         path = find_image(src_img, base)
@@ -84,7 +84,7 @@ def split_train_val(src_lbl, src_img, val_ratio=0.2, seed=42):
     rnd = random.Random(seed)
     per_image = {}
     for lf in sorted(os.listdir(src_lbl)):
-        if not lf.endswith(".txt"):
+        if not lf.endswith(".txt") or lf.startswith("_"):
             continue
         base = lf[:-4]
         if find_image(src_img, base) is None:
@@ -110,6 +110,24 @@ def split_train_val(src_lbl, src_img, val_ratio=0.2, seed=42):
         if donors and len(val) > 1:
             val.discard(donors[0])
             train.add(donors[0])
+    return sorted(train), sorted(val)
+
+
+def split_by_manual(src_lbl, src_img, manual_bases):
+    """验证集固定为人工标注的图（自动标注是模型自己猜的，拿来打分会让成绩虚高）。
+    返回 (train, val)；人工标注图缺失或占满全部样本时返回 None，由调用方退回随机划分。"""
+    usable = []
+    for lf in sorted(os.listdir(src_lbl)):
+        if not lf.endswith(".txt") or lf.startswith("_"):
+            continue
+        base = lf[:-4]
+        if find_image(src_img, base) is not None:
+            usable.append(base)
+    man = set(manual_bases)
+    val = [b for b in usable if b in man]
+    train = [b for b in usable if b not in man]
+    if not val or not train:
+        return None
     return sorted(train), sorted(val)
 
 

@@ -408,7 +408,18 @@ def do_train(req, hw):
     names = req.get("names") or [f"class{i}" for i in range(n_cls)]
 
     train_imgs, val_imgs = T.split_train_val(req["labels"], req["images"])
-    emit({"stage": "split", "train": len(train_imgs), "val": len(val_imgs)})
+    split_mode = "random"
+    if req.get("val_manual"):
+        # 用人工标注的图做验证集：伪标签是模型自己猜的，拿它当考卷会让分数虚高
+        man_file = os.path.join(req["labels"], "_人工标注.txt")
+        if os.path.isfile(man_file):
+            with open(man_file, encoding="utf-8") as fp:
+                man = [ln.strip() for ln in fp if ln.strip()]
+            pair = T.split_by_manual(req["labels"], req["images"], man) if man else None
+            if pair:
+                train_imgs, val_imgs = pair
+                split_mode = "manual"
+    emit({"stage": "split", "train": len(train_imgs), "val": len(val_imgs), "mode": split_mode})
 
     work = req["work"]
     tiled = os.path.join(work, "tiled")

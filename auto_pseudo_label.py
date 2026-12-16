@@ -17,6 +17,7 @@
 import argparse
 import csv
 import os
+import shutil
 import time
 
 import numpy as np
@@ -110,6 +111,38 @@ def save_vis(img, boxes, path, W, H, crop_dir=None, base=""):
     thumb.save(path)
 
 
+def merge_for_training(labeled_dir, out_dir, merge_dir):
+    """把「人工标注」和「伪标签」合并成一份可直接训练的标注目录。
+
+    - 文件名相同的以人工标注为准（人工重新标过的图不会被伪标签覆盖）
+    - 同时写 _人工标注.txt 记录哪些图是人工标的（训练时用来当验证集）
+    - 清掉合并目录里已不存在的旧 .txt，避免覆盖重跑后残留
+    """
+    os.makedirs(merge_dir, exist_ok=True)
+    manual = sorted(f[:-4] for f in os.listdir(labeled_dir) if f.lower().endswith(".txt"))
+    manual_set = set(manual)
+    pseudo = sorted(f[:-4] for f in os.listdir(out_dir)
+                    if f.lower().endswith(".txt") and f[:-4] not in manual_set)
+    keep = {b + ".txt" for b in manual} | {b + ".txt" for b in pseudo}
+
+    for f in os.listdir(merge_dir):
+        if f.lower().endswith(".txt") and f not in keep and not f.startswith("_"):
+            try:
+                os.remove(os.path.join(merge_dir, f))
+            except OSError:
+                pass
+    for b in manual:
+        shutil.copyfile(os.path.join(labeled_dir, b + ".txt"),
+                        os.path.join(merge_dir, b + ".txt"))
+    for b in pseudo:
+        shutil.copyfile(os.path.join(out_dir, b + ".txt"),
+                        os.path.join(merge_dir, b + ".txt"))
+    with open(os.path.join(merge_dir, "_人工标注.txt"), "w", encoding="utf-8") as fp:
+        for b in manual:
+            fp.write(b + "\n")
+    return manual, pseudo
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--weights", default=os.path.join(HERE, "runs", "poc", "weights", "best.pt"))
@@ -120,11 +153,17 @@ def main():
     ap.add_argument("--iou", type=float, default=NMS_IOU)
     ap.add_argument("--tile", type=int, default=TILE)
     ap.add_argument("--stride", type=int, default=STRIDE)
-    ap.add_argument("--device", default="cpu", help="cpu 或 0（首块 GPU）")
-    ap.add_argument("--overwrite", action="store_true", help="覆盖 out-dir 里已有的伪标签")
+    ap.add_argument("--device", default=None, help="cpu 或 0（首块 GPU），不填时自动选：有显卡用显卡")
+    ap.add_argument("--overwrite", action="store_true", help="覆盖 out-dir 里已有的伪标签（换新模型重新跑时用）")
     ap.add_argument("--vis", action="store_true", help="额外生成核对用缩略总览图")
-    ap.add_argument("--limit", type=int, default=0, help="只处理前 N 张，先小批验证用")
+    ap.add_argument("--limit", type=int, default=0, help="只处理前 N 张，先小批试跑用（0 = 全部）")
+    ap.add_argument("--merge-to", default=None,
+                    help="合并后的训练标注目录；默认是输出目录同级的「标注-训练」")
     args = ap.parse_args()
+
+    if args.device is None:
+        args.device = "0" if torch.cuda.is_available() else "cpu"
+    merge_dir = args.merge_to or os.path.join(os.path.dirname(os.path.abspath(args.out_dir)), "标注-训练")
 
     if not os.path.isfile(args.weights):
         print("[中止] 找不到模型权重: %s" % args.weights)
@@ -139,11 +178,13 @@ def main():
     if not args.overwrite:
         done = labeled_bases(args.out_dir)
         todo = [f for f in todo if os.path.splitext(f)[0] not in done]
+    pending = len(todo)
     if args.limit:
         todo = todo[:args.limit]
 
     print("模型:   %s" % args.weights)
-    print("图片:   %d 张（已标注 %d，待标注 %d）" % (len(images), len(labeled), len(todo)))
+    print("图片:   %d 张（已人工标注 %d，还没标注 %d，本次处理 %d 张）" %
+          (len(images), len(labeled), pending, len(todo)))
     print("输出:   %s" % args.out_dir)
     print("参数:   conf=%.2f iou=%.2f tile=%d stride=%d device=%s\n" %
           (args.conf, args.iou, args.tile, args.stride, args.device))
@@ -185,10 +226,16 @@ def main():
         w.writerows(rows)
 
     empty = sum(1 for r in rows if r[1] == 0)
-    print("\n完成: %d 张，共 %d 框，其中空标签 %d 张，用时 %.1fs" %
+    print("\n本次自动标注: %d 张，共 %d 框，其中没有任何缺陷的图 %d 张，用时 %.1fs" %
           (len(rows), sum(r[1] for r in rows), empty, time.time() - t0))
     print("核对清单: %s" % manifest)
-    print("下一步: 人工核对改框（重点看高置信误检和空标签图），再并入训练集重训。")
+
+    manual, pseudo = merge_for_training(args.labeled_dir, args.out_dir, merge_dir)
+    print("\n已合并成可直接训练的数据集: %s" % merge_dir)
+    print("  = 你人工标注的 %d 张 + 模型自动标注的 %d 张（同名时以人工为准）" % (len(manual), len(pseudo)))
+    print("下一步：")
+    print("  1) 打开工作台的「数据集 / 伪标签」页，点「核对并改框」检查自动标注结果（重点看框不对的和空标签的图）")
+    print("  2) 核对完去「模型训练」页，把标注目录选成 %s，点「开始训练」" % merge_dir)
 
 
 if __name__ == "__main__":
