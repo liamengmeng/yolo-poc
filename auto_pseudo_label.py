@@ -18,6 +18,7 @@ import argparse
 import csv
 import os
 import shutil
+import sys
 import time
 
 import numpy as np
@@ -113,6 +114,21 @@ def save_vis(img, boxes, path, W, H, crop_dir=None, base=""):
     thumb.save(path)
 
 
+def _same_path(a, b):
+    """两个路径是不是同一个文件/目录（Windows 下忽略大小写与斜杠差异）"""
+    try:
+        return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+    except Exception:
+        return False
+
+
+def _copy_file(src, dst):
+    """复制文件；源和目标本来就是同一个文件时直接跳过（不能 shutil.copyfile，会抛 SameFileError）"""
+    if _same_path(src, dst):
+        return
+    shutil.copyfile(src, dst)
+
+
 def merge_for_training(labeled_dir, out_dir, merge_dir):
     """把「人工标注」和「伪标签」合并成一份可直接训练的标注目录。
 
@@ -143,7 +159,7 @@ def merge_for_training(labeled_dir, out_dir, merge_dir):
     for src in (labeled_dir, out_dir):
         p = os.path.join(src, "classes.txt")
         if os.path.isfile(p):
-            shutil.copyfile(p, dst_cls)
+            _copy_file(p, dst_cls)
             copied = True
             break
     if not copied and os.path.isfile(dst_cls):
@@ -152,11 +168,11 @@ def merge_for_training(labeled_dir, out_dir, merge_dir):
         except OSError:
             pass
     for b in manual:
-        shutil.copyfile(os.path.join(labeled_dir, b + ".txt"),
-                        os.path.join(merge_dir, b + ".txt"))
+        _copy_file(os.path.join(labeled_dir, b + ".txt"),
+                   os.path.join(merge_dir, b + ".txt"))
     for b in pseudo:
-        shutil.copyfile(os.path.join(out_dir, b + ".txt"),
-                        os.path.join(merge_dir, b + ".txt"))
+        _copy_file(os.path.join(out_dir, b + ".txt"),
+                   os.path.join(merge_dir, b + ".txt"))
     with open(os.path.join(merge_dir, "_人工标注.txt"), "w", encoding="utf-8") as fp:
         for b in manual:
             fp.write(b + "\n")
@@ -184,6 +200,12 @@ def main():
     if args.device is None:
         args.device = "0" if torch.cuda.is_available() else "cpu"
     merge_dir = args.merge_to or os.path.join(os.path.dirname(os.path.abspath(args.out_dir)), "标注-训练")
+
+    if _same_path(args.labeled_dir, merge_dir):
+        print("[中止] 「标注目录」不能选自动合并的结果目录：%s" % merge_dir)
+        print("        它里面已经包含全部已标注的图，程序会认为没有图需要自动标。")
+        print("        请把「标注目录」改回人工标注的目录（例如 %s）。" % os.path.join(WS, "标注-样品"))
+        sys.exit(2)
 
     if not os.path.isfile(args.weights):
         print("[中止] 找不到模型权重: %s" % args.weights)

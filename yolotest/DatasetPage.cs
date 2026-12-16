@@ -651,6 +651,19 @@ namespace yolotest
             if (string.IsNullOrEmpty(outParent)) outParent = AppEnv.Root;
             string mergeDir = Path.Combine(outParent, "标注-训练");
 
+            // 防呆：标注-训练 是自动合并出来的结果目录，不能当「标注目录」填——
+            // 否则所有图都会被当成已标注（0 张可标），合并时还会把源目录和目标目录指向同一处
+            string lblFull = Path.GetFullPath(lblDir).TrimEnd('\\', '/');
+            string mergeFull = Path.GetFullPath(mergeDir).TrimEnd('\\', '/');
+            if (string.Equals(lblFull, mergeFull, StringComparison.OrdinalIgnoreCase))
+            {
+                AppendLog("✖ 标注目录不能选「" + Path.GetFileName(mergeFull) + "」：它是自动合并生成的结果目录，不是人工标注目录。");
+                AppendLog("  请把「标注目录」改回人工标注的目录（例如 " + Path.Combine(Path.GetDirectoryName(mergeFull), "标注-样品") + "），再点「开始自动标注」。");
+                _lblPseudoStatus.Text = "标注目录选错了：请选人工标注目录，不要选「" + Path.GetFileName(mergeFull) + "」";
+                _lblPseudoStatus.ForeColor = Ui.Danger;
+                return;
+            }
+
             var sb = new StringBuilder();
             sb.Append("-B -u -X utf8 \"").Append(script).Append("\"");
             sb.Append(" --weights \"").Append(weights).Append("\"");
