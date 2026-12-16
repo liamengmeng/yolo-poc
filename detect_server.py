@@ -26,7 +26,7 @@ def main():
     # 预热：ultralytics 首次推理会往 stdout 打 "Loading ..." 日志并创建 ORT/CUDA 会话，
     # 提前跑一次空块把它消耗掉，保证之后 stdout 只有 JSON 行，协议不被污染
     model.predict(np.zeros((D.TILE, D.TILE, 3), dtype=np.uint8),
-                  device=cur_device, verbose=False)
+                  device=cur_device, verbose=False, **D.fast_predict_kwargs(cur_device))
     sys.stdout.write(json.dumps({"ready": True, "weights": cur_weights,
                                  "device": "CPU" if str(cur_device) == "cpu" else "GPU"},
                                 ensure_ascii=False) + "\n")
@@ -52,7 +52,8 @@ def main():
                 new_model = D.YOLO(weights)
                 new_device = D.pick_device(new_model)
                 new_model.predict(np.zeros((D.TILE, D.TILE, 3), dtype=np.uint8),
-                                  device=new_device, verbose=False)
+                                  device=new_device, verbose=False,
+                                  **D.fast_predict_kwargs(new_device))
                 model, cur_weights, cur_device = new_model, weights, new_device
 
             t0 = time.time()

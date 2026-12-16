@@ -27,6 +27,8 @@ from PIL import Image, ImageDraw
 from torchvision.ops import nms
 from ultralytics import YOLO
 
+from detect import fast_predict_kwargs
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 WS = os.path.dirname(HERE)
 
@@ -65,7 +67,8 @@ def predict_boxes(model, arr, conf, device, tile, stride, nms_iou):
             coords.append((tx, ty))
 
     preds = []
-    res = model.predict(tiles, conf=conf, device=device, verbose=False, imgsz=tile)
+    res = model.predict(tiles, conf=conf, device=device, verbose=False, imgsz=tile,
+                        **fast_predict_kwargs(device))
     for r, (tx, ty) in zip(res, coords):
         for b in r.boxes:
             x1, y1, x2, y2 = b.xyxy[0].tolist()
