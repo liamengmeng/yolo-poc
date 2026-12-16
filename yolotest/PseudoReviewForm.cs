@@ -31,6 +31,7 @@ namespace yolotest
         private Label _lblProgress, _lblEdit, _lblHint;
         private ComboBox _cboCls;
         private UiButton _btnPrev, _btnNext, _btnDelete, _btnNormal, _btnSave, _btnSaveNext, _btnClose;
+        private ToolTip _tip;
 
         private Bitmap _bmp;
         private int _index = -1;
@@ -80,7 +81,7 @@ namespace yolotest
             }
             catch { _mergeDir = null; }
 
-            Text = "核对并改框 — 伪标签";
+            Text = "步骤 2 · 核对并修改伪标签标注框";
             BackColor = Ui.Bg;
             Font = Ui.Font(9F);
             ClientSize = new Size(1280, 840);
@@ -100,6 +101,12 @@ namespace yolotest
             };
         }
 
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && _tip != null) { _tip.Dispose(); _tip = null; }
+            base.Dispose(disposing);
+        }
+
         // ============================================================
         // 界面
         // ============================================================
@@ -108,26 +115,33 @@ namespace yolotest
         {
             var lblTitle = new Label
             {
-                Text = "核对并改框", Font = Ui.Font(14F, FontStyle.Bold), ForeColor = Ui.Text,
-                BackColor = Color.Transparent, AutoSize = true, Location = new Point(16, 12),
+                Text = "步骤 2 · 核对并修改伪标签", Font = Ui.Font(14F, FontStyle.Bold), ForeColor = Ui.Text,
+                BackColor = Color.Transparent, AutoSize = true, Location = new Point(16, 10),
+            };
+            var lblSub = new Label
+            {
+                Text = "这一步干什么：模型先替未标图片自动画了框（伪标签），请逐张检查——画偏了拖动改框、漏标了在空白处拖新框、误报了删除或标为正常图；保存后自动同步进「标注-训练」。",
+                Font = Ui.Font(8.5F), ForeColor = Ui.Muted, BackColor = Color.Transparent,
+                AutoSize = false, AutoEllipsis = true, Location = new Point(16, 40), Size = new Size(1248, 22),
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
             };
             _lblProgress = new Label
             {
                 Text = "", Font = Ui.Font(9.5F), ForeColor = Ui.Muted,
-                BackColor = Color.Transparent, AutoSize = true, Location = new Point(160, 19),
+                BackColor = Color.Transparent, AutoSize = true, Location = new Point(275, 16),
             };
             _lblEdit = new Label
             {
                 Text = "", Font = Ui.Font(9.5F), ForeColor = Ui.Accent,
-                BackColor = Color.Transparent, AutoSize = true, Location = new Point(520, 19),
+                BackColor = Color.Transparent, AutoSize = true, Location = new Point(660, 16),
             };
 
             _list = new ListBox
             {
-                Location = new Point(12, 54), Size = new Size(236, 720),
+                Location = new Point(12, 68), Size = new Size(236, 706),
                 Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left,
                 BorderStyle = BorderStyle.FixedSingle, Font = Ui.Font(8.5F),
-                BackColor = Color.White, ForeColor = Ui.Text, IntegralHeight = false,
+                BackColor = Ui.Card, ForeColor = Ui.Text, IntegralHeight = false,
                 ItemHeight = 26,
             };
             _list.SelectedIndexChanged += (s, e) =>
@@ -142,9 +156,9 @@ namespace yolotest
 
             _canvas = new AnnotCanvas
             {
-                Location = new Point(260, 54), Size = new Size(1008, 720),
+                Location = new Point(260, 68), Size = new Size(1008, 706),
                 Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right,
-                BackColor = Color.FromArgb(20, 21, 23),
+                BackColor = Ui.ViewerBg,
             };
             _canvas.Boxes = _boxes;
             _canvas.Names = _clsNames;
@@ -158,28 +172,28 @@ namespace yolotest
                 Anchor = AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right,
                 BackColor = Ui.Bg,
             };
-            _btnPrev = BarButton("◀ 上一张", 12, 10, 92, false);
-            _btnNext = BarButton("下一张 ▶", 112, 10, 92, false);
-            _btnDelete = BarButton("删除选中框", 222, 10, 100, false);
-            _btnNormal = BarButton("整张标为正常", 330, 10, 112, false);
-            _btnSave = BarButton("保存", 452, 10, 76, false);
-            _btnSaveNext = BarButton("保存并下一张", 536, 10, 128, true);
+            _btnPrev = BarButton("◀ 查看上一张", 12, 10, 96, false);
+            _btnNext = BarButton("查看下一张 ▶", 114, 10, 96, false);
+            _btnDelete = BarButton("删除选中框", 218, 10, 96, false);
+            _btnNormal = BarButton("标为正常(无缺陷)", 320, 10, 124, false);
+            _btnSave = BarButton("保存当前", 450, 10, 80, false);
+            _btnSaveNext = BarButton("保存并看下一张", 536, 10, 130, true);
 
             _lblHint = new Label
             {
-                Text = "空白处拖 = 新增框 · 框内拖 = 移动 · 拖四角 = 缩放\n右键拖 = 平移画面 · 滚轮 = 缩放 · Delete = 删除选中框",
+                Text = "空白处左键拖=画新框 · 框内拖=移动 · 拖四角=调大小\n右键拖=平移 · 滚轮=缩放 · Delete=删框 · Ctrl+S=保存",
                 Font = Ui.Font(8F), ForeColor = Ui.Muted, BackColor = Color.Transparent,
-                AutoSize = false, Location = new Point(678, 8), Size = new Size(300, 34),
+                AutoSize = false, Location = new Point(676, 8), Size = new Size(308, 34),
             };
             var lblCls = new Label
             {
-                Text = "框的类别", Font = Ui.Font(8F), ForeColor = Ui.Muted, BackColor = Color.Transparent,
-                AutoSize = true, Location = new Point(1000, 2),
+                Text = "当前缺陷类别", Font = Ui.Font(8F), ForeColor = Ui.Muted, BackColor = Color.Transparent,
+                AutoSize = true, Location = new Point(992, 2),
             };
             _cboCls = new ComboBox
             {
                 DropDownStyle = ComboBoxStyle.DropDownList, FlatStyle = FlatStyle.Flat, Font = Ui.Font(9F),
-                BackColor = Color.White, ForeColor = Ui.Text, Location = new Point(1000, 19), Size = new Size(122, 25),
+                BackColor = Ui.InputBg, ForeColor = Ui.Text, Location = new Point(992, 19), Size = new Size(134, 25),
             };
             int nCls = Math.Max(2, _clsNames.Count);
             for (int ci = 0; ci < nCls; ci++)
@@ -197,7 +211,7 @@ namespace yolotest
                     UpdateEditLabel();
                 }
             };
-            _btnClose = BarButton("关闭", 1140, 10, 88, false);
+            _btnClose = BarButton("关闭返回", 1168, 10, 98, false);
             _btnClose.Anchor = AnchorStyles.Top | AnchorStyles.Right;
 
             bar.Controls.AddRange(new Control[] { _btnPrev, _btnNext, _btnDelete, _btnNormal, _btnSave,
@@ -211,9 +225,15 @@ namespace yolotest
             _btnSaveNext.Click += (s, e) => { SaveCurrent(false); GoRelative(1); };
             _btnClose.Click += (s, e) => Close();
 
+            _tip = new ToolTip { AutoPopDelay = 18000, InitialDelay = 250 };
+            _tip.SetToolTip(_btnNormal, "清空此图全部框并保存为空 .txt，告诉电脑「这张图没有缺陷」，能有效减少误报。");
+            _tip.SetToolTip(_btnSaveNext, "保存当前修改（自动同步到「标注-训练」目录）并切换到下一张待核对图片。");
+            _tip.SetToolTip(_cboCls, "设置新画框或当前选中框的缺陷类别；在标注目录放 classes.txt 可显示中文名称。");
+
             Controls.Add(_canvas);
             Controls.Add(_list);
             Controls.Add(lblTitle);
+            Controls.Add(lblSub);
             Controls.Add(_lblProgress);
             Controls.Add(_lblEdit);
             Controls.Add(bar);
@@ -457,9 +477,12 @@ namespace yolotest
         {
             if (_bases.Count == 0)
             {
-                _lblProgress.Text = "没有需要核对的自动标注结果";
+                _lblProgress.Text = "暂无待核对的伪标签（请先在「1-2. 准备与标注」页点「开始生成伪标签」）";
+                _canvas.EmptyText = "暂无待核对的自动标注图片\n\n下一步：关闭本窗口 → 回到「1-2. 准备与标注」页 → 点击「开始生成伪标签」";
+                _canvas.Invalidate();
                 return;
             }
+            _canvas.EmptyText = null;
             int done = _bases.Count(b => _reviewed.Contains(b));
             _lblProgress.Text = string.Format("第 {0} / {1} 张  ·  已核对 {2} 张  ·  {3}",
                 _index + 1, _bases.Count, done, _bases[Math.Max(0, _index)]);
@@ -535,6 +558,7 @@ namespace yolotest
             public IList<string> Names;
             public Box Selected;
             public int CurrentClass;
+            public string EmptyText;
             public event Action Changed;
 
             private Bitmap _bmp;
@@ -599,7 +623,7 @@ namespace yolotest
                 {
                     using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
                     using (var br = new SolidBrush(Color.FromArgb(150, 150, 155)))
-                        g.DrawString("图片不存在或无法打开", Font, br, ClientRectangle, sf);
+                        g.DrawString(string.IsNullOrEmpty(EmptyText) ? "图片不存在或无法打开，请检查图片目录" : EmptyText, Font, br, ClientRectangle, sf);
                     return;
                 }
                 g.InterpolationMode = _zoom > 2.5f ? InterpolationMode.NearestNeighbor : InterpolationMode.HighQualityBilinear;

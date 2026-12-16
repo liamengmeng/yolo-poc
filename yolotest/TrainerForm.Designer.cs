@@ -95,37 +95,42 @@ namespace yolotest
             //
             this.lblTitle.AutoSize = true;
             this.lblTitle.BackColor = System.Drawing.Color.Transparent;
-            this.lblTitle.Font = yolotest.Ui.Font(16F, System.Drawing.FontStyle.Bold);
+            this.lblTitle.Font = yolotest.Ui.Font(15F, System.Drawing.FontStyle.Bold);
             this.lblTitle.ForeColor = yolotest.Ui.Text;
             this.lblTitle.Location = new System.Drawing.Point(24, 16);
             this.lblTitle.Name = "lblTitle";
-            this.lblTitle.Text = "YOLO 模型训练";
+            this.lblTitle.Text = "步骤 3 · 训练缺陷识别模型";
             //
-            this.lblSubtitle.AutoSize = true;
+            this.lblSubtitle.Anchor = ((System.Windows.Forms.AnchorStyles)(((System.Windows.Forms.AnchorStyles.Top | System.Windows.Forms.AnchorStyles.Left)
+            | System.Windows.Forms.AnchorStyles.Right)));
+            this.lblSubtitle.AutoEllipsis = true;
+            this.lblSubtitle.AutoSize = false;
             this.lblSubtitle.BackColor = System.Drawing.Color.Transparent;
-            this.lblSubtitle.Font = yolotest.Ui.Font(9F);
+            this.lblSubtitle.Font = yolotest.Ui.Font(8.5F);
             this.lblSubtitle.ForeColor = yolotest.Ui.Muted;
-            this.lblSubtitle.Location = new System.Drawing.Point(25, 46);
+            this.lblSubtitle.Location = new System.Drawing.Point(25, 45);
             this.lblSubtitle.Name = "lblSubtitle";
-            this.lblSubtitle.Text = "选数据集 → 自动预检与切块 → 训练并实时看指标 → 导出 / 部署";
+            this.lblSubtitle.Size = new System.Drawing.Size(1070, 20);
+            this.lblSubtitle.Text = "这一步干什么：用图片和标注教电脑认识缺陷，自动拆出「训练集」学习和「验证集」打分，最终产出最优权重 best.pt。";
             //
             this.lblHw.Anchor = ((System.Windows.Forms.AnchorStyles)((System.Windows.Forms.AnchorStyles.Top | System.Windows.Forms.AnchorStyles.Right)));
+            this.lblHw.AutoEllipsis = true;
             this.lblHw.BackColor = System.Drawing.Color.Transparent;
             this.lblHw.Font = yolotest.Ui.Font(9F);
             this.lblHw.ForeColor = yolotest.Ui.Accent;
-            this.lblHw.Location = new System.Drawing.Point(420, 22);
+            this.lblHw.Location = new System.Drawing.Point(500, 22);
             this.lblHw.Name = "lblHw";
-            this.lblHw.Size = new System.Drawing.Size(568, 20);
+            this.lblHw.Size = new System.Drawing.Size(474, 20);
             this.lblHw.Text = "正在连接训练服务…";
             this.lblHw.TextAlign = System.Drawing.ContentAlignment.MiddleRight;
             //
             this.btnEnv.Anchor = ((System.Windows.Forms.AnchorStyles)((System.Windows.Forms.AnchorStyles.Top | System.Windows.Forms.AnchorStyles.Right)));
             this.btnEnv.Kind = yolotest.UiButtonKind.Secondary;
-            this.btnEnv.Location = new System.Drawing.Point(1000, 18);
+            this.btnEnv.Location = new System.Drawing.Point(984, 18);
             this.btnEnv.Name = "btnEnv";
-            this.btnEnv.Size = new System.Drawing.Size(96, 28);
+            this.btnEnv.Size = new System.Drawing.Size(112, 28);
             this.btnEnv.TabIndex = 20;
-            this.btnEnv.Text = "环境检查";
+            this.btnEnv.Text = "检查运行环境";
             this.btnEnv.Click += new System.EventHandler(this.btnEnv_Click);
             //
             // cardData —— 01 数据集
@@ -153,7 +158,7 @@ namespace yolotest
             this.lblDataTitle.ForeColor = yolotest.Ui.Text;
             this.lblDataTitle.Location = new System.Drawing.Point(20, 13);
             this.lblDataTitle.Name = "lblDataTitle";
-            this.lblDataTitle.Text = "01   数据集";
+            this.lblDataTitle.Text = "01   选择训练数据集（图片 + 标注）";
             //
             // 验证集只用人工标注：避免模型拿自己标的伪标签当考卷，成绩虚高
             //
@@ -164,16 +169,16 @@ namespace yolotest
             this.chkValManual.CheckState = System.Windows.Forms.CheckState.Checked;
             this.chkValManual.Font = yolotest.Ui.Font(8.5F);
             this.chkValManual.ForeColor = yolotest.Ui.Muted;
-            this.chkValManual.Location = new System.Drawing.Point(760, 10);
+            this.chkValManual.Location = new System.Drawing.Point(680, 12);
             this.chkValManual.Name = "chkValManual";
-            this.chkValManual.Size = new System.Drawing.Size(298, 21);
+            this.chkValManual.Size = new System.Drawing.Size(376, 21);
             this.chkValManual.TabIndex = 5;
-            this.chkValManual.Text = "只用人工标注的图做验证（成绩更可信）";
+            this.chkValManual.Text = "验证集只用人工标注图（不拿伪标签当考卷，成绩更真实）";
             //
             this.lblImages.AutoSize = true;
             this.lblImages.BackColor = System.Drawing.Color.Transparent;
             this.lblImages.ForeColor = yolotest.Ui.Muted;
-            this.lblImages.Location = new System.Drawing.Point(20, 47);
+            this.lblImages.Location = new System.Drawing.Point(20, 46);
             this.lblImages.Name = "lblImages";
             this.lblImages.Text = "图片目录";
             //
@@ -182,7 +187,7 @@ namespace yolotest
             this.txtImages.Location = new System.Drawing.Point(86, 40);
             this.txtImages.Name = "txtImages";
             this.txtImages.ReadOnly = true;
-            this.txtImages.Size = new System.Drawing.Size(838, 30);
+            this.txtImages.Size = new System.Drawing.Size(842, 30);
             this.txtImages.TabIndex = 0;
             //
             this.btnPickImages.Anchor = ((System.Windows.Forms.AnchorStyles)((System.Windows.Forms.AnchorStyles.Top | System.Windows.Forms.AnchorStyles.Right)));
@@ -197,7 +202,7 @@ namespace yolotest
             this.lblLabels.AutoSize = true;
             this.lblLabels.BackColor = System.Drawing.Color.Transparent;
             this.lblLabels.ForeColor = yolotest.Ui.Muted;
-            this.lblLabels.Location = new System.Drawing.Point(20, 87);
+            this.lblLabels.Location = new System.Drawing.Point(20, 86);
             this.lblLabels.Name = "lblLabels";
             this.lblLabels.Text = "标注目录";
             //
@@ -206,7 +211,7 @@ namespace yolotest
             this.txtLabels.Location = new System.Drawing.Point(86, 80);
             this.txtLabels.Name = "txtLabels";
             this.txtLabels.ReadOnly = true;
-            this.txtLabels.Size = new System.Drawing.Size(838, 30);
+            this.txtLabels.Size = new System.Drawing.Size(842, 30);
             this.txtLabels.TabIndex = 2;
             //
             this.btnPickLabels.Anchor = ((System.Windows.Forms.AnchorStyles)((System.Windows.Forms.AnchorStyles.Top | System.Windows.Forms.AnchorStyles.Right)));
@@ -227,7 +232,7 @@ namespace yolotest
             this.lblStatus.Location = new System.Drawing.Point(20, 119);
             this.lblStatus.Name = "lblStatus";
             this.lblStatus.Size = new System.Drawing.Size(900, 18);
-            this.lblStatus.Text = "尚未选择数据集";
+            this.lblStatus.Text = "尚未选择数据：点右侧「选择图片目录」和「选择标注目录」（标注 = 在图上框出缺陷生成的同名 .txt）";
             //
             this.btnScan.Anchor = ((System.Windows.Forms.AnchorStyles)((System.Windows.Forms.AnchorStyles.Top | System.Windows.Forms.AnchorStyles.Right)));
             this.btnScan.Kind = yolotest.UiButtonKind.Secondary;
@@ -235,7 +240,7 @@ namespace yolotest
             this.btnScan.Name = "btnScan";
             this.btnScan.Size = new System.Drawing.Size(116, 26);
             this.btnScan.TabIndex = 4;
-            this.btnScan.Text = "重新检查";
+            this.btnScan.Text = "检查数据集";
             this.btnScan.Click += new System.EventHandler(this.btnScan_Click);
             //
             // cardParam —— 02 训练参数
@@ -275,7 +280,7 @@ namespace yolotest
             this.lblParamTitle.ForeColor = yolotest.Ui.Text;
             this.lblParamTitle.Location = new System.Drawing.Point(20, 13);
             this.lblParamTitle.Name = "lblParamTitle";
-            this.lblParamTitle.Text = "02   训练参数";
+            this.lblParamTitle.Text = "02   训练参数（新手保持推荐值即可，鼠标悬停各项看说明）";
             //
             // 第一行
             //
@@ -286,14 +291,16 @@ namespace yolotest
             this.lblModel.Name = "lblModel";
             this.lblModel.Text = "模型";
             //
+            this.cboModel.BackColor = yolotest.Ui.InputBg;
             this.cboModel.DropDownStyle = System.Windows.Forms.ComboBoxStyle.DropDownList;
             this.cboModel.FlatStyle = System.Windows.Forms.FlatStyle.Flat;
             this.cboModel.Font = yolotest.Ui.Font(9F);
+            this.cboModel.ForeColor = yolotest.Ui.Text;
             this.cboModel.FormattingEnabled = true;
             this.cboModel.Items.AddRange(new object[] { "yolov8n", "yolov8s", "yolov8m", "yolov8l", "yolov8x", "yolo11n", "yolo11s", "yolo11m", "yolo11l", "yolo11x", "yolo26n", "yolo26s", "yolo26m", "yolo26l", "yolo26x" });
-            this.cboModel.Location = new System.Drawing.Point(64, 42);
+            this.cboModel.Location = new System.Drawing.Point(74, 42);
             this.cboModel.Name = "cboModel";
-            this.cboModel.Size = new System.Drawing.Size(130, 25);
+            this.cboModel.Size = new System.Drawing.Size(124, 25);
             this.cboModel.TabIndex = 5;
             //
             this.lblEpochs.AutoSize = true;
@@ -303,48 +310,54 @@ namespace yolotest
             this.lblEpochs.Name = "lblEpochs";
             this.lblEpochs.Text = "轮数";
             //
+            this.numEpochs.BackColor = yolotest.Ui.InputBg;
             this.numEpochs.BorderStyle = System.Windows.Forms.BorderStyle.FixedSingle;
             this.numEpochs.Font = yolotest.Ui.Font(9F);
-            this.numEpochs.Location = new System.Drawing.Point(262, 42);
+            this.numEpochs.ForeColor = yolotest.Ui.Text;
+            this.numEpochs.Location = new System.Drawing.Point(262, 43);
             this.numEpochs.Maximum = new decimal(new int[] { 1000, 0, 0, 0 });
             this.numEpochs.Minimum = new decimal(new int[] { 1, 0, 0, 0 });
             this.numEpochs.Name = "numEpochs";
-            this.numEpochs.Size = new System.Drawing.Size(66, 23);
+            this.numEpochs.Size = new System.Drawing.Size(68, 23);
             this.numEpochs.TabIndex = 6;
             this.numEpochs.Value = new decimal(new int[] { 60, 0, 0, 0 });
             //
             this.lblBatch.AutoSize = true;
             this.lblBatch.BackColor = System.Drawing.Color.Transparent;
             this.lblBatch.ForeColor = yolotest.Ui.Muted;
-            this.lblBatch.Location = new System.Drawing.Point(412, 46);
+            this.lblBatch.Location = new System.Drawing.Point(408, 46);
             this.lblBatch.Name = "lblBatch";
             this.lblBatch.Text = "Batch";
             //
+            this.numBatch.BackColor = yolotest.Ui.InputBg;
             this.numBatch.BorderStyle = System.Windows.Forms.BorderStyle.FixedSingle;
             this.numBatch.Font = yolotest.Ui.Font(9F);
-            this.numBatch.Location = new System.Drawing.Point(464, 42);
+            this.numBatch.ForeColor = yolotest.Ui.Text;
+            this.numBatch.Location = new System.Drawing.Point(464, 43);
             this.numBatch.Maximum = new decimal(new int[] { 64, 0, 0, 0 });
             this.numBatch.Minimum = new decimal(new int[] { 1, 0, 0, 0 });
             this.numBatch.Name = "numBatch";
-            this.numBatch.Size = new System.Drawing.Size(66, 23);
+            this.numBatch.Size = new System.Drawing.Size(68, 23);
             this.numBatch.TabIndex = 7;
             this.numBatch.Value = new decimal(new int[] { 8, 0, 0, 0 });
             //
             this.lblImgsz.AutoSize = true;
             this.lblImgsz.BackColor = System.Drawing.Color.Transparent;
             this.lblImgsz.ForeColor = yolotest.Ui.Muted;
-            this.lblImgsz.Location = new System.Drawing.Point(608, 46);
+            this.lblImgsz.Location = new System.Drawing.Point(604, 46);
             this.lblImgsz.Name = "lblImgsz";
             this.lblImgsz.Text = "尺寸";
             //
+            this.cboImgsz.BackColor = yolotest.Ui.InputBg;
             this.cboImgsz.DropDownStyle = System.Windows.Forms.ComboBoxStyle.DropDownList;
             this.cboImgsz.FlatStyle = System.Windows.Forms.FlatStyle.Flat;
             this.cboImgsz.Font = yolotest.Ui.Font(9F);
+            this.cboImgsz.ForeColor = yolotest.Ui.Text;
             this.cboImgsz.FormattingEnabled = true;
             this.cboImgsz.Items.AddRange(new object[] { "640", "960", "1280", "1920", "2560" });
-            this.cboImgsz.Location = new System.Drawing.Point(648, 42);
+            this.cboImgsz.Location = new System.Drawing.Point(660, 42);
             this.cboImgsz.Name = "cboImgsz";
-            this.cboImgsz.Size = new System.Drawing.Size(78, 25);
+            this.cboImgsz.Size = new System.Drawing.Size(92, 25);
             this.cboImgsz.TabIndex = 8;
             //
             this.lblDevice.Anchor = ((System.Windows.Forms.AnchorStyles)((System.Windows.Forms.AnchorStyles.Top | System.Windows.Forms.AnchorStyles.Right)));
@@ -356,9 +369,11 @@ namespace yolotest
             this.lblDevice.Text = "设备";
             //
             this.cboDevice.Anchor = ((System.Windows.Forms.AnchorStyles)((System.Windows.Forms.AnchorStyles.Top | System.Windows.Forms.AnchorStyles.Right)));
+            this.cboDevice.BackColor = yolotest.Ui.InputBg;
             this.cboDevice.DropDownStyle = System.Windows.Forms.ComboBoxStyle.DropDownList;
             this.cboDevice.FlatStyle = System.Windows.Forms.FlatStyle.Flat;
             this.cboDevice.Font = yolotest.Ui.Font(9F);
+            this.cboDevice.ForeColor = yolotest.Ui.Text;
             this.cboDevice.FormattingEnabled = true;
             this.cboDevice.Items.AddRange(new object[] { "自动（推荐）", "CPU" });
             this.cboDevice.Location = new System.Drawing.Point(842, 42);
@@ -375,15 +390,17 @@ namespace yolotest
             this.lblLr0.Name = "lblLr0";
             this.lblLr0.Text = "学习率";
             //
+            this.numLr0.BackColor = yolotest.Ui.InputBg;
             this.numLr0.BorderStyle = System.Windows.Forms.BorderStyle.FixedSingle;
             this.numLr0.DecimalPlaces = 4;
             this.numLr0.Font = yolotest.Ui.Font(9F);
+            this.numLr0.ForeColor = yolotest.Ui.Text;
             this.numLr0.Increment = new decimal(new int[] { 1, 0, 0, 196608 });
-            this.numLr0.Location = new System.Drawing.Point(78, 84);
+            this.numLr0.Location = new System.Drawing.Point(74, 85);
             this.numLr0.Maximum = new decimal(new int[] { 1, 0, 0, 65536 });
             this.numLr0.Minimum = new decimal(new int[] { 1, 0, 0, 262144 });
             this.numLr0.Name = "numLr0";
-            this.numLr0.Size = new System.Drawing.Size(80, 23);
+            this.numLr0.Size = new System.Drawing.Size(84, 23);
             this.numLr0.TabIndex = 10;
             this.numLr0.Value = new decimal(new int[] { 1, 0, 0, 131072 });
             //
@@ -394,53 +411,59 @@ namespace yolotest
             this.lblWorkers.Name = "lblWorkers";
             this.lblWorkers.Text = "进程";
             //
+            this.numWorkers.BackColor = yolotest.Ui.InputBg;
             this.numWorkers.BorderStyle = System.Windows.Forms.BorderStyle.FixedSingle;
             this.numWorkers.Font = yolotest.Ui.Font(9F);
-            this.numWorkers.Location = new System.Drawing.Point(262, 84);
+            this.numWorkers.ForeColor = yolotest.Ui.Text;
+            this.numWorkers.Location = new System.Drawing.Point(262, 85);
             this.numWorkers.Maximum = new decimal(new int[] { 16, 0, 0, 0 });
             this.numWorkers.Name = "numWorkers";
-            this.numWorkers.Size = new System.Drawing.Size(60, 23);
+            this.numWorkers.Size = new System.Drawing.Size(68, 23);
             this.numWorkers.TabIndex = 11;
             this.numWorkers.Value = new decimal(new int[] { 4, 0, 0, 0 });
             //
             this.lblPatience.AutoSize = true;
             this.lblPatience.BackColor = System.Drawing.Color.Transparent;
             this.lblPatience.ForeColor = yolotest.Ui.Muted;
-            this.lblPatience.Location = new System.Drawing.Point(412, 88);
+            this.lblPatience.Location = new System.Drawing.Point(408, 88);
             this.lblPatience.Name = "lblPatience";
             this.lblPatience.Text = "早停";
             //
+            this.numPatience.BackColor = yolotest.Ui.InputBg;
             this.numPatience.BorderStyle = System.Windows.Forms.BorderStyle.FixedSingle;
             this.numPatience.Font = yolotest.Ui.Font(9F);
-            this.numPatience.Location = new System.Drawing.Point(464, 84);
+            this.numPatience.ForeColor = yolotest.Ui.Text;
+            this.numPatience.Location = new System.Drawing.Point(464, 85);
             this.numPatience.Maximum = new decimal(new int[] { 100, 0, 0, 0 });
             this.numPatience.Name = "numPatience";
-            this.numPatience.Size = new System.Drawing.Size(66, 23);
+            this.numPatience.Size = new System.Drawing.Size(68, 23);
             this.numPatience.TabIndex = 12;
             this.numPatience.Value = new decimal(new int[] { 20, 0, 0, 0 });
             //
             this.lblOpt.AutoSize = true;
             this.lblOpt.BackColor = System.Drawing.Color.Transparent;
             this.lblOpt.ForeColor = yolotest.Ui.Muted;
-            this.lblOpt.Location = new System.Drawing.Point(608, 88);
+            this.lblOpt.Location = new System.Drawing.Point(604, 88);
             this.lblOpt.Name = "lblOpt";
             this.lblOpt.Text = "优化器";
             //
+            this.cboOptimizer.BackColor = yolotest.Ui.InputBg;
             this.cboOptimizer.DropDownStyle = System.Windows.Forms.ComboBoxStyle.DropDownList;
             this.cboOptimizer.FlatStyle = System.Windows.Forms.FlatStyle.Flat;
             this.cboOptimizer.Font = yolotest.Ui.Font(9F);
+            this.cboOptimizer.ForeColor = yolotest.Ui.Text;
             this.cboOptimizer.FormattingEnabled = true;
             this.cboOptimizer.Items.AddRange(new object[] { "auto", "SGD", "AdamW", "Adam" });
-            this.cboOptimizer.Location = new System.Drawing.Point(664, 84);
+            this.cboOptimizer.Location = new System.Drawing.Point(660, 84);
             this.cboOptimizer.Name = "cboOptimizer";
-            this.cboOptimizer.Size = new System.Drawing.Size(90, 25);
+            this.cboOptimizer.Size = new System.Drawing.Size(92, 25);
             this.cboOptimizer.TabIndex = 13;
             //
             this.chkCosAnneal.Anchor = ((System.Windows.Forms.AnchorStyles)((System.Windows.Forms.AnchorStyles.Top | System.Windows.Forms.AnchorStyles.Right)));
             this.chkCosAnneal.AutoSize = true;
             this.chkCosAnneal.BackColor = System.Drawing.Color.Transparent;
-            this.chkCosAnneal.ForeColor = yolotest.Ui.Text;
-            this.chkCosAnneal.Location = new System.Drawing.Point(842, 86);
+            this.chkCosAnneal.ForeColor = yolotest.Ui.TextSecondary;
+            this.chkCosAnneal.Location = new System.Drawing.Point(842, 87);
             this.chkCosAnneal.Name = "chkCosAnneal";
             this.chkCosAnneal.TabIndex = 14;
             this.chkCosAnneal.Text = "余弦退火";
@@ -462,16 +485,16 @@ namespace yolotest
             this.btnPreset.Name = "btnPreset";
             this.btnPreset.Size = new System.Drawing.Size(160, 28);
             this.btnPreset.TabIndex = 15;
-            this.btnPreset.Text = "按当前模型恢复推荐值";
+            this.btnPreset.Text = "恢复硬件推荐参数";
             this.btnPreset.Click += new System.EventHandler(this.btnPreset_Click);
             //
             // 进度区
             //
             this.progressBar.Anchor = ((System.Windows.Forms.AnchorStyles)(((System.Windows.Forms.AnchorStyles.Top | System.Windows.Forms.AnchorStyles.Left)
             | System.Windows.Forms.AnchorStyles.Right)));
-            this.progressBar.Location = new System.Drawing.Point(24, 416);
+            this.progressBar.Location = new System.Drawing.Point(24, 415);
             this.progressBar.Name = "progressBar";
-            this.progressBar.Size = new System.Drawing.Size(860, 10);
+            this.progressBar.Size = new System.Drawing.Size(860, 8);
             this.progressBar.TabIndex = 2;
             //
             this.lblEpoch.Anchor = ((System.Windows.Forms.AnchorStyles)((System.Windows.Forms.AnchorStyles.Top | System.Windows.Forms.AnchorStyles.Right)));
@@ -490,17 +513,16 @@ namespace yolotest
             this.lblEta.ForeColor = yolotest.Ui.Muted;
             this.lblEta.Location = new System.Drawing.Point(24, 434);
             this.lblEta.Name = "lblEta";
-            this.lblEta.Text = "选择数据集后点「开始训练」";
+            this.lblEta.Text = "下一步：选好图片与标注目录 → 保持推荐参数 → 点右下角「开始训练模型」（产出最优权重 best.pt）";
             //
-            // cardEpochs —— 每轮指标
+            // cardEpochs —— 每轮指标（由 LayoutBottomCards 按 48%/52% 响应分配）
             //
-            this.cardEpochs.Anchor = ((System.Windows.Forms.AnchorStyles)(((System.Windows.Forms.AnchorStyles.Top | System.Windows.Forms.AnchorStyles.Bottom)
-            | System.Windows.Forms.AnchorStyles.Left)));
+            this.cardEpochs.Anchor = ((System.Windows.Forms.AnchorStyles)((System.Windows.Forms.AnchorStyles.Top | System.Windows.Forms.AnchorStyles.Left)));
             this.cardEpochs.Controls.Add(this.lblListTitle);
             this.cardEpochs.Controls.Add(this.lvEpochs);
             this.cardEpochs.Location = new System.Drawing.Point(24, 462);
             this.cardEpochs.Name = "cardEpochs";
-            this.cardEpochs.Size = new System.Drawing.Size(520, 270);
+            this.cardEpochs.Size = new System.Drawing.Size(510, 270);
             this.cardEpochs.TabIndex = 3;
             //
             this.lblListTitle.AutoSize = true;
@@ -509,7 +531,7 @@ namespace yolotest
             this.lblListTitle.ForeColor = yolotest.Ui.Text;
             this.lblListTitle.Location = new System.Drawing.Point(18, 13);
             this.lblListTitle.Name = "lblListTitle";
-            this.lblListTitle.Text = "每轮指标";
+            this.lblListTitle.Text = "每轮考试指标（mAP50 越高越准）";
             //
             this.lvEpochs.Anchor = ((System.Windows.Forms.AnchorStyles)((((System.Windows.Forms.AnchorStyles.Top | System.Windows.Forms.AnchorStyles.Bottom)
             | System.Windows.Forms.AnchorStyles.Left)
@@ -526,39 +548,37 @@ namespace yolotest
             this.chEta});
             this.lvEpochs.Location = new System.Drawing.Point(12, 42);
             this.lvEpochs.Name = "lvEpochs";
-            this.lvEpochs.Size = new System.Drawing.Size(496, 214);
+            this.lvEpochs.Size = new System.Drawing.Size(486, 214);
             this.lvEpochs.TabIndex = 0;
             //
             this.chEpoch.Text = "轮";
             this.chEpoch.Width = 36;
-            this.chBox.Text = "box";
+            this.chBox.Text = "框损";
             this.chBox.Width = 50;
-            this.chCls.Text = "cls";
+            this.chCls.Text = "类损";
             this.chCls.Width = 50;
-            this.chPrec.Text = "P";
-            this.chPrec.Width = 44;
-            this.chRec.Text = "R";
-            this.chRec.Width = 44;
+            this.chPrec.Text = "查准P";
+            this.chPrec.Width = 48;
+            this.chRec.Text = "查全R";
+            this.chRec.Width = 48;
             this.chMap.Text = "mAP50";
             this.chMap.Width = 60;
-            this.chMap95.Text = "mAP50-95";
-            this.chMap95.Width = 76;
-            this.chSec.Text = "秒";
-            this.chSec.Width = 44;
+            this.chMap95.Text = "mAP95";
+            this.chMap95.Width = 66;
+            this.chSec.Text = "耗时s";
+            this.chSec.Width = 48;
             this.chEta.Text = "余分";
             this.chEta.Width = 52;
             //
             // cardLog —— 运行日志
             //
-            this.cardLog.Anchor = ((System.Windows.Forms.AnchorStyles)((((System.Windows.Forms.AnchorStyles.Top | System.Windows.Forms.AnchorStyles.Bottom)
-            | System.Windows.Forms.AnchorStyles.Left)
-            | System.Windows.Forms.AnchorStyles.Right)));
+            this.cardLog.Anchor = ((System.Windows.Forms.AnchorStyles)((System.Windows.Forms.AnchorStyles.Top | System.Windows.Forms.AnchorStyles.Left)));
             this.cardLog.Controls.Add(this.lblLogTitle);
             this.cardLog.Controls.Add(this.btnClearLog);
             this.cardLog.Controls.Add(this.txtLog);
-            this.cardLog.Location = new System.Drawing.Point(556, 462);
+            this.cardLog.Location = new System.Drawing.Point(546, 462);
             this.cardLog.Name = "cardLog";
-            this.cardLog.Size = new System.Drawing.Size(540, 270);
+            this.cardLog.Size = new System.Drawing.Size(550, 270);
             this.cardLog.TabIndex = 4;
             //
             this.lblLogTitle.AutoSize = true;
@@ -571,7 +591,7 @@ namespace yolotest
             //
             this.btnClearLog.Anchor = ((System.Windows.Forms.AnchorStyles)((System.Windows.Forms.AnchorStyles.Top | System.Windows.Forms.AnchorStyles.Right)));
             this.btnClearLog.Kind = yolotest.UiButtonKind.Secondary;
-            this.btnClearLog.Location = new System.Drawing.Point(430, 8);
+            this.btnClearLog.Location = new System.Drawing.Point(440, 10);
             this.btnClearLog.Name = "btnClearLog";
             this.btnClearLog.Size = new System.Drawing.Size(96, 24);
             this.btnClearLog.TabIndex = 1;
@@ -581,27 +601,27 @@ namespace yolotest
             this.txtLog.Anchor = ((System.Windows.Forms.AnchorStyles)((((System.Windows.Forms.AnchorStyles.Top | System.Windows.Forms.AnchorStyles.Bottom)
             | System.Windows.Forms.AnchorStyles.Left)
             | System.Windows.Forms.AnchorStyles.Right)));
-            this.txtLog.BackColor = System.Drawing.Color.FromArgb(250, 250, 251);
+            this.txtLog.BackColor = yolotest.Ui.InputBg;
             this.txtLog.BorderStyle = System.Windows.Forms.BorderStyle.None;
-            this.txtLog.Font = new System.Drawing.Font("Consolas", 9F);
-            this.txtLog.ForeColor = System.Drawing.Color.FromArgb(17, 18, 20);
+            this.txtLog.Font = yolotest.Ui.MonoFont(9F);
+            this.txtLog.ForeColor = yolotest.Ui.TextSecondary;
             this.txtLog.Location = new System.Drawing.Point(14, 42);
             this.txtLog.Multiline = true;
             this.txtLog.Name = "txtLog";
             this.txtLog.ReadOnly = true;
             this.txtLog.ScrollBars = System.Windows.Forms.ScrollBars.Vertical;
-            this.txtLog.Size = new System.Drawing.Size(512, 214);
+            this.txtLog.Size = new System.Drawing.Size(522, 214);
             this.txtLog.TabIndex = 0;
             this.txtLog.WordWrap = false;
             //
-            // 底部操作条
+            // 底部操作条（全员统一 36px 高度与 8px 间距同基线对齐）
             //
             this.btnOpenWork.Anchor = ((System.Windows.Forms.AnchorStyles)((System.Windows.Forms.AnchorStyles.Bottom | System.Windows.Forms.AnchorStyles.Left)));
             this.btnOpenWork.Enabled = false;
             this.btnOpenWork.Kind = yolotest.UiButtonKind.Secondary;
-            this.btnOpenWork.Location = new System.Drawing.Point(334, 746);
+            this.btnOpenWork.Location = new System.Drawing.Point(330, 744);
             this.btnOpenWork.Name = "btnOpenWork";
-            this.btnOpenWork.Size = new System.Drawing.Size(118, 34);
+            this.btnOpenWork.Size = new System.Drawing.Size(118, 36);
             this.btnOpenWork.TabIndex = 18;
             this.btnOpenWork.Text = "打开输出目录";
             this.btnOpenWork.Click += new System.EventHandler(this.btnOpenWork_Click);
@@ -609,9 +629,9 @@ namespace yolotest
             this.btnExport.Anchor = ((System.Windows.Forms.AnchorStyles)((System.Windows.Forms.AnchorStyles.Bottom | System.Windows.Forms.AnchorStyles.Left)));
             this.btnExport.Enabled = false;
             this.btnExport.Kind = yolotest.UiButtonKind.Secondary;
-            this.btnExport.Location = new System.Drawing.Point(166, 746);
+            this.btnExport.Location = new System.Drawing.Point(162, 744);
             this.btnExport.Name = "btnExport";
-            this.btnExport.Size = new System.Drawing.Size(156, 34);
+            this.btnExport.Size = new System.Drawing.Size(160, 36);
             this.btnExport.TabIndex = 17;
             this.btnExport.Text = "导出 ONNX / OpenVINO";
             this.btnExport.Click += new System.EventHandler(this.btnExport_Click);
@@ -619,9 +639,9 @@ namespace yolotest
             this.btnDeploy.Anchor = ((System.Windows.Forms.AnchorStyles)((System.Windows.Forms.AnchorStyles.Bottom | System.Windows.Forms.AnchorStyles.Left)));
             this.btnDeploy.Enabled = false;
             this.btnDeploy.Kind = yolotest.UiButtonKind.Secondary;
-            this.btnDeploy.Location = new System.Drawing.Point(24, 746);
+            this.btnDeploy.Location = new System.Drawing.Point(24, 744);
             this.btnDeploy.Name = "btnDeploy";
-            this.btnDeploy.Size = new System.Drawing.Size(130, 34);
+            this.btnDeploy.Size = new System.Drawing.Size(130, 36);
             this.btnDeploy.TabIndex = 16;
             this.btnDeploy.Text = "部署到检测页";
             this.btnDeploy.Click += new System.EventHandler(this.btnDeploy_Click);
@@ -631,28 +651,29 @@ namespace yolotest
             this.lblResult.AutoEllipsis = true;
             this.lblResult.BackColor = System.Drawing.Color.Transparent;
             this.lblResult.ForeColor = yolotest.Ui.Muted;
-            this.lblResult.Location = new System.Drawing.Point(464, 753);
+            this.lblResult.Location = new System.Drawing.Point(460, 752);
             this.lblResult.Name = "lblResult";
-            this.lblResult.Size = new System.Drawing.Size(364, 20);
-            this.lblResult.Text = "训练完成后可导出或部署";
+            this.lblResult.Size = new System.Drawing.Size(376, 20);
+            this.lblResult.Text = "训练完成后自动保存最佳权重 best.pt，点左侧「部署到检测页」即可检测新图";
             //
             this.btnStart.Anchor = ((System.Windows.Forms.AnchorStyles)((System.Windows.Forms.AnchorStyles.Bottom | System.Windows.Forms.AnchorStyles.Right)));
+            this.btnStart.Font = yolotest.Ui.Font(9F, System.Drawing.FontStyle.Bold);
             this.btnStart.Kind = yolotest.UiButtonKind.Primary;
-            this.btnStart.Location = new System.Drawing.Point(960, 742);
+            this.btnStart.Location = new System.Drawing.Point(958, 744);
             this.btnStart.Name = "btnStart";
-            this.btnStart.Size = new System.Drawing.Size(136, 40);
+            this.btnStart.Size = new System.Drawing.Size(138, 36);
             this.btnStart.TabIndex = 19;
-            this.btnStart.Text = "开始训练";
+            this.btnStart.Text = "开始训练模型";
             this.btnStart.Click += new System.EventHandler(this.btnStart_Click);
             //
             this.btnCancel.Anchor = ((System.Windows.Forms.AnchorStyles)((System.Windows.Forms.AnchorStyles.Bottom | System.Windows.Forms.AnchorStyles.Right)));
             this.btnCancel.Enabled = false;
             this.btnCancel.Kind = yolotest.UiButtonKind.Danger;
-            this.btnCancel.Location = new System.Drawing.Point(842, 742);
+            this.btnCancel.Location = new System.Drawing.Point(846, 744);
             this.btnCancel.Name = "btnCancel";
-            this.btnCancel.Size = new System.Drawing.Size(106, 40);
+            this.btnCancel.Size = new System.Drawing.Size(104, 36);
             this.btnCancel.TabIndex = 21;
-            this.btnCancel.Text = "取消";
+            this.btnCancel.Text = "停止训练";
             this.btnCancel.Click += new System.EventHandler(this.btnCancel_Click);
             //
             // TrainerForm
@@ -660,6 +681,7 @@ namespace yolotest
             this.AutoScaleDimensions = new System.Drawing.SizeF(7F, 15F);
             this.AutoScaleMode = System.Windows.Forms.AutoScaleMode.Font;
             this.BackColor = yolotest.Ui.Bg;
+            this.ForeColor = yolotest.Ui.Text;
             this.ClientSize = new System.Drawing.Size(1120, 800);
             this.Controls.Add(this.lblResult);
             this.Controls.Add(this.btnStart);

@@ -96,9 +96,26 @@ namespace yolotest
                 RequestPreset();
             };
             FormClosing += OnFormClosing;
+            Resize += (s, e) => LayoutBottomCards();
             UpdateModelDesc();
             SetupTooltips();
             PlaceOnPrimaryScreen();
+            LayoutBottomCards();
+        }
+
+        /// <summary>响应窗体缩放，按 48% / 52% 平衡分配「每轮指标」与「运行日志」卡片宽度。</summary>
+        private void LayoutBottomCards()
+        {
+            if (cardEpochs == null || cardLog == null) return;
+            int pad = Ui.PagePad;
+            int gap = Ui.CardGap;
+            int availW = Math.Max(400, ClientSize.Width - pad * 2 - gap);
+            int leftW = (int)(availW * 0.48);
+            int rightW = availW - leftW;
+            int top = cardEpochs.Top;
+            int h = Math.Max(140, ClientSize.Height - top - 68);
+            cardEpochs.SetBounds(pad, top, leftW, h);
+            cardLog.SetBounds(pad + leftW + gap, top, rightW, h);
         }
 
         /// <summary>
@@ -123,37 +140,60 @@ namespace yolotest
         private void SetupTooltips()
         {
             _tip = new ToolTip { AutoPopDelay = 20000, InitialDelay = 220, ReshowDelay = 120 };
+            _tip.SetToolTip(btnPickImages,
+                "选择存放原始图片的文件夹（支持 png / jpg / bmp）。");
+            _tip.SetToolTip(btnPickLabels,
+                "选择存放标注 .txt 文件的文件夹。\n" +
+                "标注图片 = 在图上框出缺陷并告诉电脑类别，每张图对应一个同名 .txt。\n" +
+                "若在「1-2. 准备与标注」页做过伪标签，这里选自动合并的「标注-训练」目录即可。");
             _tip.SetToolTip(cboModel,
-                "n / s = 小模型，速度快，适合 K230 等边缘设备\n" +
+                "选择模型结构与大小（训练起点）：\n" +
+                "n / s = 小模型，速度快，适合边缘设备\n" +
                 "m = 中等，精度与速度平衡\n" +
-                "l / x = 大模型，精度最高，但需要大显存\n" +
-                "切换模型后会自动重新推荐 batch 等参数");
+                "l / x = 大模型，精度最高，需要 12GB+ 显存\n" +
+                "切换模型后会自动按本机显存重新推荐 Batch 等参数");
+            _tip.SetToolTip(numEpochs,
+                "训练轮数（epochs）：把全部训练集图片从头到尾学几遍。\n" +
+                "默认 60 轮适合多数场景；样本较少可适当加大，配合早停不会白跑。");
             _tip.SetToolTip(cboImgsz,
-                "尺寸 imgsz：训练/推理时把图像缩放到的边长（像素）。\n" +
-                "本项目先切成 640×640 小块再训练，所以这里固定 640 即可。");
+                "尺寸 imgsz：模型每次看的单张图块边长（像素）。\n" +
+                "本项目会自动把大图切成 640×640 小块再训练，保持默认 640 即可。");
+            _tip.SetToolTip(cboDevice,
+                "计算设备：有 NVIDIA 独立显卡时选「自动（推荐）」或 GPU 0（比 CPU 快几十倍）。");
+            _tip.SetToolTip(cboOptimizer,
+                "优化器：训练时调整模型参数的方法，新手保持 auto 自动选择即可。");
             _tip.SetToolTip(chkCosAnneal,
                 "余弦退火 cos_lr：学习率按余弦曲线从 lr0 平滑衰减到很小。\n" +
-                "前期步子大收敛快，后期步子小更精细，一般比阶梯衰减更稳。可勾选试试。");
+                "前期步子大收敛快，后期步子小更精细，一般比阶梯衰减更稳。");
             _tip.SetToolTip(chkValManual,
-                "勾上：训练时只用你亲手标过的图来打分（验证）。\n" +
-                "伪标签是模型自己猜的，拿它当考卷会让成绩虚高，看不出真实水平。\n" +
-                "标注目录里需要有「_人工标注.txt」（自动合并生成时会写好）；没有时自动退回随机划分。");
+                "训练集 = 平时做练习题（用来学特征）；验证集 = 期末考试卷（用来打分并挑选 best.pt）。\n" +
+                "勾上后：验证集只用你亲手标过的图，不拿模型自己猜的伪标签当考卷，成绩更真实。\n" +
+                "目录里有「_人工标注.txt」时自动生效，否则自动按整图随机划分。");
             _tip.SetToolTip(numLr0,
-                "初始学习率 lr0：控制每步更新幅度。\n0.01 = 常用起点；太大容易发散，太小收敛很慢。");
+                "初始学习率 lr0：控制每步调整幅度。0.01 为常用起点，新手保持推荐值即可。");
             _tip.SetToolTip(numBatch,
-                "批大小 batch：一次喂给网络多少张图。\n" +
-                "大一点梯度更稳、吞吐更高，但显存占用成倍增加；显存不足时第一个降它。\n" +
-                "不用自己算：换模型 / 点「恢复推荐值」会按本机显存自动给。");
+                "批大小 Batch：一次同时喂给显卡多少张切片。\n" +
+                "越大越稳越快但更占显存；显存不足报错时第一个调小它，点「恢复硬件推荐参数」会自动算好。");
             _tip.SetToolTip(numPatience,
-                "耐心值 patience（早停）：连续多少轮 mAP 没有变好就自动停训。\n" +
-                "设 20、共 60 轮：若第 15 轮最好，之后 20 轮没超过，就在第 35 轮自动停止。\n" +
-                "样本少时波动大，20~30 比较稳。");
+                "早停耐心值 patience：连续多少轮验证集成绩 mAP 没再提高就提前结束训练，省时间防过拟合。\n" +
+                "例如设 20：若第 15 轮成绩最好、后面 20 轮没超过，则在第 35 轮自动停训并保留第 15 轮的 best.pt。");
             _tip.SetToolTip(numWorkers,
-                "数据加载进程数 workers。Windows 上 GPU 训练 8 左右够用。");
-            _tip.SetToolTip(btnPreset, "按当前模型 + 本机显卡重新推荐 batch / 尺寸 / 进程数 / 学习率");
-            _tip.SetToolTip(btnEnv, "检查 Python、Torch、CUDA、YOLO 依赖是否完整");
-            _tip.SetToolTip(btnScan, "重新读取图片目录和标注目录，统计可用样本与类别分布");
+                "数据读取进程数 workers。Windows 上 GPU 训练一般 4~8 即可。");
+            _tip.SetToolTip(btnPreset, "按当前模型 + 本机显卡显存，一键恢复推荐的 Batch / 尺寸 / 进程数 / 学习率");
+            _tip.SetToolTip(btnEnv, "打开「0. 运行环境」检查或一键安装 Python、PyTorch、CUDA、YOLO 依赖");
+            _tip.SetToolTip(btnScan, "重新核对图片目录和标注目录，统计可用样本与类别分布");
             _tip.SetToolTip(btnClearLog, "清空界面上的日志文字（已写入磁盘的日志文件不受影响）");
+            _tip.SetToolTip(lvEpochs,
+                "每轮验证成绩表：\n" +
+                "· 框损 / 类损：定位误差与分类误差，越训练越小说明在学进去\n" +
+                "· 查准 P：报出来的缺陷里有多少是真的（越高误报越少）\n" +
+                "· 查全 R：真实缺陷里找到了多少（越高漏检越少）\n" +
+                "· mAP50：综合准确度（0~1，越高越好），最高那一轮会自动保存成最佳权重 best.pt");
+            _tip.SetToolTip(btnDeploy, "把本次训练出的最佳权重 best.pt 复制到检测页默认权重目录，点完即可去「4. 缺陷检测」使用");
+            _tip.SetToolTip(btnExport, "把 best.pt 导出为 ONNX / OpenVINO 格式，供无独显电脑或工控机加速推理（常规在本机检测无需导出）");
+            _tip.SetToolTip(btnOpenWork, "打开本次训练结果文件夹（内含最佳权重 best.pt、曲线图 results.png 与日志）");
+            _tip.SetToolTip(btnStart, "自动拆分训练集与验证集、切块并开始训练，完成后生成最优权重 best.pt");
+            _tip.SetToolTip(btnCancel, "立即终止当前正在运行的训练任务");
         }
 
         // ============================================================
@@ -521,6 +561,7 @@ namespace yolotest
                 {
                     _hw = m.ContainsKey("hw") ? m["hw"] as Dictionary<string, object> : null;
                     lblHw.Text = FormatHw(_hw);
+                    lblHw.ForeColor = Ui.Accent;
                     LogEnv(_hw, stage == "hw");
                     PopulateDeviceCombo(_hw);
                     if (!_serviceReady)
@@ -581,9 +622,9 @@ namespace yolotest
                     int tr = I(m["train"]), va = I(m["val"]);
                     bool manual = m.ContainsKey("mode") && S(m["mode"]) == "manual";
                     if (manual)
-                        AppendLog("数据划分：训练 " + tr + " 张 / 验证 " + va + " 张（验证只用你人工标注的图，成绩更可信）");
+                        AppendLog("数据划分：训练集 " + tr + " 张（用来学习特征）/ 验证集 " + va + " 张（只用人工标注图打分，成绩更可信）");
                     else
-                        AppendLog("数据划分：训练 " + tr + " 张 / 验证 " + va + " 张（按整图随机划分，同一张图的切片不会跨训练/验证）");
+                        AppendLog("数据划分：训练集 " + tr + " 张（用来学习特征）/ 验证集 " + va + " 张（按整图随机划分做考试打分，同一张图的切片不会串集）");
                     if (va == 0) AppendLog("  警告：验证集为空，训练后无法评估 mAP，建议至少标注 2 张以上图片");
                     _phaseT0 = DateTime.Now;
                     lblEta.Text = "正在切片（640×640，重叠 128）…";
@@ -687,10 +728,11 @@ namespace yolotest
                         if (met.ContainsKey("val_error") && met["val_error"] != null)
                             AppendLog("  验证阶段异常：" + S(met["val_error"]));
                     }
-                    AppendLog("最佳权重：" + _best);
+                    AppendLog("最佳权重 best.pt（所有轮次中验证集成绩最好的那版模型）：" + _best);
                     AppendLog("输出目录：" + _workDir + "（runs\\train 下有 results.png、混淆矩阵、PR 曲线）");
-                    lblResult.Text = string.Format("完成 · mAP50 {0:F3} · 最佳第 {1} 轮 · best.pt 已生成", map50, bestEp);
-                    lblEta.Text = "训练完成，可导出或部署";
+                    AppendLog("下一步：点左下角「部署到检测页」，然后切到左侧「4. 缺陷检测」选一张新图试试识别效果！");
+                    lblResult.Text = string.Format("✓ 完成 · mAP50 {0:F3}（最佳第 {1} 轮）· 下一步点左侧「部署到检测页」", map50, bestEp);
+                    lblEta.Text = "训练完成！下一步：点左下角「部署到检测页」→ 去「4. 缺陷检测」查新图";
                     break;
                 }
 
@@ -919,16 +961,16 @@ namespace yolotest
             _scanOk = labeled > 0;
             if (_scanOk)
             {
-                lblStatus.Text = string.Format("图片 {0} 张 · 有标注 {1} 张 / {2} 框 · 空标签 {3} 张 · 未标注 {4} 张",
+                lblStatus.Text = string.Format("✓ 图片 {0} 张 · 有标注 {1} 张({2} 框) · 正常图空标签 {3} 张 · 未标注 {4} 张",
                     dirImages, labeled, totalBoxes, emptyCnt, unlabeledCnt);
-                lblStatus.ForeColor = Ui.Muted;
-                lblEta.Text = "数据就绪，可直接点右下角「开始训练」";
+                lblStatus.ForeColor = Ui.Accent;
+                lblEta.Text = "数据就绪！可直接点右下角「开始训练模型」（完成后产出权重 best.pt）";
             }
             else
             {
-                lblStatus.Text = "未找到可用的带框标注：请检查标注目录是否正确（YOLO 格式 .txt）";
+                lblStatus.Text = "未找到可用的带框标注：标注 = 在图上框出缺陷生成的同名 .txt，请确认标注目录是否选对";
                 lblStatus.ForeColor = Ui.Danger;
-                lblEta.Text = "没有可用于训练的标注";
+                lblEta.Text = "没有可用于训练的标注：请先完成标注或在「1-2. 准备与标注」页检查";
             }
         }
 
@@ -969,7 +1011,7 @@ namespace yolotest
             else
             {
                 _scanOk = false;
-                lblStatus.Text = "尚未选择数据集";
+                lblStatus.Text = "尚未选择数据：点右侧「选择图片目录」和「选择标注目录」";
                 lblStatus.ForeColor = Ui.Muted;
             }
         }
@@ -1372,8 +1414,8 @@ namespace yolotest
                     CopyDir(_ov, dst);
                     AppendLog("已部署 OpenVINO 目录 → " + dst);
                 }
-                AppendLog("部署完成：检测页下次识别使用新权重");
-                lblEta.Text = "已部署到检测页权重目录";
+                AppendLog("✓ 部署完成：请切到左侧「4. 缺陷检测」，选择待检图片即可用新权重 best.pt 检测！");
+                lblEta.Text = "✓ 已部署 best.pt，请切到左侧「4. 缺陷检测」试试新模型";
             }
             catch (Exception ex)
             {

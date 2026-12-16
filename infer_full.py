@@ -1,43 +1,73 @@
 # -*- coding: utf-8 -*-
-"""整图滑窗推理 + NMS 合并 + 可视化。
+"""整图滑窗推理 + NMS 合并 + GT 精度评估 + 可视化。
+
 在 5120x5120 原图上按 640 块、步长 512 滑窗检测，把框映射回原图坐标，
-NMS 去重后画在缩略总览图和每个检出的原分辨率裁块上，并与 GT 对比。
+NMS 去重后与 GT 标注按 IoU 匹配，输出逐图与汇总指标及分段计时（ms）。
+
+用法示例:
+    python infer_full.py
+    python infer_full.py --img-dir <原图目录> --lbl-dir data/标注-样品 --weights runs/poc/weights/best.pt --no-fp16 --no-vis
+    python infer_full.py --img-dir <原图目录> --lbl-dir data/标注-样品 --weights runs/poc/weights/best.engine --batch 16 --no-vis
+    python infer_full.py --img-dir <原图目录> --lbl-dir data/标注-样品 --weights runs/poc/weights/best.engine --batch 16 --blank-filter --no-vis
 """
+import argparse
 import os
+import sys
+import time
 
 import cv2
 import numpy as np
 import torch
-from PIL import Image
 from torchvision.ops import nms
 from ultralytics import YOLO
 
 # 路径相对脚本自身位置解析：工作区目录改名/搬迁后不用改代码
 HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+import detect as D
+
 WS = os.path.dirname(HERE)
-WEIGHTS = os.path.join(HERE, "runs", "poc", "weights", "best.pt")
+WEIGHTS = D.WEIGHTS
 SRC_IMG = os.path.join(WS, "dataset", "images")
 SRC_LBL = os.path.join(WS, "dataset", "labels")
 VIS = os.path.join(HERE, "vis")
 
-TILE = 640
-STRIDE = 512
+TILE = D.TILE
+STRIDE = D.STRIDE
 CONF = 0.25
-NMS_IOU = 0.5
-OVERVIEW = 1600
-NAMES = ["defect0", "defect1"]
-COLORS = {"pred": (255, 0, 0), "gt": (0, 255, 0)}   # RGB 顺序，写图前转 BGR
+NMS_IOU = D.NMS_IOU
+OVERVIEW = D.OVERVIEW
+NAMES = list(D.NAMES)
+COLORS = {"pred": (255, 0, 0), "gt": (0, 255, 0)}       # RGB（保留旧常量兼容）
+COLORS_BGR = {"pred": (0, 0, 255), "gt": (0, 255, 0)}   # OpenCV BGR 顺序
+IMG_EXTS = (".png", ".jpg", ".jpeg", ".bmp")
 
 
 def positions(size):
-    pos = list(range(0, size - TILE + 1, STRIDE))
-    if pos[-1] != size - TILE:
-        pos.append(size - TILE)
-    return pos
+    return D.positions(size, tile=TILE, stride=STRIDE)
+
+
+def find_image_path(img_dir, base):
+    for ext in IMG_EXTS:
+        p = os.path.join(img_dir, base + ext)
+        if os.path.isfile(p):
+            return p
+        p_upper = os.path.join(img_dir, base + ext.upper())
+        if os.path.isfile(p_upper):
+            return p_upper
+    return os.path.join(img_dir, base + ".png")
+
+
+def list_label_bases(lbl_dir):
+    return sorted(
+        f[:-4] for f in os.listdir(lbl_dir)
+        if f.lower().endswith(".txt") and not f.startswith("_") and f.lower() != "classes.txt"
+    )
 
 
 def match(gt, pred, thr=0.3):
-    """贪心按 IoU 匹配，返回 (matched, missed_gt, fp_pred)。"""
+    """贪心按 IoU 匹配，返回 (matched, fp_pred)。"""
     used = set()
     matched, fp = [], []
     for gi, g in enumerate(gt):
@@ -49,7 +79,7 @@ def match(gt, pred, thr=0.3):
             x2, y2 = min(g[2], p[2]), min(g[3], p[3])
             inter = max(0.0, x2 - x1) * max(0.0, y2 - y1)
             union = (g[2] - g[0]) * (g[3] - g[1]) + (p[2] - p[0]) * (p[3] - p[1]) - inter
-            iou = inter / union if union > 0 else 0
+            iou = inter / union if union > 0 else 0.0
             if iou > best:
                 best, bi = iou, pi
         if bi >= 0:
@@ -61,95 +91,256 @@ def match(gt, pred, thr=0.3):
     return matched, fp
 
 
-def main(images=None):
-    os.makedirs(VIS, exist_ok=True)
-    model = YOLO(WEIGHTS)
+def _render_and_save_eval_vis(arr_bgr, gt, merged, matched, names, vis_dir, base, W, H):
+    """绘制 GT+检出总览图、检出裁块与漏检 GT 裁块并写盘（BGR + 中文路径安全）。"""
+    t0 = time.perf_counter()
+    os.makedirs(vis_dir, exist_ok=True)
+    canvas = cv2.resize(arr_bgr, (OVERVIEW, max(1, int(OVERVIEW * H / W))))
+    s = OVERVIEW / float(W)
+    # 目标在原图仅 20~240px，缩略图上直接画框看不见，用圆圈定位 + 原分辨率裁块佐证
+    for i, g in enumerate(gt):
+        cx, cy = int((g[0] + g[2]) / 2 * s), int((g[1] + g[3]) / 2 * s)
+        cv2.circle(canvas, (cx, cy), 30, COLORS_BGR["gt"], 3)
+        cv2.putText(canvas, f"GT{i}", (cx + 32, cy + 6),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.8, COLORS_BGR["gt"], 2)
+    for i, m in enumerate(merged):
+        cls_id = int(m[5])
+        label = names[cls_id] if cls_id < len(names) else ("class%d" % cls_id)
+        cx, cy = int((m[0] + m[2]) / 2 * s), int((m[1] + m[3]) / 2 * s)
+        cv2.circle(canvas, (cx, cy), 22, COLORS_BGR["pred"], 3)
+        cv2.putText(canvas, f"P{i} {D.ascii_label(label, cls_id)} {m[4]:.2f}", (cx + 24, cy - 24),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, COLORS_BGR["pred"], 2)
+    D.write_image_bgr(os.path.join(vis_dir, base + "_overview.png"), canvas, png_compression=1)
+
+    for i, m in enumerate(merged):
+        cls_id = int(m[5])
+        label = names[cls_id] if cls_id < len(names) else ("class%d" % cls_id)
+        pad = 80
+        x1, y1 = int(max(0, m[0] - pad)), int(max(0, m[1] - pad))
+        x2, y2 = int(min(W, m[2] + pad)), int(min(H, m[3] + pad))
+        crop = arr_bgr[y1:y2, x1:x2].copy()
+        cv2.rectangle(crop, (int(m[0]) - x1, int(m[1]) - y1),
+                      (int(m[2]) - x1, int(m[3]) - y1), COLORS_BGR["pred"], 3)
+        D.write_image_bgr(
+            os.path.join(vis_dir, f"{base}_det{i}_{D.safe_file_name(label)}_{m[4]:.2f}.png"),
+            crop, png_compression=1,
+        )
+
+    for gi, pi, _ in matched:
+        if pi >= 0:
+            continue
+        g = gt[gi]
+        pad = 80
+        x1, y1 = int(max(0, g[0] - pad)), int(max(0, g[1] - pad))
+        x2, y2 = int(min(W, g[2] + pad)), int(min(H, g[3] + pad))
+        crop = arr_bgr[y1:y2, x1:x2].copy()
+        cv2.rectangle(crop, (int(g[0]) - x1, int(g[1]) - y1),
+                      (int(g[2]) - x1, int(g[3]) - y1), COLORS_BGR["gt"], 3)
+        D.write_image_bgr(os.path.join(vis_dir, f"{base}_missGT{gi}.png"), crop, png_compression=1)
+
+    return (time.perf_counter() - t0) * 1000.0
+
+
+def build_parser():
+    ap = argparse.ArgumentParser(description="整图滑窗推理 + 真值集精度回归 + 分段测速")
+    ap.add_argument("--img-dir", default=SRC_IMG, help="原图目录")
+    ap.add_argument("--lbl-dir", default=SRC_LBL, help="YOLO 真值标注目录")
+    ap.add_argument("--vis-dir", "--out", dest="vis_dir", default=VIS, help="可视化输出目录")
+    ap.add_argument("--weights", default=None, help="模型权重路径（.engine/.pt/.onnx），默认优先 .engine/.pt")
+    ap.add_argument("--device", default=None, help="推理设备：0/GPU 或 cpu，默认自动选 GPU")
+    ap.add_argument("--conf", type=float, default=CONF, help="置信度阈值（默认 0.25）")
+    ap.add_argument("--iou", type=float, default=NMS_IOU, help="全局 NMS IoU 阈值（默认 0.5）")
+    ap.add_argument("--match-iou", type=float, default=0.3, help="与 GT 匹配的 IoU 阈值（默认 0.3）")
+    ap.add_argument("--batch", type=int, default=D.DEFAULT_BATCH, help="tile 分批推理 batch 大小（默认 16）")
+    ap.add_argument("--no-fp16", action="store_true", help="关闭 GPU FP16 半精度，使用 FP32 推理（精度基线对照）")
+    ap.add_argument("--blank-filter", action="store_true", help="开启暗场空白 tile 预筛")
+    ap.add_argument("--blank-std", type=float, default=D.DEFAULT_BLANK_STD, help="空白预筛标准差阈值（默认 3.0）")
+    ap.add_argument("--blank-edge", type=float, default=D.DEFAULT_BLANK_EDGE, help="空白预筛最大梯度阈值（默认 12.0）")
+    ap.add_argument("--no-vis", action="store_true", help="关闭可视化写盘")
+    ap.add_argument("--vis-sync", action="store_true", help="同步执行可视化写盘（默认后台异步不阻塞主路径）")
+    ap.add_argument("--warmup", type=int, default=1, help="推理前 GPU 预热轮数（默认 1）")
+    ap.add_argument("--images", nargs="*", default=None, help="可选：只评估指定图像 basename 列表")
+    return ap
+
+
+def main(images=None, argv=None):
+    ap = build_parser()
+    if argv is not None:
+        args = ap.parse_args(argv)
+    elif images is not None:
+        args = ap.parse_args([])
+    else:
+        args = ap.parse_args()
+
+    img_dir = args.img_dir
+    lbl_dir = args.lbl_dir
+    vis_dir = args.vis_dir
+    vis = not args.no_vis
+    vis_async = not args.vis_sync
+    fp16 = not args.no_fp16
+    batch_size = max(1, int(args.batch))
+
+    if vis:
+        os.makedirs(vis_dir, exist_ok=True)
+
+    weights = args.weights or D.pick_weights()
+    model = D.load_model(weights)
+    device = D.pick_device(model, args.device, weights=weights)
+    pred_kwargs = D.fast_predict_kwargs(device, fp16=fp16, weights=weights, model=model)
+
+    dev_label = "CPU" if D.is_cpu_device(device) else f"GPU({device})"
+    prec_label = ("TRT-native" if D.is_engine_model(model, weights)
+                  else ("FP16" if (fp16 and not D.is_cpu_device(device)) else "FP32"))
+    vis_label = "关闭" if not vis else ("同步" if not vis_async else "后台异步")
+    print(f"模型: {weights} | 设备: {dev_label} | 精度: {prec_label} | batch={batch_size} | "
+          f"空白预筛={'开' if args.blank_filter else '关'} | 可视化={vis_label}")
+
     if images is None:
-        images = sorted(f[:-4] for f in os.listdir(SRC_LBL) if f.endswith(".txt"))
+        images = args.images if args.images else list_label_bases(lbl_dir)
+    if not images:
+        print("没有可评估的标注样本。")
+        return
+
+    if args.warmup > 0:
+        D.warmup_model(model, device, batch_size=batch_size, fp16=fp16,
+                       rounds=args.warmup, weights=weights)
+    names = D.model_names(model)
 
     total_gt = total_pred = total_match = 0
+    all_timings = []
+
     for base in images:
-        img = Image.open(os.path.join(SRC_IMG, base + ".png"))
-        W, H = img.size
-        arr = np.asarray(img.convert("RGB"))
+        img_path = find_image_path(img_dir, base)
+        if not os.path.isfile(img_path):
+            print(f"[跳过] 找不到图片: {img_path}")
+            continue
 
-        tiles, coords = [], []
-        for ty in positions(H):
-            for tx in positions(W):
-                tiles.append(arr[ty:ty + TILE, tx:tx + TILE])
-                coords.append((tx, ty))
+        t_total_0 = time.perf_counter()
 
+        # 1) 解码
+        t0 = time.perf_counter()
+        arr_bgr = D.read_image_bgr(img_path)
+        H, W = arr_bgr.shape[:2]
+        decode_ms = (time.perf_counter() - t0) * 1000.0
+
+        # 2) 切块 + 3) 空白预筛
+        t0 = time.perf_counter()
+        xs, ys = positions(W), positions(H)
+        total_tiles = len(xs) * len(ys)
+        raw_slices = [(arr_bgr[ty:ty + TILE, tx:tx + TILE], (tx, ty))
+                      for ty in ys for tx in xs]
+        if not args.blank_filter:
+            active_tiles = [np.ascontiguousarray(s) for s, _ in raw_slices]
+            active_coords = [c for _, c in raw_slices]
+            tile_ms = (time.perf_counter() - t0) * 1000.0
+            filter_ms = 0.0
+        else:
+            tile_ms = (time.perf_counter() - t0) * 1000.0
+            t0 = time.perf_counter()
+            active_tiles, active_coords = [], []
+            for sl, coord in raw_slices:
+                if not D.is_blank_tile(sl, std_thr=args.blank_std, edge_thr=args.blank_edge):
+                    active_tiles.append(np.ascontiguousarray(sl))
+                    active_coords.append(coord)
+            filter_ms = (time.perf_counter() - t0) * 1000.0
+
+        # 4) 分批推理
         preds = []
-        res = model.predict(tiles, conf=CONF, device="cpu", verbose=False, imgsz=TILE)
-        for r, (tx, ty) in zip(res, coords):
-            for b in r.boxes:
-                x1, y1, x2, y2 = b.xyxy[0].tolist()
-                preds.append([x1 + tx, y1 + ty, x2 + tx, y2 + ty,
-                              float(b.conf), int(b.cls)])
+        D.cuda_sync(device)
+        t0 = time.perf_counter()
+        for start in range(0, len(active_tiles), batch_size):
+            batch_imgs = active_tiles[start:start + batch_size]
+            batch_coords = active_coords[start:start + batch_size]
+            res = model.predict(batch_imgs, conf=args.conf, device=device, verbose=False,
+                                imgsz=TILE, batch=len(batch_imgs), **pred_kwargs)
+            for r, (tx, ty) in zip(res, batch_coords):
+                boxes_obj = r.boxes
+                if boxes_obj is None or len(boxes_obj) == 0:
+                    continue
+                xyxy = boxes_obj.xyxy.detach().cpu().numpy()
+                confs = boxes_obj.conf.detach().cpu().numpy()
+                clss = boxes_obj.cls.detach().cpu().numpy()
+                for j in range(len(xyxy)):
+                    x1, y1, x2, y2 = xyxy[j]
+                    preds.append([float(x1) + tx, float(y1) + ty,
+                                  float(x2) + tx, float(y2) + ty,
+                                  float(confs[j]), int(clss[j])])
+        D.cuda_sync(device)
+        infer_ms = (time.perf_counter() - t0) * 1000.0
 
+        # 5) 全局 NMS
+        t0 = time.perf_counter()
         merged = []
         if preds:
-            t = torch.tensor([[p[0], p[1], p[2], p[3]] for p in preds])
-            scores = torch.tensor([p[4] for p in preds])
-            for i in nms(t, scores, NMS_IOU).tolist():
+            t = torch.tensor([[p[0], p[1], p[2], p[3]] for p in preds], dtype=torch.float32)
+            scores = torch.tensor([p[4] for p in preds], dtype=torch.float32)
+            for i in nms(t, scores, args.iou).tolist():
                 merged.append(preds[i])
+        nms_ms = (time.perf_counter() - t0) * 1000.0
 
+        # 读取 GT 并匹配
         gt = []
-        with open(os.path.join(SRC_LBL, base + ".txt"), encoding="utf-8") as f:
-            for line in f:
-                p = line.split()
-                if not p:
-                    continue
-                cls, cx, cy, w, h = int(p[0]), *map(float, p[1:5])
-                gt.append([(cx - w / 2) * W, (cy - h / 2) * H, (cx + w / 2) * W, (cy + h / 2) * H, cls])
+        lbl_path = os.path.join(lbl_dir, base + ".txt")
+        if os.path.isfile(lbl_path):
+            with open(lbl_path, encoding="utf-8") as f:
+                for line in f:
+                    p = line.split()
+                    if len(p) < 5:
+                        continue
+                    cls, cx, cy, w, h = int(p[0]), *map(float, p[1:5])
+                    gt.append([(cx - w / 2) * W, (cy - h / 2) * H,
+                               (cx + w / 2) * W, (cy + h / 2) * H, cls])
 
-        matched, fp = match(gt, merged)
+        matched, fp = match(gt, merged, thr=args.match_iou)
         n_match = sum(1 for m in matched if m[1] >= 0)
         total_gt += len(gt)
         total_pred += len(merged)
         total_match += n_match
 
-        canvas = cv2.resize(arr, (OVERVIEW, int(OVERVIEW * H / W)))
-        s = OVERVIEW / W
-        # 目标在原图仅 20~240px，缩略图上直接画框看不见，用圆圈定位 + 原分辨率裁块佐证
-        for i, g in enumerate(gt):
-            cx, cy = int((g[0] + g[2]) / 2 * s), int((g[1] + g[3]) / 2 * s)
-            cv2.circle(canvas, (cx, cy), 30, COLORS["gt"], 3)
-            cv2.putText(canvas, f"GT{i}", (cx + 32, cy + 6), cv2.FONT_HERSHEY_SIMPLEX, 0.8, COLORS["gt"], 2)
-        for i, m in enumerate(merged):
-            cx, cy = int((m[0] + m[2]) / 2 * s), int((m[1] + m[3]) / 2 * s)
-            cv2.circle(canvas, (cx, cy), 22, COLORS["pred"], 3)
-            cv2.putText(canvas, f"P{i} {NAMES[m[5]]} {m[4]:.2f}", (cx + 24, cy - 24),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, COLORS["pred"], 2)
-        cv2.imwrite(os.path.join(VIS, base + "_overview.png"), cv2.cvtColor(canvas, cv2.COLOR_RGB2BGR))
+        # 6) 可视化（默认后台异步不阻塞主路径；--no-vis 关闭；--vis-sync 同步）
+        vis_ms = 0.0
+        if vis:
+            names = D.model_names(model)
+            if vis_async:
+                D.submit_vis_task(_render_and_save_eval_vis,
+                                  arr_bgr, gt, merged, matched, names, vis_dir, base, W, H)
+            else:
+                vis_ms = _render_and_save_eval_vis(
+                    arr_bgr, gt, merged, matched, names, vis_dir, base, W, H)
 
-        for i, m in enumerate(merged):
-            pad = 80
-            x1, y1 = int(max(0, m[0] - pad)), int(max(0, m[1] - pad))
-            x2, y2 = int(min(W, m[2] + pad)), int(min(H, m[3] + pad))
-            crop = cv2.rectangle(arr[y1:y2, x1:x2].copy(),
-                                 (int(m[0]) - x1, int(m[1]) - y1), (int(m[2]) - x1, int(m[3]) - y1),
-                                 COLORS["pred"], 3)
-            cv2.imwrite(os.path.join(VIS, f"{base}_det{i}_{NAMES[m[5]]}_{m[4]:.2f}.png"),
-                        cv2.cvtColor(crop, cv2.COLOR_RGB2BGR))
+        total_ms = (time.perf_counter() - t_total_0) * 1000.0
+        timings = {
+            "decode_ms": round(decode_ms, 2),
+            "tile_ms": round(tile_ms, 2),
+            "filter_ms": round(filter_ms, 2),
+            "infer_ms": round(infer_ms, 2),
+            "nms_ms": round(nms_ms, 2),
+            "vis_ms": round(vis_ms, 2),
+            "total_ms": round(total_ms, 2),
+            "tiles_run": len(active_tiles),
+            "tiles_total": total_tiles,
+        }
+        all_timings.append(timings)
 
-        for gi, pi, _ in matched:
-            if pi >= 0:
-                continue
-            g = gt[gi]
-            pad = 80
-            x1, y1 = int(max(0, g[0] - pad)), int(max(0, g[1] - pad))
-            x2, y2 = int(min(W, g[2] + pad)), int(min(H, g[3] + pad))
-            crop = cv2.rectangle(arr[y1:y2, x1:x2].copy(),
-                                 (int(g[0]) - x1, int(g[1]) - y1), (int(g[2]) - x1, int(g[3]) - y1),
-                                 COLORS["gt"], 3)
-            cv2.imwrite(os.path.join(VIS, f"{base}_missGT{gi}.png"), cv2.cvtColor(crop, cv2.COLOR_RGB2BGR))
-
+        missed = [i for i, m in enumerate(matched) if m[1] < 0]
         print(f"{base}: gt={len(gt)} pred={len(merged)} matched={n_match} fp={len(fp)} "
-              f"missed={[i for i, m in enumerate(matched) if m[1] < 0]}")
+              f"missed={missed} | {D.format_timing_line(timings)}")
+
+    bg_vis_ms = D.flush_vis_tasks()
+    if vis and vis_async and bg_vis_ms > 0:
+        print(f"[可视化] 后台异步写盘累计: {bg_vis_ms:.1f}ms（不计入主路径耗时）")
 
     print(f"ALL: gt={total_gt} pred={total_pred} matched={total_match} "
           f"recall={total_match / max(total_gt, 1):.2f} precision={total_match / max(total_pred, 1):.2f}")
+
+    if all_timings:
+        s = D.summarize_timings(all_timings)
+        print(f"[计时汇总] images={len(all_timings)}  "
+              f"total Mean={s['total_ms']['mean']:.1f}ms  "
+              f"P50={s['total_ms']['p50']:.1f}ms  P95={s['total_ms']['p95']:.1f}ms")
+        print(f"           decode={s['decode_ms']['mean']:.1f}ms | tile={s['tile_ms']['mean']:.1f}ms | "
+              f"filter={s['filter_ms']['mean']:.1f}ms | infer={s['infer_ms']['mean']:.1f}ms | "
+              f"nms={s['nms_ms']['mean']:.1f}ms | vis={s['vis_ms']['mean']:.1f}ms")
 
 
 if __name__ == "__main__":

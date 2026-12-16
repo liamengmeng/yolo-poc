@@ -1,5 +1,6 @@
 using System;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Windows.Forms;
 
 namespace yolotest
@@ -10,26 +11,32 @@ namespace yolotest
     /// </summary>
     public class MainForm : Form
     {
-        private const int SidebarW = 188;
+        private const int SidebarW = 204;
 
         private readonly Panel _sidebar = new Panel();
         private readonly Panel _content = new Panel();
         private readonly Label _lblMark = new Label();
         private readonly Label _lblBrand = new Label();
         private readonly Label _lblBrandSub = new Label();
+        private readonly Label _lblGuideTitle = new Label();
+        private readonly Label _lblGuide = new Label();
         private readonly Label _lblFoot = new Label();
         private NavItem[] _nav;
         private readonly Form[] _pages = new Form[4];
         private int _current = -1;
 
-        private static readonly string[] NavTitles = { "缺陷检测", "模型训练", "数据集 / 伪标签", "运行环境" };
+        // _pages 索引保持不变：0=缺陷检测, 1=模型训练, 2=数据集/伪标签, 3=运行环境
+        // 左侧导航按新手操作顺序从上到下编号展示：0 运行环境 → 1-2 准备与标注 → 3 训练模型 → 4 缺陷检测
+        private static readonly string[] NavTitles = { "4. 缺陷检测", "3. 训练模型", "1-2. 准备与标注", "0. 运行环境" };
+        private static readonly int[] NavOrder = { 3, 2, 1, 0 };
 
         public MainForm()
         {
             Text = "YOLO POC 工作台";
             BackColor = Ui.Bg;
+            ForeColor = Ui.Text;
             Font = Ui.Font(9F);
-            ClientSize = new Size(1240, 840);
+            ClientSize = new Size(1260, 840);
             MinimumSize = new Size(1120, 780);
             StartPosition = FormStartPosition.CenterScreen;
             DoubleBuffered = true;
@@ -49,21 +56,39 @@ namespace yolotest
         {
             _sidebar.Dock = DockStyle.Left;
             _sidebar.Width = SidebarW;
-            _sidebar.BackColor = Ui.Card;
+            _sidebar.BackColor = Ui.Sidebar;
             _sidebar.Paint += (s, e) =>
             {
+                Graphics g = e.Graphics;
                 // 右侧 1px 发丝分隔线
                 using (var pen = new Pen(Ui.Border))
-                    e.Graphics.DrawLine(pen, _sidebar.Width - 1, 0, _sidebar.Width - 1, _sidebar.Height);
+                    g.DrawLine(pen, _sidebar.Width - 1, 0, _sidebar.Width - 1, _sidebar.Height);
+                // 品牌区与导航区、流程提示区、底部状态区的水平发丝分隔线
+                using (var div = new Pen(Ui.Divider))
+                {
+                    g.DrawLine(div, 18, 86, _sidebar.Width - 19, 86);
+                    g.DrawLine(div, 18, 286, _sidebar.Width - 19, 286);
+                    int footLineY = Math.Max(512, _sidebar.Height - 86);
+                    g.DrawLine(div, 18, footLineY, _sidebar.Width - 19, footLineY);
+                }
+                // 底部运行状态 6px 几何状态点
+                int dotY = Math.Max(526, _sidebar.Height - 67);
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                using (var dot = new SolidBrush(AppEnv.HasPython ? Ui.Accent : Ui.Danger))
+                    g.FillEllipse(dot, 20, dotY, 6, 6);
             };
-            _sidebar.Resize += (s, e) => LayoutSidebar();
+            _sidebar.Resize += (s, e) =>
+            {
+                LayoutSidebar();
+                _sidebar.Invalidate();
+            };
 
-            // 品牌区：左侧一小段 2px 竖线 + 两行文字
-            _lblMark.BackColor = Ui.Text;
+            // 品牌区：左侧 3px NVIDIA 绿竖条 + 清晰双层标题
+            _lblMark.BackColor = Ui.Accent;
             _sidebar.Controls.Add(_lblMark);
 
             _lblBrand.Text = "YOLO POC";
-            _lblBrand.Font = Ui.Font(13F, FontStyle.Bold);
+            _lblBrand.Font = Ui.Font(13.5F, FontStyle.Bold);
             _lblBrand.ForeColor = Ui.Text;
             _lblBrand.BackColor = Color.Transparent;
             _lblBrand.AutoSize = true;
@@ -77,39 +102,68 @@ namespace yolotest
             _sidebar.Controls.Add(_lblBrandSub);
 
             _nav = new NavItem[NavTitles.Length];
-            for (int i = 0; i < NavTitles.Length; i++)
+            for (int row = 0; row < NavOrder.Length; row++)
             {
-                int idx = i;
+                int idx = NavOrder[row];
                 var item = new NavItem
                 {
-                    Title = NavTitles[i],
-                    Location = new Point(0, 108 + i * 44),
-                    Size = new Size(SidebarW - 1, 42),
+                    Title = NavTitles[idx],
+                    Location = new Point(8, 102 + row * 44),
+                    Size = new Size(SidebarW - 17, 38),
                     Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
                 };
                 item.Click += (s, e) => ShowPage(idx);
-                _nav[i] = item;
+                _nav[idx] = item;
                 _sidebar.Controls.Add(item);
             }
 
-            _lblFoot.Text = AppEnv.HasPython ? "Python 就绪\r\n" + AppEnv.Root : "未找到 Python\r\n点「运行环境」检查安装";
+            _lblGuideTitle.Text = "新手使用顺序";
+            _lblGuideTitle.Font = Ui.Font(8F, FontStyle.Bold);
+            _lblGuideTitle.ForeColor = Ui.TextSecondary;
+            _lblGuideTitle.BackColor = Color.Transparent;
+            _lblGuideTitle.AutoSize = true;
+            _lblGuideTitle.Location = new Point(20, 300);
+            _sidebar.Controls.Add(_lblGuideTitle);
+
+            _lblGuide.Text =
+                "0. 装好运行环境\r\n" +
+                "1. 准备原始图片\r\n" +
+                "2. 标注缺陷（画框定类）\r\n" +
+                "3. 训练产出 best.pt\r\n" +
+                "4. 用模型检测新图\r\n\r\n" +
+                "详细图文见根目录\r\n《使用说明.md》";
+            _lblGuide.Font = Ui.Font(7.8F);
+            _lblGuide.ForeColor = Ui.Muted;
+            _lblGuide.BackColor = Color.Transparent;
+            _lblGuide.Location = new Point(20, 324);
+            _lblGuide.Size = new Size(SidebarW - 34, 176);
+            _sidebar.Controls.Add(_lblGuide);
+
             _lblFoot.Font = Ui.Font(7.5F);
-            _lblFoot.ForeColor = AppEnv.HasPython ? Ui.Muted : Ui.Danger;
             _lblFoot.BackColor = Color.Transparent;
             _lblFoot.Anchor = AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
-            _lblFoot.Size = new Size(SidebarW - 32, 44);
-            _lblFoot.Location = new Point(20, 0); // 在 LayoutSidebar 里按高度定位
+            _lblFoot.Size = new Size(SidebarW - 46, 52);
+            _lblFoot.Location = new Point(32, 0); // 在 LayoutSidebar 里按高度定位
             _lblFoot.AutoEllipsis = true;
             _sidebar.Controls.Add(_lblFoot);
+            RefreshEnvFooter();
+        }
+
+        private void RefreshEnvFooter()
+        {
+            bool ok = AppEnv.HasPython;
+            _lblFoot.Text = ok ? "运行环境就绪\r\n" + AppEnv.Root : "未配置运行环境\r\n先点「0. 运行环境」安装";
+            _lblFoot.ForeColor = ok ? Ui.Muted : Ui.Danger;
+            _sidebar.Invalidate();
         }
 
         private void LayoutSidebar()
         {
-            _lblMark.SetBounds(20, 26, 2, 34);
-            _lblBrand.Location = new Point(32, 22);
-            _lblBrandSub.Location = new Point(33, 48);
-            _lblFoot.Location = new Point(20, Math.Max(0, _sidebar.Height - 74));
-            _lblFoot.Size = new Size(SidebarW - 32, 52);
+            _lblMark.SetBounds(20, 24, 3, 36);
+            _lblBrand.Location = new Point(33, 21);
+            _lblBrandSub.Location = new Point(34, 47);
+            _lblFoot.Location = new Point(32, Math.Max(522, _sidebar.Height - 72));
+            _lblFoot.Size = new Size(SidebarW - 46, 52);
         }
 
         private void BuildContent()
@@ -162,6 +216,7 @@ namespace yolotest
 
             _current = index;
             for (int i = 0; i < _nav.Length; i++) _nav[i].Active = i == index;
+            RefreshEnvFooter();
         }
 
         private void OnMainClosing(object sender, FormClosingEventArgs e)
@@ -186,7 +241,7 @@ namespace yolotest
         }
     }
 
-    /// <summary>左侧导航项：激活时白底 + 左侧 2px 黑竖线 + 加粗，悬停浅灰。</summary>
+    /// <summary>左侧 Fluent 几何导航项：内缩胶囊态 + 激活时左侧 3px NVIDIA 绿竖条 + 高对比加粗文字。</summary>
     internal class NavItem : Control
     {
         public string Title { get; set; }
@@ -205,9 +260,19 @@ namespace yolotest
         {
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint |
                      ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
-            BackColor = Ui.Card;
+            BackColor = Ui.Sidebar;
             Cursor = Cursors.Hand;
-            Height = 42;
+            Height = 38;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _fontNormal.Dispose();
+                _fontActive.Dispose();
+            }
+            base.Dispose(disposing);
         }
 
         protected override void OnMouseEnter(EventArgs e) { _hover = true; Invalidate(); base.OnMouseEnter(e); }
@@ -216,23 +281,38 @@ namespace yolotest
         protected override void OnPaint(PaintEventArgs e)
         {
             Graphics g = e.Graphics;
-            g.Clear(Ui.Card);
+            g.Clear(Ui.Sidebar);
+            if (Width <= 2 || Height <= 2) return;
+
+            Rectangle r = new Rectangle(0, 0, Width - 1, Height - 1);
             if (_active)
             {
-                using (var b = new SolidBrush(Ui.Surface))
-                    g.FillRectangle(b, 0, 0, Width, Height);
-                using (var b = new SolidBrush(Ui.Text))
-                    g.FillRectangle(b, 0, 10, 2, Height - 20);
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                using (GraphicsPath path = Ui.RoundRect(r, Ui.RadiusControl))
+                using (SolidBrush b = new SolidBrush(Ui.Surface))
+                using (Pen border = new Pen(Ui.Border, 1f))
+                {
+                    g.FillPath(b, path);
+                    g.DrawPath(border, path);
+                }
+                g.SmoothingMode = SmoothingMode.None;
+                using (SolidBrush accent = new SolidBrush(Ui.Accent))
+                    g.FillRectangle(accent, 3, 9, 3, Math.Max(4, Height - 18));
             }
             else if (_hover)
             {
-                using (var b = new SolidBrush(Ui.Surface))
-                    g.FillRectangle(b, 0, 0, Width, Height);
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                using (GraphicsPath path = Ui.RoundRect(r, Ui.RadiusControl))
+                using (SolidBrush b = new SolidBrush(Ui.Card))
+                {
+                    g.FillPath(b, path);
+                }
             }
 
-            Rectangle tr = new Rectangle(26, 0, Width - 34, Height);
+            Rectangle tr = new Rectangle(18, 0, Math.Max(1, Width - 26), Height);
+            Color fore = _active ? Ui.Text : (_hover ? Ui.TextSecondary : Ui.Muted);
             TextRenderer.DrawText(g, Title ?? "", _active ? _fontActive : _fontNormal,
-                tr, _active ? Ui.Text : Ui.Muted,
+                tr, fore,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
         }
     }

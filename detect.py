@@ -1,12 +1,24 @@
 # -*- coding: utf-8 -*-
-"""本机检测工具：对任意新图片跑切块检测并输出可视化结果。
+"""本机检测工具：对任意新图片跑切块检测并输出可视化结果与分段计时。
+
 用法:
     python detect.py 图片.png
     python detect.py 某个文件夹
     python detect.py a.png b.png --conf 0.3 --open
-输出: 结果目录里每张图一个总览图(红圈=检出) + 每个检出的原分辨率裁块。
+    python detect.py a.png --weights runs/poc/weights/best.engine --batch 16 --no-vis --warmup 3 --repeat 10
+    python detect.py a.png --blank-filter --no-vis
+
+加速特性:
+- 有 CUDA 时优先自动加载 best.engine（TensorRT），其次 best.pt，均走 GPU；
+- GPU 推理默认开启 FP16（--no-fp16 可回退 FP32 对照精度）；
+- 滑窗切片按可控 batch（默认 16，--batch 可调）分批送入模型，兼容 TensorRT 动态 batch；
+- 支持暗场空白 tile 预筛（--blank-filter 开关，默认关闭，真值回归确认零漏检后开启）；
+- 可视化写盘可关闭（--no-vis），开启时默认后台异步写盘不阻塞主路径（--vis-sync 可改为同步）；
+- 输出解码/切块/预筛/推理/NMS/可视化分段耗时（ms），CUDA 路径自动同步保证计时准确。
 """
 import argparse
+import atexit
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import subprocess
@@ -21,7 +33,23 @@ from torchvision.ops import nms
 from ultralytics import YOLO
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-WEIGHTS = os.path.join(HERE, "runs", "poc", "weights", "best.pt")
+WEIGHTS_DIR = os.path.join(HERE, "runs", "poc", "weights")
+ENGINE_WEIGHTS = os.path.join(WEIGHTS_DIR, "best.engine")
+WEIGHTS = os.path.join(WEIGHTS_DIR, "best.pt")
+
+NAMES = ["defect0", "defect1"]   # 仅当模型自身没带类别名时兜底
+TILE = 640
+STRIDE = 512
+NMS_IOU = 0.5
+DEFAULT_BATCH = 16
+DEFAULT_BLANK_STD = 3.0
+DEFAULT_BLANK_EDGE = 12.0
+RED = (255, 0, 0)                # RGB（保留旧常量兼容）
+RED_BGR = (0, 0, 255)            # OpenCV BGR 顺序
+OVERVIEW = 1600
+
+_VIS_EXECUTOR = None
+_VIS_FUTURES = []
 
 
 def cuda_ok():
@@ -31,26 +59,91 @@ def cuda_ok():
         return False
 
 
+def is_cpu_device(device):
+    return str(device).strip().lower() == "cpu"
+
+
+def cuda_sync(device):
+    """CUDA 核函数异步执行：分段计时起止点必须同步才能拿到真实耗时。"""
+    if not is_cpu_device(device) and cuda_ok():
+        try:
+            torch.cuda.synchronize()
+        except Exception:
+            pass
+
+
+def normalize_device(device):
+    if device is None:
+        return None
+    if isinstance(device, int):
+        return device
+    s = str(device).strip()
+    low = s.lower()
+    if low == "cpu":
+        return "cpu"
+    if low in ("gpu", "cuda"):
+        return 0
+    if low.startswith("cuda:") and low[5:].isdigit():
+        return int(low[5:])
+    if s.isdigit():
+        return int(s)
+    return s
+
+
+def model_source_path(model, weights=None):
+    """提取模型来源路径（兼容 .pt / .engine / .onnx / OpenVINO）。"""
+    cands = [weights]
+    if model is not None:
+        for attr in ("ckpt_path", "model_name"):
+            try:
+                cands.append(getattr(model, attr, None))
+            except Exception:
+                pass
+        try:
+            m = getattr(model, "model", None)
+            if isinstance(m, str):
+                cands.append(m)
+        except Exception:
+            pass
+    for c in cands:
+        if c:
+            s = str(c).strip()
+            if s:
+                return s.lower()
+    return ""
+
+
+def is_engine_model(model=None, weights=None):
+    return model_source_path(model, weights).endswith(".engine")
+
+
 def pick_weights():
-    """有 NVIDIA 显卡时优先 PyTorch .pt（直接吃 GPU，比 CPU 快 20 倍以上）；
+    """有 NVIDIA 显卡时优先 TensorRT .engine，其次 PyTorch .pt；
     没有显卡才退回 CPU 友好的 OpenVINO / ONNX。"""
-    w = os.path.join(HERE, "runs", "poc", "weights")
-    if cuda_ok() and os.path.exists(WEIGHTS):
-        return WEIGHTS
-    ov = os.path.join(w, "best_openvino_model")
+    if cuda_ok():
+        if os.path.exists(ENGINE_WEIGHTS):
+            return ENGINE_WEIGHTS
+        if os.path.exists(WEIGHTS):
+            return WEIGHTS
+    ov = os.path.join(WEIGHTS_DIR, "best_openvino_model")
     if os.path.isdir(ov):
         return ov
-    onnx = os.path.join(w, "best.onnx")
+    onnx = os.path.join(WEIGHTS_DIR, "best.onnx")
     if os.path.exists(onnx):
         return onnx
     return WEIGHTS
 
 
-def fast_predict_kwargs(device):
-    """GPU 上用 FP16（半精度）推理，速度约提升 3~4 倍，框结果与 FP32 一致。
-    新版 ultralytics 用 quantize=16，旧版用 half=True；CPU 不启用。"""
-    if str(device).lower() == "cpu":
+def fast_predict_kwargs(device, fp16=True, weights=None, model=None):
+    """GPU 上默认启用 FP16 半精度推理（Ada sm_89 吞吐约为 FP32 的 4×）。
+    TensorRT .engine 的精度在导出时已固化，直接沿用引擎原生精度；
+    CPU 不启用半精度；--no-fp16 时在 GPU 显式关闭 half 以作 FP32 基线对照。"""
+    if is_cpu_device(device):
         return {}
+    if is_engine_model(model, weights):
+        return {}
+    if not fp16:
+        return {"half": False}
     try:
         from ultralytics.cfg import DEFAULT_CFG_DICT
         if "quantize" in DEFAULT_CFG_DICT:
@@ -60,39 +153,29 @@ def fast_predict_kwargs(device):
     return {"half": True}
 
 
-def pick_device(model, device=None):
-    """.pt 模型且 CUDA 可用 → GPU 0；onnx / openvino 只能 CPU"""
+def pick_device(model, device=None, weights=None):
+    """.engine / .pt 模型且 CUDA 可用 → GPU 0；onnx / openvino 默认 CPU。"""
     if device is not None:
-        return device
-    try:
-        p = str(getattr(model, "ckpt_path", "") or "").lower()
-    except Exception:
-        p = ""
-    if p.endswith(".pt") and cuda_ok():
+        return normalize_device(device)
+    p = model_source_path(model, weights)
+    if (p.endswith(".engine") or p.endswith(".pt")) and cuda_ok():
         return 0
     return "cpu"
 
 
-def detect_files(files, conf, out_dir, model=None, roi=None, weights=None, device=None):
-    """对一批图片跑切块检测，返回结构化结果列表（供命令行和常驻进程共用）
-    roi: 归一化 [x1,y1,x2,y2] 或 None；给出时只切与该区域相交的块
-    weights: 自定义模型路径，None 时按 pick_weights() 自动选择
-    device: 0/“cuda:0”/“cpu” 或 None（自动：pt 且有显卡用 GPU）"""
-    if model is None:
-        model = YOLO(weights or pick_weights())
-    dev = pick_device(model, device)
-    return [detect_one(model, f, conf, out_dir, roi=roi, device=dev) for f in files]
-NAMES = ["defect0", "defect1"]   # 仅当模型自身没带类别名时兜底
-TILE = 640
-STRIDE = 512
-NMS_IOU = 0.5
-RED = (255, 0, 0)      # RGB
-OVERVIEW = 1600
+def load_model(weights):
+    """加载模型权重：.engine / .onnx 显式指定 task='detect'，避免 Ultralytics 输出猜测任务警告。"""
+    if str(weights or "").strip().lower().endswith((".engine", ".onnx")):
+        return YOLO(weights, task="detect")
+    return YOLO(weights)
 
 
 def model_names(model):
     """取模型自带的类别名（训练时 data.yaml 的 names，来自标注目录的 classes.txt）"""
-    n = getattr(model, "names", None)
+    try:
+        n = getattr(model, "names", None)
+    except Exception:
+        n = None
     if isinstance(n, dict) and n:
         top = max(int(k) for k in n.keys())
         out = []
@@ -120,11 +203,152 @@ def safe_file_name(s):
     return s or "defect"
 
 
-def positions(size):
-    pos = list(range(0, size - TILE + 1, STRIDE))
-    if pos[-1] != size - TILE:
-        pos.append(size - TILE)
+def positions(size, tile=TILE, stride=STRIDE):
+    if size <= tile:
+        return [0]
+    pos = list(range(0, size - tile + 1, stride))
+    if pos[-1] != size - tile:
+        pos.append(size - tile)
     return pos
+
+
+def read_image_bgr(path):
+    """高速读图并原生支持 Windows 中文路径，输出 OpenCV/Ultralytics 标准 BGR ndarray。"""
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"图片不存在: {path}")
+    raw = np.fromfile(path, dtype=np.uint8)
+    img = cv2.imdecode(raw, cv2.IMREAD_COLOR) if raw.size > 0 else None
+    if img is None:
+        with Image.open(path) as pil_img:
+            rgb = np.asarray(pil_img.convert("RGB"))
+        img = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+    return img
+
+
+def write_image_bgr(path, img_bgr, png_compression=1):
+    """支持 Windows 中文路径的写图，PNG 默认压缩级别 1（较默认级别 3 写盘快 3~5×）。"""
+    ext = os.path.splitext(path)[1].lower() or ".png"
+    params = [int(cv2.IMWRITE_PNG_COMPRESSION), int(png_compression)] if ext == ".png" else []
+    ok, buf = cv2.imencode(ext, img_bgr, params)
+    if not ok:
+        return False
+    buf.tofile(path)
+    return True
+
+
+def is_blank_tile(tile_bgr, std_thr=DEFAULT_BLANK_STD, edge_thr=DEFAULT_BLANK_EDGE):
+    """暗场空白 tile 预筛：4×4 INTER_AREA 降采样压制单像素噪点，保留 20×20 微缺陷特征。
+    仅当灰度标准差 < std_thr 且最大邻域梯度 < edge_thr 时视作纯黑/平坦背景跳过。"""
+    h, w = tile_bgr.shape[:2]
+    sw, sh = max(4, w // 4), max(4, h // 4)
+    small = cv2.resize(tile_bgr, (sw, sh), interpolation=cv2.INTER_AREA)
+    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY) if small.ndim == 3 else small
+    if float(gray.std()) >= std_thr:
+        return False
+    g = gray.astype(np.int16)
+    dx = int(np.abs(g[:, 1:] - g[:, :-1]).max()) if g.shape[1] > 1 else 0
+    dy = int(np.abs(g[1:, :] - g[:-1, :]).max()) if g.shape[0] > 1 else 0
+    return max(dx, dy) < edge_thr
+
+
+def warmup_model(model, device, batch_size=DEFAULT_BATCH, fp16=True, rounds=1, weights=None):
+    """按目标 batch 预热模型，消除首次推理的 CUDA/cuDNN/TensorRT 分配与日志污染。"""
+    wb = 1 if is_cpu_device(device) else max(1, int(batch_size))
+    dummy = [np.zeros((TILE, TILE, 3), dtype=np.uint8) for _ in range(wb)]
+    kw = fast_predict_kwargs(device, fp16=fp16, weights=weights, model=model)
+    for _ in range(max(1, int(rounds))):
+        model.predict(dummy, device=device, verbose=False, imgsz=TILE, batch=wb, **kw)
+    cuda_sync(device)
+
+
+def submit_vis_task(fn, *args, **kwargs):
+    """将可视化绘图与 PNG 写盘提交到后台单线程队列，不阻塞推理主路径。"""
+    global _VIS_EXECUTOR
+    if _VIS_EXECUTOR is None:
+        _VIS_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="yolo_vis")
+    # 清理已完成任务，避免常驻服务长期运行积累引用
+    _VIS_FUTURES[:] = [f for f in _VIS_FUTURES if not f.done()]
+    fut = _VIS_EXECUTOR.submit(fn, *args, **kwargs)
+    _VIS_FUTURES.append(fut)
+    return fut
+
+
+def flush_vis_tasks():
+    """等待后台所有可视化任务写盘完毕，返回后台累计可视化耗时（ms）。"""
+    total_ms = 0.0
+    pending = list(_VIS_FUTURES)
+    _VIS_FUTURES.clear()
+    for fut in pending:
+        try:
+            ms = fut.result()
+            if isinstance(ms, (int, float)):
+                total_ms += float(ms)
+        except Exception as ex:
+            sys.stderr.write(f"[可视化警告] 后台写盘失败: {ex}\n")
+    return total_ms
+
+
+def _shutdown_vis_executor():
+    global _VIS_EXECUTOR
+    flush_vis_tasks()
+    if _VIS_EXECUTOR is not None:
+        try:
+            _VIS_EXECUTOR.shutdown(wait=True)
+        except Exception:
+            pass
+        _VIS_EXECUTOR = None
+
+
+atexit.register(_shutdown_vis_executor)
+
+
+def _render_and_save_vis(arr_bgr, merged, names, W, H, overview_path, crop_entries):
+    """在 BGR 图上绘制总览图与检出裁块并写盘（供同步与后台异步共用）。"""
+    t0 = time.perf_counter()
+    canvas = cv2.resize(arr_bgr, (OVERVIEW, max(1, int(OVERVIEW * H / W))))
+    k = OVERVIEW / float(W)
+    for i, m in enumerate(merged):
+        cls_id = int(m[5])
+        label = names[cls_id] if cls_id < len(names) else ("class%d" % cls_id)
+        cx, cy = int((m[0] + m[2]) / 2 * k), int((m[1] + m[3]) / 2 * k)
+        cv2.circle(canvas, (cx, cy), 22, RED_BGR, 3)
+        cv2.putText(canvas, f"{i} {ascii_label(label, cls_id)} {m[4]:.2f}", (cx + 24, cy - 24),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, RED_BGR, 2)
+    write_image_bgr(overview_path, canvas, png_compression=1)
+
+    for m, crop_path in crop_entries:
+        pad = 80
+        x1, y1 = int(max(0, m[0] - pad)), int(max(0, m[1] - pad))
+        x2, y2 = int(min(W, m[2] + pad)), int(min(H, m[3] + pad))
+        crop = arr_bgr[y1:y2, x1:x2].copy()
+        cv2.rectangle(crop, (int(m[0]) - x1, int(m[1]) - y1),
+                      (int(m[2]) - x1, int(m[3]) - y1), RED_BGR, 3)
+        write_image_bgr(crop_path, crop, png_compression=1)
+    return (time.perf_counter() - t0) * 1000.0
+
+
+def format_timing_line(timings, tag=""):
+    t = timings
+    prefix = f"[计时]{tag} " if tag else "[计时] "
+    return (f"{prefix}total={t['total_ms']:.1f}ms "
+            f"(decode={t['decode_ms']:.1f} | tile={t['tile_ms']:.1f} | "
+            f"filter={t['filter_ms']:.1f} | infer={t['infer_ms']:.1f} | "
+            f"nms={t['nms_ms']:.1f} | vis={t['vis_ms']:.1f}) | "
+            f"tiles={t['tiles_run']}/{t['tiles_total']}")
+
+
+def summarize_timings(timing_list):
+    """计算多次重复测速的 Mean / P50 / P95 汇总（ms）。"""
+    keys = ("total_ms", "decode_ms", "tile_ms", "filter_ms", "infer_ms", "nms_ms", "vis_ms")
+    out = {}
+    for k in keys:
+        vals = np.array([float(t[k]) for t in timing_list], dtype=np.float64)
+        out[k] = {
+            "mean": float(np.mean(vals)),
+            "p50": float(np.percentile(vals, 50)),
+            "p95": float(np.percentile(vals, 95)),
+        }
+    return out
 
 
 def collect(paths):
@@ -141,14 +365,21 @@ def collect(paths):
     return files
 
 
-def detect_one(model, path, conf, out_dir, roi=None, device="cpu"):
-    t_start = time.time()
-    names = model_names(model)
+def detect_one(model, path, conf, out_dir=None, roi=None, device="cpu",
+               batch_size=DEFAULT_BATCH, fp16=True,
+               blank_filter=False, blank_std=DEFAULT_BLANK_STD, blank_edge=DEFAULT_BLANK_EDGE,
+               vis=True, vis_async=True, weights=None):
+    t_total_0 = time.perf_counter()
     base = os.path.splitext(os.path.basename(path))[0]
-    img = Image.open(path)
-    W, H = img.size
-    arr = np.asarray(img.convert("RGB"))
 
+    # 1) 读盘与解码（OpenCV BGR，兼容 Windows 中文路径）
+    t0 = time.perf_counter()
+    arr_bgr = read_image_bgr(path)
+    H, W = arr_bgr.shape[:2]
+    decode_ms = (time.perf_counter() - t0) * 1000.0
+
+    # 2) 切块坐标生成与 ROI 过滤
+    t0 = time.perf_counter()
     xs, ys = positions(W), positions(H)
     if roi:
         # 只保留与 ROI 相交的块：区域外的黑背景/金属台不再浪费算力
@@ -158,63 +389,157 @@ def detect_one(model, path, conf, out_dir, roi=None, device="cpu"):
         if not xs or not ys:      # 区域非法时退回全图，保证不出空结果
             xs, ys = positions(W), positions(H)
 
-    tiles, coords = [], []
+    total_tiles = len(xs) * len(ys)
+    raw_slices = []
     for ty in ys:
         for tx in xs:
-            tiles.append(arr[ty:ty + TILE, tx:tx + TILE])
-            coords.append((tx, ty))
+            raw_slices.append((arr_bgr[ty:ty + TILE, tx:tx + TILE], (tx, ty)))
+    if not blank_filter:
+        active_tiles = [np.ascontiguousarray(s) for s, _ in raw_slices]
+        active_coords = [c for _, c in raw_slices]
+        tile_ms = (time.perf_counter() - t0) * 1000.0
+        filter_ms = 0.0
+    else:
+        tile_ms = (time.perf_counter() - t0) * 1000.0
+        # 3) 暗场空白 tile 预筛（仅保留非空白块并转连续内存）
+        t0 = time.perf_counter()
+        active_tiles, active_coords = [], []
+        for sl, coord in raw_slices:
+            if not is_blank_tile(sl, std_thr=blank_std, edge_thr=blank_edge):
+                active_tiles.append(np.ascontiguousarray(sl))
+                active_coords.append(coord)
+        filter_ms = (time.perf_counter() - t0) * 1000.0
 
+    # 4) 分批推理 + 批量拉回检测框（避免逐框 GPU->CPU 同步）
+    bs = max(1, int(batch_size))
+    pred_kwargs = fast_predict_kwargs(device, fp16=fp16, weights=weights, model=model)
     preds = []
-    res = model.predict(tiles, conf=conf, device=device, verbose=False, imgsz=TILE,
-                        **fast_predict_kwargs(device))
-    for r, (tx, ty) in zip(res, coords):
-        for b in r.boxes:
-            x1, y1, x2, y2 = b.xyxy[0].tolist()
-            preds.append([x1 + tx, y1 + ty, x2 + tx, y2 + ty, float(b.conf), int(b.cls)])
+    cuda_sync(device)
+    t0 = time.perf_counter()
+    for start in range(0, len(active_tiles), bs):
+        batch_imgs = active_tiles[start:start + bs]
+        batch_coords = active_coords[start:start + bs]
+        res = model.predict(batch_imgs, conf=conf, device=device, verbose=False,
+                            imgsz=TILE, batch=len(batch_imgs), **pred_kwargs)
+        for r, (tx, ty) in zip(res, batch_coords):
+            boxes_obj = r.boxes
+            if boxes_obj is None or len(boxes_obj) == 0:
+                continue
+            xyxy = boxes_obj.xyxy.detach().cpu().numpy()
+            confs = boxes_obj.conf.detach().cpu().numpy()
+            clss = boxes_obj.cls.detach().cpu().numpy()
+            for j in range(len(xyxy)):
+                x1, y1, x2, y2 = xyxy[j]
+                preds.append([float(x1) + tx, float(y1) + ty,
+                              float(x2) + tx, float(y2) + ty,
+                              float(confs[j]), int(clss[j])])
+    cuda_sync(device)
+    infer_ms = (time.perf_counter() - t0) * 1000.0
 
+    # 5) 全局 NMS 合并
+    t0 = time.perf_counter()
     merged = []
     if preds:
-        t = torch.tensor([p[:4] for p in preds])
-        s = torch.tensor([p[4] for p in preds])
+        t = torch.tensor([p[:4] for p in preds], dtype=torch.float32)
+        s = torch.tensor([p[4] for p in preds], dtype=torch.float32)
         for i in nms(t, s, NMS_IOU).tolist():
             merged.append(preds[i])
+    nms_ms = (time.perf_counter() - t0) * 1000.0
 
-    canvas = cv2.resize(arr, (OVERVIEW, int(OVERVIEW * H / W)))
-    k = OVERVIEW / W
-    for i, m in enumerate(merged):
-        cx, cy = int((m[0] + m[2]) / 2 * k), int((m[1] + m[3]) / 2 * k)
-        cv2.circle(canvas, (cx, cy), 22, RED, 3)
-        label = names[m[5]] if m[5] < len(names) else "class%d" % m[5]
-        cv2.putText(canvas, f"{i} {ascii_label(label, m[5])} {m[4]:.2f}", (cx + 24, cy - 24),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, RED, 2)
-    overview = os.path.join(out_dir, base + "_总览.png")
-    cv2.imwrite(overview, cv2.cvtColor(canvas, cv2.COLOR_RGB2BGR))
-
+    # 6) 结构化结果组装（在 predict 之后取 names，确保 .engine 首次调用也能拿到元数据类名；并修复多框复用末尾 label 的 Bug）
+    names = model_names(model)
+    do_vis = bool(vis and out_dir)
+    overview_path = os.path.join(out_dir, base + "_总览.png") if do_vis else None
     boxes = []
+    crop_entries = []
     for i, m in enumerate(merged):
-        pad = 80
-        x1, y1 = int(max(0, m[0] - pad)), int(max(0, m[1] - pad))
-        x2, y2 = int(min(W, m[2] + pad)), int(min(H, m[3] + pad))
-        crop = cv2.rectangle(arr[y1:y2, x1:x2].copy(),
-                             (int(m[0]) - x1, int(m[1]) - y1), (int(m[2]) - x1, int(m[3]) - y1), RED, 3)
-        crop_path = os.path.join(out_dir, f"{base}_检出{i}_{safe_file_name(label)}_{m[4]:.2f}.png")
-        cv2.imwrite(crop_path, cv2.cvtColor(crop, cv2.COLOR_RGB2BGR))
-        boxes.append({"x1": m[0], "y1": m[1], "x2": m[2], "y2": m[3],
-                      "conf": round(m[4], 4), "cls": m[5], "name": label, "crop": crop_path})
-    return {"file": path, "overview": overview, "width": W, "height": H, "boxes": boxes,
-            "seconds": round(time.time() - t_start, 2),
-            "device": "CPU" if str(device).lower() == "cpu" else "GPU"}
+        cls_id = int(m[5])
+        label = names[cls_id] if cls_id < len(names) else ("class%d" % cls_id)
+        if do_vis:
+            crop_path = os.path.join(out_dir, f"{base}_检出{i}_{safe_file_name(label)}_{m[4]:.2f}.png")
+            crop_entries.append((m, crop_path))
+        else:
+            crop_path = None
+        boxes.append({
+            "x1": m[0], "y1": m[1], "x2": m[2], "y2": m[3],
+            "conf": round(m[4], 4), "cls": cls_id, "name": label, "crop": crop_path,
+        })
+
+    # 7) 可视化写盘（可关闭；开启时默认后台异步不阻塞主路径）
+    vis_ms = 0.0
+    if do_vis:
+        os.makedirs(out_dir, exist_ok=True)
+        if vis_async:
+            submit_vis_task(_render_and_save_vis, arr_bgr, merged, names, W, H, overview_path, crop_entries)
+        else:
+            vis_ms = _render_and_save_vis(arr_bgr, merged, names, W, H, overview_path, crop_entries)
+
+    total_ms = (time.perf_counter() - t_total_0) * 1000.0
+    timings = {
+        "decode_ms": round(decode_ms, 2),
+        "tile_ms": round(tile_ms, 2),
+        "filter_ms": round(filter_ms, 2),
+        "infer_ms": round(infer_ms, 2),
+        "nms_ms": round(nms_ms, 2),
+        "vis_ms": round(vis_ms, 2),
+        "total_ms": round(total_ms, 2),
+        "tiles_run": len(active_tiles),
+        "tiles_total": total_tiles,
+    }
+    return {
+        "file": path,
+        "overview": overview_path,
+        "width": W,
+        "height": H,
+        "boxes": boxes,
+        "seconds": round(total_ms / 1000.0, 3),
+        "device": "CPU" if is_cpu_device(device) else "GPU",
+        "fp16": bool(fp16 and not is_cpu_device(device)),
+        "batch": bs,
+        "vis": do_vis,
+        "vis_async": bool(do_vis and vis_async),
+        "timings": timings,
+    }
+
+
+def detect_files(files, conf, out_dir, model=None, roi=None, weights=None, device=None,
+                 batch_size=DEFAULT_BATCH, fp16=True,
+                 blank_filter=False, blank_std=DEFAULT_BLANK_STD, blank_edge=DEFAULT_BLANK_EDGE,
+                 vis=True, vis_async=True):
+    """对一批图片跑切块检测，返回结构化结果列表（供命令行和常驻进程共用）。"""
+    resolved_weights = weights or pick_weights()
+    if model is None:
+        model = load_model(resolved_weights)
+    dev = pick_device(model, device, weights=resolved_weights)
+    return [
+        detect_one(
+            model, f, conf, out_dir, roi=roi, device=dev,
+            batch_size=batch_size, fp16=fp16,
+            blank_filter=blank_filter, blank_std=blank_std, blank_edge=blank_edge,
+            vis=vis, vis_async=vis_async, weights=resolved_weights,
+        )
+        for f in files
+    ]
 
 
 def main():
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(description="YOLO 5120×5120 切块检测与分段测速工具")
     ap.add_argument("paths", nargs="+", help="图片文件或文件夹")
-    ap.add_argument("--conf", type=float, default=0.25)
-    ap.add_argument("--out", default=None)
+    ap.add_argument("--conf", type=float, default=0.25, help="置信度阈值（默认 0.25）")
+    ap.add_argument("--out", default=None, help="结果输出目录（开启可视化时有效）")
     ap.add_argument("--open", action="store_true", help="完成后打开结果文件夹")
     ap.add_argument("--json", default=None, help="把结构化结果写到该 JSON 文件（供上位机读取）")
-    ap.add_argument("--weights", default=None, help="自定义模型路径（.pt/.onnx），不填用默认模型")
+    ap.add_argument("--weights", default=None, help="自定义模型路径（.engine/.pt/.onnx），不填自动优先 .engine/.pt")
     ap.add_argument("--device", default=None, help="推理设备：0/GPU（NVIDIA）或 cpu，不填自动选（有显卡用 GPU）")
+    ap.add_argument("--batch", type=int, default=DEFAULT_BATCH, help="tile 分批推理 batch 大小（默认 16）")
+    ap.add_argument("--no-fp16", action="store_true", help="关闭 GPU FP16 半精度，使用 FP32 推理（用于精度对照）")
+    ap.add_argument("--blank-filter", action="store_true", help="开启暗场空白 tile 预筛，跳过纯黑低纹理块")
+    ap.add_argument("--blank-std", type=float, default=DEFAULT_BLANK_STD, help="空白预筛灰度标准差阈值（默认 3.0）")
+    ap.add_argument("--blank-edge", type=float, default=DEFAULT_BLANK_EDGE, help="空白预筛最大邻域梯度阈值（默认 12.0）")
+    ap.add_argument("--no-vis", action="store_true", help="关闭总览图与裁块可视化写盘")
+    ap.add_argument("--vis-sync", action="store_true", help="同步执行可视化写盘（默认后台异步不阻塞主路径）")
+    ap.add_argument("--warmup", type=int, default=0, help="测速预热轮数（默认 0，建议测速时设为 3）")
+    ap.add_argument("--repeat", type=int, default=1, help="重复执行轮数，输出 Mean / P50 / P95（默认 1）")
     args = ap.parse_args()
 
     files = collect(args.paths)
@@ -222,22 +547,84 @@ def main():
         print("没有可检测的图片。")
         sys.exit(1)
 
-    out_dir = args.out or os.path.join(HERE, "检测结果", time.strftime("%Y%m%d_%H%M%S"))
-    os.makedirs(out_dir, exist_ok=True)
-    weights = args.weights or pick_weights()
-    print(f"模型: {weights}")
-    print(f"图片数: {len(files)}  置信度阈值: {args.conf}")
-    print(f"结果目录: {out_dir}\n")
+    vis = not args.no_vis
+    vis_async = not args.vis_sync
+    fp16 = not args.no_fp16
+    batch_size = max(1, int(args.batch))
+    repeat = max(1, int(args.repeat))
 
-    results = detect_files(files, args.conf, out_dir, weights=args.weights, device=args.device)
-    for r in results:
-        print(f"{os.path.basename(r['file'])}: 检出 {len(r['boxes'])} 处  {r.get('seconds')}s  {r.get('device')}")
+    out_dir = args.out or os.path.join(HERE, "检测结果", time.strftime("%Y%m%d_%H%M%S"))
+    if vis or args.open:
+        os.makedirs(out_dir, exist_ok=True)
+
+    weights = args.weights or pick_weights()
+    model = load_model(weights)
+    dev = pick_device(model, args.device, weights=weights)
+    dev_label = "CPU" if is_cpu_device(dev) else f"GPU({dev})"
+    prec_label = "TRT-native" if is_engine_model(model, weights) else ("FP16" if (fp16 and not is_cpu_device(dev)) else "FP32")
+    vis_label = "关闭" if not vis else ("同步" if not vis_async else "后台异步")
+
+    print(f"模型: {weights}")
+    print(f"设备: {dev_label}  精度: {prec_label}  batch: {batch_size}  "
+          f"空白预筛: {'开' if args.blank_filter else '关'}  可视化: {vis_label}")
+    print(f"图片数: {len(files)}  置信度阈值: {args.conf}")
+    if vis:
+        print(f"结果目录: {out_dir}")
+    print("")
+
+    if args.warmup > 0:
+        for _ in range(args.warmup):
+            detect_one(
+                model, files[0], args.conf, out_dir=None, device=dev,
+                batch_size=batch_size, fp16=fp16,
+                blank_filter=args.blank_filter, blank_std=args.blank_std, blank_edge=args.blank_edge,
+                vis=False, vis_async=False, weights=weights,
+            )
+        print(f"[预热] 完成 {args.warmup} 轮预热（batch={batch_size}）")
+
+    all_timings = []
+    results = []
+    for run_idx in range(repeat):
+        # 多次重复测速 + 后台异步可视化时，只在最后一轮落盘避免重复写同一路径
+        run_vis = vis and (not vis_async or run_idx == repeat - 1)
+        results = detect_files(
+            files, args.conf, out_dir if run_vis else None,
+            model=model, weights=weights, device=dev,
+            batch_size=batch_size, fp16=fp16,
+            blank_filter=args.blank_filter, blank_std=args.blank_std, blank_edge=args.blank_edge,
+            vis=run_vis, vis_async=vis_async,
+        )
+        for r in results:
+            all_timings.append(r["timings"])
+            tag = f" #{run_idx + 1}/{repeat}" if repeat > 1 else ""
+            print(f"{os.path.basename(r['file'])}: 检出 {len(r['boxes'])} 处  "
+                  f"{r['timings']['total_ms']:.1f}ms  {r.get('device')}")
+            print(format_timing_line(r["timings"], tag=tag))
+
+    if repeat > 1 and all_timings:
+        s = summarize_timings(all_timings)
+        print("\n[测速汇总] "
+              f"total Mean={s['total_ms']['mean']:.1f}ms  "
+              f"P50={s['total_ms']['p50']:.1f}ms  "
+              f"P95={s['total_ms']['p95']:.1f}ms")
+        print("           "
+              f"decode={s['decode_ms']['mean']:.1f}ms | tile={s['tile_ms']['mean']:.1f}ms | "
+              f"filter={s['filter_ms']['mean']:.1f}ms | infer={s['infer_ms']['mean']:.1f}ms | "
+              f"nms={s['nms_ms']['mean']:.1f}ms | vis={s['vis_ms']['mean']:.1f}ms")
 
     if args.json:
         with open(args.json, "w", encoding="utf-8") as fp:
             json.dump(results, fp, ensure_ascii=False)
 
-    print(f"\n合计检出 {sum(len(r['boxes']) for r in results)} 处，结果在: {out_dir}")
+    bg_vis_ms = flush_vis_tasks()
+    if vis and vis_async and bg_vis_ms > 0:
+        print(f"[可视化] 后台异步写盘完成: {bg_vis_ms:.1f}ms（不计入主路径耗时）")
+
+    if vis:
+        print(f"\n合计检出 {sum(len(r['boxes']) for r in results)} 处，结果在: {out_dir}")
+    else:
+        print(f"\n合计检出 {sum(len(r['boxes']) for r in results)} 处（已关闭可视化写盘）")
+
     if args.open:
         subprocess.Popen(["explorer", out_dir.replace("/", "\\")])
 

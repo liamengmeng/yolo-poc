@@ -28,6 +28,7 @@ namespace yolotest
         private UiButton _btnStart, _btnStop, _btnClearLog, _btnReview;
         private Label _lblDataSummary, _lblPseudoStatus, _lblTitle, _lblSubtitle;
         private TextBox _txtLog;
+        private ToolTip _tip;
 
         private Process _proc;
         private bool _running;
@@ -63,6 +64,12 @@ namespace yolotest
             FormClosing += (s, e) => StopPseudo(false);
         }
 
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && _tip != null) { _tip.Dispose(); _tip = null; }
+            base.Dispose(disposing);
+        }
+
         // ============================================================
         // 界面
         // ============================================================
@@ -71,29 +78,32 @@ namespace yolotest
         {
             Text = "数据集 / 伪标签";
             BackColor = Ui.Bg;
+            ForeColor = Ui.Text;
             Font = Ui.Font(9F);
             ClientSize = new Size(1052, 792);
 
             _lblTitle = new Label
             {
-                Text = "数据集 / 伪标签",
-                Font = Ui.Font(16F, FontStyle.Bold),
-                ForeColor = Ui.Text, BackColor = Color.Transparent, AutoSize = true, Location = new Point(24, 16),
+                Text = "步骤 1-2 · 准备图片与标注（含伪标签自动标）",
+                Font = Ui.Font(15F, FontStyle.Bold),
+                ForeColor = Ui.Text, BackColor = Color.Transparent, AutoSize = true, Location = new Point(24, 14),
             };
             _lblSubtitle = new Label
             {
-                Text = "「伪标签」= 让模型先替你给没标过的图自动画框，你只需检查改错，再拿去训练；标好的图和原来人工标的会自动合成一份「标注-训练」",
-                Font = Ui.Font(9F), ForeColor = Ui.Muted, BackColor = Color.Transparent, AutoSize = true,
-                Location = new Point(25, 46),
+                Text = "这一步干什么：检查图片与人工标注是否配对（标注图片 = 在图上框出缺陷并告诉电脑这是什么，每张图对应一个同名 .txt）。\r\n" +
+                       "已有初版权重 best.pt 后，可用下方「伪标签」（模型先替未标图自动画框，你再人工改错）省人工，并自动合出「标注-训练」。",
+                Font = Ui.Font(8.5F), ForeColor = Ui.Muted, BackColor = Color.Transparent, AutoSize = false,
+                Location = new Point(25, 43), Size = new Size(1004, 34),
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
             };
 
             // ---------- 01 数据集概况 ----------
             _cardData = new UiCard
             {
-                Location = new Point(24, 74), Size = new Size(1004, 156),
+                Location = new Point(24, 82), Size = new Size(1004, 154),
                 Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
             };
-            AddCardTitle(_cardData, "01   数据集概况", 20, 13);
+            AddCardTitle(_cardData, "01   步骤 1：准备图片并检查标注配对", 20, 13);
 
             _cardData.Controls.Add(MakeLabel("图片目录", 20, 47));
             _txtImages = MakeTextBox(86, 40, 772, true);
@@ -109,22 +119,22 @@ namespace yolotest
 
             _lblDataSummary = new Label
             {
-                Text = "尚未检查。选好图片目录和标注目录后点「重新检查」",
+                Text = "尚未检查：请点右侧「选择图片目录」和「选择标注目录」，再点「检查配对情况」（首次使用需先手工标注约 20~50 张）",
                 Font = Ui.Font(8.5F), ForeColor = Ui.Muted, BackColor = Color.Transparent,
-                Location = new Point(20, 121), Size = new Size(840, 20), AutoEllipsis = true,
+                Location = new Point(20, 120), Size = new Size(840, 20), AutoEllipsis = true,
                 Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
             };
-            _btnScan = MakeButton("重新检查", 872, 113, 116, 26, false);
+            _btnScan = MakeButton("检查配对情况", 872, 113, 116, 26, false);
             _cardData.Controls.Add(_lblDataSummary);
             _cardData.Controls.Add(_btnScan);
 
             // ---------- 02 伪标签自动标注 ----------
             _cardPseudo = new UiCard
             {
-                Location = new Point(24, 242), Size = new Size(1004, 252),
+                Location = new Point(24, 246), Size = new Size(1004, 254),
                 Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
             };
-            AddCardTitle(_cardPseudo, "02   自动标注（伪标签）", 20, 13);
+            AddCardTitle(_cardPseudo, "02   步骤 2（进阶省力）：用模型生成伪标签并人工核对", 20, 13);
 
             _cardPseudo.Controls.Add(MakeLabel("模型权重", 20, 47));
             _txtWeights = MakeTextBox(86, 40, 772, true);
@@ -142,6 +152,7 @@ namespace yolotest
             _numConf = new NumericUpDown
             {
                 BorderStyle = BorderStyle.FixedSingle, Font = Ui.Font(9F),
+                BackColor = Ui.InputBg, ForeColor = Ui.Text,
                 DecimalPlaces = 2, Increment = new decimal(new[] { 5, 0, 0, 131072 }),
                 Minimum = new decimal(new[] { 5, 0, 0, 131072 }),
                 Maximum = new decimal(new[] { 95, 0, 0, 131072 }),
@@ -151,15 +162,15 @@ namespace yolotest
             _cardPseudo.Controls.Add(_numConf);
             var lblConfHint = new Label
             {
-                Text = "建议 0.25 左右，宜偏低保召回",
+                Text = "把握阈值（建议 0.25，偏低防漏标）",
                 Font = Ui.Font(8F), ForeColor = Ui.Muted, BackColor = Color.Transparent, AutoSize = true,
-                Location = new Point(168, 130),
+                Location = new Point(166, 130),
             };
             _cardPseudo.Controls.Add(lblConfHint);
 
             _chkVis = new CheckBox
             {
-                Text = "生成原分辨率核对图", Font = Ui.Font(9F), ForeColor = Ui.Text,
+                Text = "同时生成原分辨率核对图", Font = Ui.Font(9F), ForeColor = Ui.TextSecondary,
                 BackColor = Color.Transparent, AutoSize = true, Checked = true, Location = new Point(390, 128),
             };
             _cardPseudo.Controls.Add(_chkVis);
@@ -168,7 +179,7 @@ namespace yolotest
             _cboDevice = new ComboBox
             {
                 DropDownStyle = ComboBoxStyle.DropDownList, FlatStyle = FlatStyle.Flat,
-                Font = Ui.Font(9F), BackColor = Color.White, ForeColor = Ui.Text,
+                Font = Ui.Font(9F), BackColor = Ui.InputBg, ForeColor = Ui.Text,
                 Location = new Point(700, 124), Size = new Size(116, 25),
             };
             _cboDevice.Items.AddRange(new object[] { "GPU 0（较快）", "CPU" });
@@ -180,37 +191,38 @@ namespace yolotest
             _numLimit = new NumericUpDown
             {
                 BorderStyle = BorderStyle.FixedSingle, Font = Ui.Font(9F),
+                BackColor = Ui.InputBg, ForeColor = Ui.Text,
                 Minimum = 0, Maximum = 9999, Value = 0,
                 Location = new Point(86, 156), Size = new Size(64, 23),
             };
             _cardPseudo.Controls.Add(_numLimit);
             _cardPseudo.Controls.Add(new Label
             {
-                Text = "张（0 = 全部没标过的图都自动标）", Font = Ui.Font(8F), ForeColor = Ui.Muted,
-                BackColor = Color.Transparent, AutoSize = true, Location = new Point(158, 162),
+                Text = "张（0 = 全部未标图都标；初次可先填 5 张试效果）", Font = Ui.Font(8F), ForeColor = Ui.Muted,
+                BackColor = Color.Transparent, AutoSize = true, Location = new Point(156, 162),
             });
             _chkOverwrite = new CheckBox
             {
-                Text = "重新生成并覆盖上次自动结果（换新模型重跑用；不会动你人工标的）",
-                Font = Ui.Font(8.5F), ForeColor = Ui.Text,
-                BackColor = Color.Transparent, AutoSize = true, Checked = true, Location = new Point(430, 160),
+                Text = "覆盖上次自动结果（换新模型重跑用；绝不动你人工标的）",
+                Font = Ui.Font(8.5F), ForeColor = Ui.TextSecondary,
+                BackColor = Color.Transparent, AutoSize = true, Checked = true, Location = new Point(458, 160),
             };
             _cardPseudo.Controls.Add(_chkOverwrite);
 
             _lblPseudoStatus = new Label
             {
-                Text = "选好模型和输出目录后点「开始自动标注」；没缺陷的图也会生成空 .txt，请保留",
+                Text = "还没有模型 best.pt？先去左侧「3. 训练模型」训出初版；已有则点右侧「开始生成伪标签」（正常图会生成空 .txt，勿删）",
                 Font = Ui.Font(8.5F), ForeColor = Ui.Muted, BackColor = Color.Transparent,
-                Location = new Point(20, 208), Size = new Size(590, 20), AutoEllipsis = true,
-                Anchor = AnchorStyles.Top | AnchorStyles.Left,
+                Location = new Point(20, 209), Size = new Size(582, 20), AutoEllipsis = true,
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
             };
-            _btnStop = MakeButton("停止", 620, 200, 82, 40, false);
+            _btnStop = MakeButton("停止生成", 612, 200, 84, 40, false);
             _btnStop.Enabled = false;
             _btnStop.Click += (s, e) => StopPseudo(true);
-            _btnReview = MakeButton("核对并改框", 712, 200, 128, 40, false);
+            _btnReview = MakeButton("核对并修改标注框", 704, 200, 138, 40, false);
             _btnStart = new UiButton
             {
-                Kind = UiButtonKind.Primary, Text = "开始自动标注", Font = Ui.Font(9.5F, FontStyle.Bold),
+                Kind = UiButtonKind.Primary, Text = "开始生成伪标签", Font = Ui.Font(9.5F, FontStyle.Bold),
                 Location = new Point(850, 200), Size = new Size(138, 40),
                 Anchor = AnchorStyles.Top | AnchorStyles.Right,
             };
@@ -231,9 +243,9 @@ namespace yolotest
             _txtLog = new TextBox
             {
                 Multiline = true, ReadOnly = true, BorderStyle = BorderStyle.None,
-                BackColor = Ui.Surface, ForeColor = Ui.Text, Font = new Font("Consolas", 9F),
+                BackColor = Ui.InputBg, ForeColor = Ui.TextSecondary, Font = Ui.MonoFont(9F),
                 ScrollBars = ScrollBars.Vertical, WordWrap = false,
-                Location = new Point(14, 44), Size = new Size(976, 226),
+                Location = new Point(14, 44), Size = new Size(976, 200),
                 Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right,
             };
             _cardLog.Controls.Add(_btnClearLog);
@@ -244,6 +256,28 @@ namespace yolotest
             Controls.Add(_cardLog);
             Controls.Add(_lblSubtitle);
             Controls.Add(_lblTitle);
+
+            SetupTooltips();
+        }
+
+        private void SetupTooltips()
+        {
+            _tip = new ToolTip { AutoPopDelay = 20000, InitialDelay = 220, ReshowDelay = 120 };
+            _tip.SetToolTip(_btnPickImages, "选择存放所有原始图片的文件夹（支持 png / jpg / bmp）。");
+            _tip.SetToolTip(_btnPickLabels,
+                "选择存放人工标注 .txt 的文件夹。\n" +
+                "标注图片 = 在图上框出缺陷并记录类别，每张图对应一个同名 YOLO .txt 文件；没有缺陷的正常图对应空 .txt。\n" +
+                "注意：这里选「人工标注目录」，不要选自动合并生成的「标注-训练」。");
+            _tip.SetToolTip(_btnScan, "统计图片与标注 .txt 的配对情况，检查是否有缺框、缺图或未标注图片。");
+            _tip.SetToolTip(_btnPickWeights,
+                "选择已训练好的权重文件 best.pt（训练页产出的成绩最好的一版模型）。\n" +
+                "如果还没有训练过模型，请先去左侧「3. 训练模型」用人工标注训出初版模型。");
+            _tip.SetToolTip(_btnPickOut,
+                "模型自动画框（伪标签）的输出目录，不会修改你原来的人工标注。\n" +
+                "跑完后会自动在同级生成「标注-训练」（人工标注 + 伪标签合并目录）供下一步重训。");
+            _tip.SetToolTip(_numConf, "置信度阈值（0~1）：模型有多大把握才画框。伪标签阶段建议 0.25 偏低一些，防漏标。");
+            _tip.SetToolTip(_btnStart, "用选定的权重 best.pt 给还没标过的图片自动画框生成伪标签，不会覆盖人工标注。");
+            _tip.SetToolTip(_btnReview, "逐张打开模型自动画好框的图片，手动挪框、补框、删错框或标为正常，改完自动同步进「标注-训练」。");
         }
 
         private static void AddCardTitle(Control card, string text, int x, int y)
@@ -538,7 +572,7 @@ namespace yolotest
             string imgDir = _txtImages.Text, lblDir = _txtLabels.Text;
             if (!Directory.Exists(imgDir) || !Directory.Exists(lblDir))
             {
-                _lblDataSummary.Text = "请先选择有效的图片目录和标注目录";
+                _lblDataSummary.Text = "尚未选全目录：请点右侧「选择图片目录」和「选择标注目录」，再点「检查配对情况」";
                 _lblDataSummary.ForeColor = Ui.Muted;
                 return;
             }
@@ -578,10 +612,12 @@ namespace yolotest
             }
             int unlabeled = imgs.Count - lbls.Intersect(imgs).Count();
 
-            AppendLog(string.Format("数据检查：图片目录 {0} 张 · 标注文件 {1} 个 → 有框可用 {2} 张 / {3} 框，空标签 {4} 张，缺图片 {5} 张，未标注 {6} 张",
+            AppendLog(string.Format("数据检查：图片目录 {0} 张 · 标注文件 {1} 个 → 有框缺陷图 {2} 张（{3} 个框），空标签正常图 {4} 张，缺图片 {5} 张，未标注 {6} 张",
                 imgs.Count, lbls.Count, labeled, totalBoxes, empty, missing, unlabeled));
+            if (empty > 0)
+                AppendLog("  说明：空标签（" + empty + " 张）= 确认无缺陷的正常图，请保留，它们能教模型少误报");
             if (unlabeled > 0)
-                AppendLog("  有 " + unlabeled + " 张图片没有对应标注，不会参与训练（可用下方伪标签功能先自动标注）");
+                AppendLog("  说明：有 " + unlabeled + " 张图片还没有对应 .txt 标注，不会参与训练（有初版模型后可用下方「开始生成伪标签」自动标）");
             if (missing > 0)
                 AppendLog("  警告：" + missing + " 个标注找不到同名图片，训练时会被忽略");
             foreach (var kv in clsCount.OrderBy(k => k.Key))
@@ -591,14 +627,14 @@ namespace yolotest
             if (clsCount.Count > 0 && !ClassNames.Exists(lblDir))
             {
                 AppendLog("  提示：标注里只有数字 0/1，还没写类别名。在标注目录 " + lblDir + " 里新建一个 classes.txt，");
-                AppendLog("        第一行写 class0 是什么缺陷、第二行写 class1 是什么缺陷（例如：划痕 / 断纤），保存后重新扫描即可显示真实名字。");
+                AppendLog("        第一行写 class0 是什么缺陷、第二行写 class1 是什么缺陷（例如：划痕 / 断纤），保存后重新检查即可显示真实名字。");
             }
 
-            _lblDataSummary.Text = string.Format("图片 {0} 张 · 有标注 {1} 张 / {2} 框 · 空标签 {3} 张 · 未标注 {4} 张",
+            _lblDataSummary.Text = string.Format("图片 {0} 张 · 已标缺陷 {1} 张({2} 框) · 正常图空标签 {3} 张 · 未标注 {4} 张 → 可去「3. 训练模型」",
                 imgs.Count, labeled, totalBoxes, empty, unlabeled);
-            _lblDataSummary.ForeColor = labeled > 0 ? Ui.Muted : Ui.Danger;
+            _lblDataSummary.ForeColor = labeled > 0 ? Ui.Accent : Ui.Danger;
             if (labeled == 0)
-                _lblDataSummary.Text = "未找到可用的带框标注：请检查标注目录是否正确（YOLO 格式 .txt）";
+                _lblDataSummary.Text = "未找到带框标注（标注 = 在图上框出缺陷生成的同名 .txt）：请检查标注目录，或先手工标注首批图片";
         }
 
         // ============================================================
@@ -635,12 +671,12 @@ namespace yolotest
             string lblDir = _txtLabels.Text.Trim();
             string outDir = _txtOut.Text.Trim();
 
-            if (!File.Exists(py)) { AppendLog("✖ 找不到 Python：" + AppEnv.PythonHint + "，请先到「运行环境」检查安装"); return; }
+            if (!File.Exists(py)) { AppendLog("✖ 找不到 Python：" + AppEnv.PythonHint + "，请先到左侧「0. 运行环境」一键安装"); return; }
             if (!File.Exists(script)) { AppendLog("✖ 找不到脚本：" + script); return; }
-            if (!File.Exists(weights)) { AppendLog("✖ 找不到模型权重：" + weights + "（先训练或点「选择权重 .pt」）"); return; }
-            if (!Directory.Exists(imgDir)) { AppendLog("✖ 图片目录不存在：" + imgDir); return; }
-            if (!Directory.Exists(lblDir)) { AppendLog("✖ 标注目录不存在：" + lblDir); return; }
-            if (string.IsNullOrEmpty(outDir)) { AppendLog("✖ 请先选择伪标签输出目录"); return; }
+            if (!File.Exists(weights)) { AppendLog("✖ 找不到模型权重 best.pt：" + weights + "（请先到「3. 训练模型」训出初版，或点「选择权重 .pt」）"); return; }
+            if (!Directory.Exists(imgDir)) { AppendLog("✖ 图片目录不存在：" + imgDir + "（请点上方「选择图片目录」）"); return; }
+            if (!Directory.Exists(lblDir)) { AppendLog("✖ 标注目录不存在：" + lblDir + "（请点上方「选择标注目录」）"); return; }
+            if (string.IsNullOrEmpty(outDir)) { AppendLog("✖ 请先点「选择输出目录」设置伪标签保存位置"); return; }
             if (!Path.IsPathRooted(outDir)) outDir = Path.GetFullPath(Path.Combine(AppEnv.Root, outDir));
 
             double conf = (double)_numConf.Value;
@@ -658,7 +694,7 @@ namespace yolotest
             if (string.Equals(lblFull, mergeFull, StringComparison.OrdinalIgnoreCase))
             {
                 AppendLog("✖ 标注目录不能选「" + Path.GetFileName(mergeFull) + "」：它是自动合并生成的结果目录，不是人工标注目录。");
-                AppendLog("  请把「标注目录」改回人工标注的目录（例如 " + Path.Combine(Path.GetDirectoryName(mergeFull), "标注-样品") + "），再点「开始自动标注」。");
+                AppendLog("  请把「标注目录」改回人工标注的目录（例如 " + Path.Combine(Path.GetDirectoryName(mergeFull), "标注-样品") + "），再点「开始生成伪标签」。");
                 _lblPseudoStatus.Text = "标注目录选错了：请选人工标注目录，不要选「" + Path.GetFileName(mergeFull) + "」";
                 _lblPseudoStatus.ForeColor = Ui.Danger;
                 return;
@@ -726,8 +762,8 @@ namespace yolotest
                             AppendLog("════════ 自动标注完成 ════════");
                             AppendLog("自动标注结果：" + outDir + "（_核对清单.csv 可逐张核对；_核对图 下是缩略图与原分辨率裁块）");
                             AppendLog("已自动合并成训练用的标注目录：" + mergeDir + "（你人工标的 + 模型自动标的）");
-                            AppendLog("下一步：点「核对并改框」检查自动标注结果；改完去「模型训练」页，标注目录选「" + Path.GetFileName(mergeDir) + "」，点「开始训练」");
-                            _lblPseudoStatus.Text = "自动标注完成，已合并到「" + Path.GetFileName(mergeDir) + "」；下一步：核对并改框 → 去模型训练页重训";
+                            AppendLog("下一步：点「核对并修改标注框」逐张改错 → 改完去左侧「3. 训练模型」，标注目录选「" + Path.GetFileName(mergeDir) + "」再点「开始训练模型」");
+                            _lblPseudoStatus.Text = "✓ 伪标签已生成并合并到「" + Path.GetFileName(mergeDir) + "」；下一步：点「核对并修改标注框」→ 去「3. 训练模型」重训";
                             _lblPseudoStatus.ForeColor = Ui.Accent;
                         }
                         else
@@ -845,8 +881,9 @@ namespace yolotest
             catch { }
             if (n == 0)
             {
-                MessageBox.Show(this, "还没有自动标注结果。\n先点「开始自动标注」生成后，再来核对改框。", "提示",
-                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show(this,
+                    "当前还没有可核对的伪标签。\n\n下一步操作：\n1. 先确认「模型权重」已选好训练出的 best.pt；\n2. 点击「开始生成伪标签」让模型先自动画框；\n3. 跑完后再点「核对并修改标注框」逐张改错。",
+                    "尚无伪标签", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
             var form = new PseudoReviewForm(imgDir, lblDir, outDir);

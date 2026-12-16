@@ -120,9 +120,12 @@ namespace yolotest
             e.Graphics.Clear(BackColor);
             if (_image == null)
             {
-                using (Font f = new Font(Font.FontFamily, 9f))
-                using (Brush b = new SolidBrush(Color.Gray))
-                    e.Graphics.DrawString("选择图片后此处显示大图\n滚轮缩放 / 拖动平移 / 双击适应", f, b, 10, 10);
+                using (Font f = new Font(Font.FontFamily, 9.5f))
+                using (Brush b = new SolidBrush(Ui.Muted))
+                using (StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+                    e.Graphics.DrawString(
+                        "暂无待检图片\n\n请点击上方「选择待检图片」打开一张图片\n加载后支持：滚轮缩放 · 左键拖动平移 · 双击恢复全图",
+                        f, b, ClientRectangle, sf);
                 return;
             }
 

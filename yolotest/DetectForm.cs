@@ -46,6 +46,8 @@ namespace yolotest
             // 顶栏排布用代码算（Anchor 在卡片里容易把按钮挤出可视区）
             cardTop.Resize += (s, e) => LayoutTop();
             LayoutTop();
+            SetupTooltips();
+            lblListEmpty.BringToFront();
 
             // 后台预先把常驻检测进程（含模型与 GPU 预热）拉起来，
             // 这样第一次点「开始识别」不用再等 8~10 秒的冷启动
@@ -60,41 +62,62 @@ namespace yolotest
             });
         }
 
-        /// <summary>顶栏三行布局：图片 / 模型+区域按钮 / 状态+开始识别</summary>
+        private void SetupTooltips()
+        {
+            if (components == null) components = new System.ComponentModel.Container();
+            var tip = new ToolTip(components) { AutoPopDelay = 20000, InitialDelay = 220, ReshowDelay = 120 };
+            tip.SetToolTip(btnPickImage, "打开一张需要检查缺陷的新图片（支持 png / jpg / bmp）。");
+            tip.SetToolTip(cboModel,
+                "模型权重（best.pt）= 在「3. 训练模型」页训出的缺陷识别模型。\n" +
+                "请选「默认模型」或你自己训练出的 best.pt；\n" +
+                "底部标注「预训练起点权重」的仅用于训练起点，不能直接识别你的自定义缺陷。");
+            tip.SetToolTip(btnPickModel, "选择一个存放 best.pt 或 best.onnx 的文件夹，自动导入最新最优模型。");
+            tip.SetToolTip(btnSetRoi, "可选提速：在左图上拉出一个绿色方框，以后只检测框内区域（自动记住，速度约快 3 倍）。");
+            tip.SetToolTip(btnClearRoi, "清除已保存的绿色检测区域，恢复检查整张图片。");
+            tip.SetToolTip(btnDetect, "用当前选中的模型权重扫描图片并标出所有缺陷位置与置信度。");
+            tip.SetToolTip(lstDetections, "点击任意一条缺陷记录，左侧大图会自动放大并定位到该缺陷处。");
+        }
+
+        /// <summary>顶栏三行紧凑 8px 网格布局：图片 / 模型+区域按钮 / 状态+开始检测缺陷</summary>
         private void LayoutTop()
         {
             if (cardTop == null || btnPickImage == null) return;
             int W = cardTop.ClientSize.Width;
-            int right = W - 16;
+            int padX = Ui.CardPad;
+            int right = W - padX;
+            int fieldLeft = 84;
 
             // 第一行：图片路径 + 选择图片
-            int row1 = 38;
+            int row1 = 18;
             btnPickImage.Top = row1;
             btnPickImage.Left = right - btnPickImage.Width;
             txtImagePath.Top = row1;
-            txtImagePath.Left = 72;
-            txtImagePath.Width = Math.Max(120, btnPickImage.Left - 12 - txtImagePath.Left);
-            lblImage.Top = row1 + 7;
+            txtImagePath.Left = fieldLeft;
+            txtImagePath.Width = Math.Max(120, btnPickImage.Left - Ui.SpaceSm - txtImagePath.Left);
+            lblImage.Left = padX;
+            lblImage.Top = row1 + (txtImagePath.Height - lblImage.Height) / 2;
 
-            // 第二行：模型下拉 + 选择模型 / 框检测区域 / 清除区域（右对齐）
-            int row2 = 84;
+            // 第二行：模型下拉 + 选择模型 / 框检测区域 / 清除区域（右对齐，8px 间距）
+            int row2 = 58;
             int x = right;
             btnClearRoi.Top = row2;
-            btnClearRoi.Left = x - btnClearRoi.Width; x = btnClearRoi.Left - 8;
+            btnClearRoi.Left = x - btnClearRoi.Width; x = btnClearRoi.Left - Ui.SpaceSm;
             btnSetRoi.Top = row2;
-            btnSetRoi.Left = x - btnSetRoi.Width; x = btnSetRoi.Left - 8;
+            btnSetRoi.Left = x - btnSetRoi.Width; x = btnSetRoi.Left - Ui.SpaceSm;
             btnPickModel.Top = row2;
-            btnPickModel.Left = x - btnPickModel.Width; x = btnPickModel.Left - 10;
-            cboModel.Top = row2 + 2;
-            cboModel.Left = 72;
+            btnPickModel.Left = x - btnPickModel.Width; x = btnPickModel.Left - Ui.SpaceSm;
+            cboModel.Top = row2 + (btnPickModel.Height - cboModel.Height) / 2;
+            cboModel.Left = fieldLeft;
             cboModel.Width = Math.Max(140, x - cboModel.Left);
-            lblModel.Top = row2 + 7;
+            lblModel.Left = padX;
+            lblModel.Top = row2 + (btnPickModel.Height - lblModel.Height) / 2;
 
             // 第三行：状态 + 开始识别
-            btnDetect.Top = 126;
+            int row3 = 100;
+            btnDetect.Top = row3;
             btnDetect.Left = right - btnDetect.Width;
-            lblDetectStatus.Top = 132;
-            lblDetectStatus.Left = 72;
+            lblDetectStatus.Top = row3 + (btnDetect.Height - lblDetectStatus.Height) / 2;
+            lblDetectStatus.Left = fieldLeft;
             lblDetectStatus.Width = Math.Max(100, btnDetect.Left - 12 - lblDetectStatus.Left);
         }
 
@@ -157,8 +180,8 @@ namespace yolotest
             };
             SaveRoi();
             btnClearRoi.Enabled = true;
-            btnSetRoi.Text = "框检测区域";
-            SetStatus("检测区域已保存：之后只检绿框内，速度约快 3 倍");
+            btnSetRoi.Text = "框选检测区域";
+            SetStatus("✓ 检测区域已保存：之后只检绿框内，速度约快 3 倍（点「恢复全图检测」可取消）");
         }
 
         // ---- 模型导入/选择：已选模型持久化在项目根目录的 model.json ----
@@ -345,6 +368,10 @@ namespace yolotest
             }
             if (savedMissing)
                 SetStatus("上次选择的模型不存在：" + saved + "（已回退默认模型）", true);
+            else if (string.IsNullOrEmpty(_detectImagePath) &&
+                     !File.Exists(Path.Combine(AppEnv.WeightsDir, "best.pt")) &&
+                     cboModel.Items.Count <= 1)
+                SetStatus("提示：尚未发现训练好的权重 best.pt；若首次使用，请先按左侧 0 → 1-2 → 3 完成装环境、标注和训练并部署模型。");
             AdjustModelDropDownWidth();
         }
 
@@ -510,9 +537,9 @@ namespace yolotest
                 return;
             }
             viewer.RoiMode = !viewer.RoiMode;
-            btnSetRoi.Text = viewer.RoiMode ? "取消框选" : "框检测区域";
+            btnSetRoi.Text = viewer.RoiMode ? "取消框选" : "框选检测区域";
             if (viewer.RoiMode)
-                SetStatus("框选模式：在大图上拖出检测区域，松开鼠标即生效");
+                SetStatus("框选模式：在左侧大图上按住左键拖出要检测的区域，松开鼠标即自动保存");
         }
 
         private void btnClearRoi_Click(object sender, EventArgs e)
@@ -648,11 +675,13 @@ namespace yolotest
                 _detectImagePath = dlg.FileName;
                 txtImagePath.Text = _detectImagePath;
                 lstDetections.Items.Clear();
+                lblListEmpty.Text = "图片已载入\r\n\r\n下一步：确认上方「模型权重」已选 best.pt，然后点击「开始检测缺陷」。";
+                lblListEmpty.Visible = true;
                 try
                 {
                     viewer.LoadFile(_detectImagePath);
                     ApplyRoiToViewer();   // 画上已保存的检测区域（绿虚线）
-                    SetStatus("图片已加载：滚轮缩放 / 拖动平移 / 双击适应。点击「开始识别」叠加检测框");
+                    SetStatus("✓ 图片已载入：滚轮缩放 / 拖动平移 / 双击复原。下一步：点击「开始检测缺陷」");
                 }
                 catch (Exception ex)
                 {
@@ -675,7 +704,7 @@ namespace yolotest
             if (string.IsNullOrEmpty(py) || !File.Exists(py) ||
                 string.IsNullOrEmpty(script) || !File.Exists(script))
             {
-                SetStatus("配置缺失：找不到 " + AppEnv.PythonHint + " 或 detect.py，请到「运行环境」检查", true);
+                SetStatus("运行环境未就绪：找不到 " + AppEnv.PythonHint + " 或 detect.py，请先切到左侧「0. 运行环境」一键安装", true);
                 return;
             }
 
@@ -685,9 +714,11 @@ namespace yolotest
             btnPickModel.Enabled = false;
             cboModel.Enabled = false;
             lstDetections.Items.Clear();
+            lblListEmpty.Text = "正在检测缺陷，请稍候…";
+            lblListEmpty.Visible = true;
             viewer.Markers.Clear();      // 清掉上一轮检测框，原图保留可继续查看
             viewer.Invalidate();
-            SetStatus("正在识别…", false);
+            SetStatus("正在检测缺陷…", false);
 
             string image = _detectImagePath;
             ModelItem modelItem = cboModel.SelectedItem as ModelItem;
@@ -728,14 +759,18 @@ namespace yolotest
 
             if (error != null)
             {
-                SetStatus("识别失败：" + error, true);
+                lblListEmpty.Text = "检测失败\r\n\r\n请查看上方红色状态栏报错，或切到左侧「0. 运行环境」检查环境与模型权重。";
+                lblListEmpty.Visible = true;
+                SetStatus("检测失败：" + error, true);
                 return;
             }
 
             List<DetImage> list = result.Item1;
             if (list.Count == 0)
             {
-                SetStatus("识别完成：无结果");
+                lblListEmpty.Text = "本次检测未返回结果，请重试。";
+                lblListEmpty.Visible = true;
+                SetStatus("检测完成：无结果");
                 return;
             }
 
@@ -757,9 +792,21 @@ namespace yolotest
                 lstDetections.Items.Add(new DetListItem($"#{i + 1}  {b.name}  置信度 {b.conf:F2}", b.crop, rect));
             }
             lstDetections.EndUpdate();
+            if (img.boxes.Count == 0)
+            {
+                lblListEmpty.Text = "本次未检出缺陷（图片正常）\r\n\r\n如果肉眼看到缺陷却未检出：\r\n· 确认上方「模型权重」选了自己训练的 best.pt\r\n· 不要选底部「预训练起点权重」\r\n· 或回「3. 训练模型」增加标注样本后重训";
+                lblListEmpty.Visible = true;
+            }
+            else
+            {
+                lblListEmpty.Visible = false;
+            }
             viewer.Invalidate();
             if (string.IsNullOrEmpty(tookTag)) tookTag = FormatCost(img.seconds, img.device);
-            SetStatus($"识别完成：{img.boxes.Count} 处 · {tookTag}。点击右侧结果可放大定位    结果目录：{Path.GetDirectoryName(img.overview)}");
+            string dirNote = string.IsNullOrEmpty(img.overview) ? "" : "    结果目录：" + Path.GetDirectoryName(img.overview);
+            SetStatus(img.boxes.Count == 0
+                ? $"检测完成：未发现缺陷 · {tookTag}{dirNote}"
+                : $"检测完成：共发现 {img.boxes.Count} 处缺陷 · {tookTag}。点击右侧列表可自动放大定位{dirNote}");
         }
 
         private static string FormatCost(double seconds, string device)
@@ -837,12 +884,17 @@ namespace yolotest
             bool sel = (e.State & DrawItemState.Selected) == DrawItemState.Selected;
             using (var b = new SolidBrush(sel ? Ui.AccentSoft : Ui.Card))
                 e.Graphics.FillRectangle(b, e.Bounds);
+            if (sel)
+            {
+                using (var ab = new SolidBrush(Ui.Accent))
+                    e.Graphics.FillRectangle(ab, e.Bounds.X, e.Bounds.Y + 4, 3, Math.Max(1, e.Bounds.Height - 8));
+            }
             object o = lstDetections.Items[e.Index];
             string text = o == null ? "" : o.ToString();
-            Rectangle tr = new Rectangle(e.Bounds.X + 12, e.Bounds.Y, e.Bounds.Width - 16, e.Bounds.Height);
-            TextRenderer.DrawText(e.Graphics, text, lstDetections.Font, tr, Ui.Text,
+            Rectangle tr = new Rectangle(e.Bounds.X + 14, e.Bounds.Y, Math.Max(1, e.Bounds.Width - 20), e.Bounds.Height);
+            TextRenderer.DrawText(e.Graphics, text, lstDetections.Font, tr, sel ? Ui.Text : Ui.TextSecondary,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
-            using (var pen = new Pen(Ui.Border))
+            using (var pen = new Pen(Ui.Divider))
                 e.Graphics.DrawLine(pen, e.Bounds.X + 12, e.Bounds.Bottom - 1, e.Bounds.Right - 12, e.Bounds.Bottom - 1);
         }
     }

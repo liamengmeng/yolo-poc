@@ -66,13 +66,63 @@ namespace yolotest
 
         public static bool HasPython
         {
-            get { return !string.IsNullOrEmpty(PythonExe) && File.Exists(PythonExe); }
+            get
+            {
+                return !string.IsNullOrEmpty(PythonExe)
+                    && File.Exists(PythonExe)
+                    && DiagnoseVenv(PythonExe) == null;
+            }
         }
 
-        /// <summary>给界面显示的 Python 路径（短形式），找不到时返回提示文字。</summary>
+        /// <summary>给界面显示的 Python 路径（短形式），找不到或 .venv 损坏时返回人话提示。</summary>
         public static string PythonHint
         {
-            get { return HasPython ? PythonExe : "未找到 .venv\\Scripts\\python.exe"; }
+            get
+            {
+                if (string.IsNullOrEmpty(PythonExe) || !File.Exists(PythonExe))
+                    return "未找到 .venv\\Scripts\\python.exe";
+                string err = DiagnoseVenv(PythonExe);
+                return err == null ? PythonExe : err;
+            }
+        }
+
+        /// <summary>
+        /// 静态诊断 .venv 是否指向了一个有效的基础 Python（不启动子进程，极快）。
+        /// 返回 null 表示正常（或该解释器不是 venv）；返回中文原因表示 .venv 已损坏/需重建。
+        /// </summary>
+        public static string DiagnoseVenv(string venvPy)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(venvPy) || !File.Exists(venvPy))
+                    return "虚拟环境 .venv\\Scripts\\python.exe 不存在";
+
+                string cfg = FindPyVenvCfg(venvPy);
+                if (cfg == null) return null; // 非 venv（用户可能直接配置了系统 Python）
+
+                string home = null, executable = null;
+                foreach (string raw in File.ReadAllLines(cfg))
+                {
+                    int i = raw.IndexOf('=');
+                    if (i <= 0) continue;
+                    string k = raw.Substring(0, i).Trim();
+                    string v = raw.Substring(i + 1).Trim().Trim('"');
+                    if (k.Equals("home", StringComparison.OrdinalIgnoreCase)) home = v;
+                    else if (k.Equals("executable", StringComparison.OrdinalIgnoreCase)) executable = v;
+                }
+
+                if (!string.IsNullOrEmpty(home))
+                {
+                    string exe = Path.Combine(home, Path.GetFileName(venvPy));
+                    if (File.Exists(exe)) return null;
+                    if (!string.IsNullOrEmpty(executable) && File.Exists(executable)) return null;
+                    return "虚拟环境 .venv 指向的基础 Python 已不存在（" + exe + "），常见于重装过 Python 或从别的电脑拷贝了项目目录";
+                }
+                if (!string.IsNullOrEmpty(executable) && !File.Exists(executable))
+                    return "虚拟环境 .venv 指向的基础 Python 已不存在（" + executable + "）";
+                return null;
+            }
+            catch { return null; }
         }
 
         /// <summary>
@@ -86,7 +136,9 @@ namespace yolotest
         {
             try
             {
-                if (psi == null || string.IsNullOrEmpty(pyExe)) return;
+                if (psi == null || psi.UseShellExecute || string.IsNullOrEmpty(pyExe)) return;
+                // 统一强制 UTF-8 控制台输出，防止中文路径或中文日志在 GBK 控制台下报 UnicodeEncodeError
+                psi.EnvironmentVariables["PYTHONIOENCODING"] = "utf-8";
                 if (pyExe.IndexOf('\\') < 0 && pyExe.IndexOf('/') < 0) return; // "py" / "python" 之类的命令名，不动
                 string full = Path.GetFullPath(pyExe);
                 if (!string.Equals(full, Path.GetFullPath(PythonExe), StringComparison.OrdinalIgnoreCase)) return;
@@ -98,7 +150,7 @@ namespace yolotest
             catch { }
         }
 
-        private static string ReadBasePython(string venvPy)
+        private static string FindPyVenvCfg(string venvPy)
         {
             string dir = Path.GetDirectoryName(venvPy);
             if (string.IsNullOrEmpty(dir)) return null;
@@ -110,17 +162,32 @@ namespace yolotest
             {
                 if (string.IsNullOrEmpty(cfgDir)) continue;
                 string cfg = Path.Combine(cfgDir, "pyvenv.cfg");
-                if (!File.Exists(cfg)) continue;
-                foreach (string raw in File.ReadAllLines(cfg))
-                {
-                    int i = raw.IndexOf('=');
-                    if (i <= 0) continue;
-                    if (!raw.Substring(0, i).Trim().Equals("home", StringComparison.OrdinalIgnoreCase)) continue;
-                    string home = raw.Substring(i + 1).Trim();
-                    string exe = Path.Combine(home, Path.GetFileName(venvPy));
-                    if (File.Exists(exe)) return exe;
-                }
+                if (File.Exists(cfg)) return cfg;
             }
+            return null;
+        }
+
+        internal static string ReadBasePython(string venvPy)
+        {
+            string cfg = FindPyVenvCfg(venvPy);
+            if (cfg == null) return null;
+            string home = null, executable = null;
+            foreach (string raw in File.ReadAllLines(cfg))
+            {
+                int i = raw.IndexOf('=');
+                if (i <= 0) continue;
+                string k = raw.Substring(0, i).Trim();
+                string v = raw.Substring(i + 1).Trim().Trim('"');
+                if (k.Equals("home", StringComparison.OrdinalIgnoreCase)) home = v;
+                else if (k.Equals("executable", StringComparison.OrdinalIgnoreCase)) executable = v;
+            }
+            if (!string.IsNullOrEmpty(home))
+            {
+                string exe = Path.Combine(home, Path.GetFileName(venvPy));
+                if (File.Exists(exe)) return exe;
+            }
+            if (!string.IsNullOrEmpty(executable) && File.Exists(executable))
+                return executable;
             return null;
         }
     }
