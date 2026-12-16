@@ -22,6 +22,8 @@ namespace yolotest
         private readonly List<Box> _boxes = new List<Box>();
         private readonly HashSet<string> _reviewed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private readonly string _reviewFile;
+        private readonly string _mergeDir;                       // 训练用的合并目录（标注-训练）
+        private readonly HashSet<string> _manualSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private List<string> _clsNames;
 
         private ListBox _list;
@@ -54,6 +56,29 @@ namespace yolotest
             // 类别名：优先用人工标注目录的 classes.txt，没有再看输出目录
             _clsNames = ClassNames.Load(_lblDir);
             if (_clsNames.Count == 0) _clsNames = ClassNames.Load(_outDir);
+
+            // 训练用的合并目录 = 输出目录的同级「标注-训练」；核对保存时同步过去，改完直接能重训
+            try
+            {
+                string outFull = Path.GetFullPath(outDir).TrimEnd('\\', '/');
+                string parent = Path.GetDirectoryName(outFull);
+                if (!string.IsNullOrEmpty(parent))
+                {
+                    string md = Path.Combine(parent, "标注-训练");
+                    if (Directory.Exists(md) && !string.Equals(Path.GetFullPath(md), outFull, StringComparison.OrdinalIgnoreCase))
+                    {
+                        _mergeDir = md;
+                        string manFile = Path.Combine(md, "_人工标注.txt");
+                        if (File.Exists(manFile))
+                            foreach (string ln in File.ReadAllLines(manFile, Encoding.UTF8))
+                            {
+                                string s = ln.Trim();
+                                if (s.Length > 0) _manualSet.Add(s);
+                            }
+                    }
+                }
+            }
+            catch { _mergeDir = null; }
 
             Text = "核对并改框 — 伪标签";
             BackColor = Ui.Bg;
@@ -366,6 +391,17 @@ namespace yolotest
                         bx.cls, cx, cy, bw, bh));
                 }
                 File.WriteAllText(Path.Combine(_outDir, b + ".txt"), sb.ToString(), new UTF8Encoding(false));
+                // 同步到训练用的合并标注目录（人工标注的图以人工目录为准，不覆盖）
+                if (!string.IsNullOrEmpty(_mergeDir) && !_manualSet.Contains(b))
+                {
+                    try
+                    {
+                        string mf = Path.Combine(_mergeDir, b + ".txt");
+                        if (File.Exists(mf))
+                            File.WriteAllText(mf, sb.ToString(), new UTF8Encoding(false));
+                    }
+                    catch { }
+                }
             }
             catch (Exception ex)
             {
