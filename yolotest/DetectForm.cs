@@ -277,15 +277,52 @@ namespace yolotest
             {
                 List<string> files = new List<string>();
                 CollectModelFiles(scriptDir, files);
-                files.Sort(StringComparer.OrdinalIgnoreCase);
+                // 排序：默认部署目录里的排最前（best 优先），其次其它训练结果（best 优先），预训练基础权重垫底
+                files.Sort((a, b) =>
+                {
+                    int c = ModelRank(a, scriptDir).CompareTo(ModelRank(b, scriptDir));
+                    if (c != 0) return c;
+                    c = string.Compare(a, b, StringComparison.OrdinalIgnoreCase);
+                    return c;
+                });
+
+                HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                List<ModelItem> pretrained = new List<ModelItem>();
                 for (int j = 0; j < files.Count; j++)
                 {
+                    // 同一份权重常被复制成多份（训练输出目录一份 + 部署到 runs\poc\weights 一份），
+                    // 内容完全相同的只保留一项，避免下拉里出现一堆同名 best.pt
+                    string md5 = FileMd5(files[j]);
+                    if (!seen.Add(md5)) continue;
+
                     // 显示相对 yolo-poc 的路径：模型文件都叫 best.pt，靠前面的目录区分训练批次
                     string rel = files[j].Substring(scriptDir.Length).TrimStart('\\', '/');
-                    // .pt 走显卡推理；ONNX 目前是 CPU 版运行时，会明显慢，标出来避免误选
-                    if (rel.EndsWith(".onnx", StringComparison.OrdinalIgnoreCase)) rel += "（ONNX·仅 CPU，较慢）";
-                    AddModelItem(rel, files[j]);
+                    string note;
+                    if (IsPretrainedBase(files[j], scriptDir))
+                    {
+                        note = "预训练起点权重·未用于缺陷检测";
+                    }
+                    else if (rel.EndsWith(".onnx", StringComparison.OrdinalIgnoreCase))
+                    {
+                        note = "ONNX·仅 CPU，较慢";
+                    }
+                    else
+                    {
+                        // 训练产出：补上训练时间与 mAP，方便区分是哪一轮、哪个模型
+                        string info = File.GetLastWriteTime(files[j]).ToString("MM-dd HH:mm");
+                        string map = ReadRunMap(files[j]);
+                        if (map != "") info += " · " + map;
+                        if (IsDeployedDir(files[j])) info += " · 默认部署";
+                        note = info;
+                    }
+
+                    string display = rel + "（" + note + "）";
+                    if (IsPretrainedBase(files[j], scriptDir))
+                        pretrained.Add(new ModelItem { Display = display, Path = files[j] });
+                    else
+                        cboModel.Items.Add(new ModelItem { Display = display, Path = files[j] });
                 }
+                for (int j = 0; j < pretrained.Count; j++) cboModel.Items.Add(pretrained[j]);
             }
 
             string saved = LoadSelectedModelPath();
@@ -309,6 +346,93 @@ namespace yolotest
             if (savedMissing)
                 SetStatus("上次选择的模型不存在：" + saved + "（已回退默认模型）", true);
             AdjustModelDropDownWidth();
+        }
+
+        private static readonly Dictionary<string, string> _md5Cache = new Dictionary<string, string>();
+
+        /// <summary>文件 MD5（缓存结果）：用于识别内容完全相同的重复权重</summary>
+        private static string FileMd5(string path)
+        {
+            FileInfo fi = new FileInfo(path);
+            string key = path + "|" + fi.Length + "|" + fi.LastWriteTimeUtc.Ticks;
+            string val;
+            lock (_md5Cache)
+            {
+                if (_md5Cache.TryGetValue(key, out val)) return val;
+            }
+            try
+            {
+                using (var md5 = System.Security.Cryptography.MD5.Create())
+                using (var fs = File.OpenRead(path))
+                {
+                    byte[] hash = md5.ComputeHash(fs);
+                    val = BitConverter.ToString(hash).Replace("-", "");
+                }
+            }
+            catch { val = key; }
+            lock (_md5Cache) { _md5Cache[key] = val; }
+            return val;
+        }
+
+        /// <summary>位于 runs\poc\weights 下的权重 = 检测页默认使用的部署模型</summary>
+        private static bool IsDeployedDir(string path)
+        {
+            string dir = Path.GetDirectoryName(path) ?? "";
+            return string.Equals(dir.TrimEnd('\\'), Path.Combine(AppEnv.Root, "runs", "poc", "weights"),
+                                 StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>根目录下的 yolov8n.pt / yolo26l.pt 这类 COCO 预训练基础权重（训练起点，不是缺陷模型）</summary>
+        private static bool IsPretrainedBase(string path, string root)
+        {
+            string dir = (Path.GetDirectoryName(path) ?? "").TrimEnd('\\');
+            string name = Path.GetFileNameWithoutExtension(path).ToLowerInvariant();
+            if (!string.Equals(dir, root.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)) return false;
+            return name.StartsWith("yolo") && !name.StartsWith("yolo-poc");
+        }
+
+        /// <summary>排序权重：默认部署(0) < 其它训练结果(1) < 预训练基础权重(2)；同类里 best 在 last 前，pt 在 onnx 前</summary>
+        private static int ModelRank(string path, string root)
+        {
+            int grp = IsPretrainedBase(path, root) ? 2 : (IsDeployedDir(path) ? 0 : 1);
+            string name = Path.GetFileName(path).ToLowerInvariant();
+            int kind = name.StartsWith("best") ? 0 : (name.StartsWith("last") ? 2 : 1);
+            int fmt = name.EndsWith(".pt") ? 0 : 1;
+            return grp * 100 + kind * 10 + fmt;
+        }
+
+        /// <summary>从训练目录的 results.csv 读 mAP50：best.pt 取历史最高，last.pt 取最后一轮</summary>
+        private static string ReadRunMap(string weightsPath)
+        {
+            try
+            {
+                string wdir = Path.GetDirectoryName(weightsPath);
+                string runDir = wdir == null ? null : Path.GetDirectoryName(wdir);
+                if (runDir == null) return "";
+                string csv = Path.Combine(runDir, "results.csv");
+                if (!File.Exists(csv)) return "";
+                string[] lines = File.ReadAllLines(csv);
+                if (lines.Length < 2) return "";
+                string[] head = lines[0].Split(',').Select(h => h.Trim()).ToArray();
+                int col = Array.FindIndex(head, h => h == "metrics/mAP50(B)");
+                if (col < 0) return "";
+                bool isLast = Path.GetFileName(weightsPath).ToLowerInvariant().StartsWith("last");
+                double best = double.NaN, lastVal = double.NaN;
+                for (int i = 1; i < lines.Length; i++)
+                {
+                    string[] cells = lines[i].Split(',');
+                    if (col >= cells.Length) continue;
+                    double v;
+                    if (!double.TryParse(cells[col].Trim(), System.Globalization.NumberStyles.Float,
+                                         System.Globalization.CultureInfo.InvariantCulture, out v)) continue;
+                    lastVal = v;
+                    if (double.IsNaN(best) || v > best) best = v;
+                }
+                double use = isLast ? lastVal : best;
+                if (double.IsNaN(use)) return "";
+                return (isLast ? "末轮 mAP50 " : "mAP50 ") + use.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture);
+            }
+            catch { return ""; }
         }
 
         private void cboModel_DropDown(object sender, EventArgs e)
