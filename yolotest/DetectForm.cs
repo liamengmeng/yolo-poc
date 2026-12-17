@@ -41,6 +41,12 @@ namespace yolotest
         private bool _suppressClassSelect;
         private bool _suppressDetListSelect;
 
+        // 过滤开关：隐藏已标注图片（仅影响列表显示与导航，不影响批量检测与合并范围）
+        private bool _hideAnnotated;
+        private bool _suppressFilterToggle;
+        private readonly List<int> _visibleIndices = new List<int>();
+        private int _lastActiveItemIndex = -1;
+
         private DetectImageItem CurrentItem
         {
             get { return (_currentIndex >= 0 && _currentIndex < _items.Count) ? _items[_currentIndex] : null; }
@@ -161,6 +167,7 @@ namespace yolotest
             tip.SetToolTip(btnStop, "停止当前批量检测（等待当前这一张完成后停下，已完成的结果和你的标注修改会保留）。");
             tip.SetToolTip(btnRedetectCurrent, "只用当前模型与检测区域重新检测当前界面这一张图，其余图片保持不变；若当前图已有人工标注会先弹窗确认。");
             tip.SetToolTip(btnRedetectAll, "清空尚未人工标注的检测结果并从头重测（已标注或已改框的图片会自动跳过受保护）。");
+            tip.SetToolTip(chkHideAnnotated, "开启后右侧清单和翻页只显示尚未标注的图片；批量检测和「合并到训练集」仍按全部图片处理，不会漏检或漏合并。");
             tip.SetToolTip(lstImages, "显示每张图片的检测与标注状态；点击任意一行可切换查看（切走前会自动保存改动）。");
             tip.SetToolTip(lstDetections, "点击任意一条缺陷记录，左侧大图会自动放大定位到该缺陷处。");
             tip.SetToolTip(cboEditClass, "设置新画框的缺陷类别；若已选中某个框，切换后会同步修改该框类别（顺序与 classes.txt 一致）。");
@@ -282,13 +289,15 @@ namespace yolotest
 
             int padX = 14;
             int innerW = Math.Max(80, W - padX * 2);
-            int topH = Math.Max(190, Math.Min(H - 170, (int)(H * 0.54)));
+            int topH = Math.Max(206, Math.Min(H - 170, (int)(H * 0.54)));
 
-            lblImagesTitle.SetBounds(padX, 12, innerW, 20);
-            lblBatchSummary.SetBounds(padX, 35, innerW, 18);
-            pbBatch.SetBounds(padX, 57, innerW, 6);
+            lblImagesTitle.SetBounds(padX, 11, innerW, 20);
+            if (chkHideAnnotated != null)
+                chkHideAnnotated.Location = new Point(padX, 33);
+            lblBatchSummary.SetBounds(padX, 56, innerW, 18);
+            pbBatch.SetBounds(padX, 77, innerW, 6);
 
-            int imgListTop = 69;
+            int imgListTop = 89;
             int imgListH = Math.Max(60, topH - imgListTop - 8);
             lstImages.SetBounds(padX - 2, imgListTop, innerW + 4, imgListH);
             lblImagesEmpty.SetBounds(padX, imgListTop + 2, innerW, Math.Max(40, imgListH - 4));
@@ -309,17 +318,19 @@ namespace yolotest
             lblDetectStatus.ForeColor = error ? Ui.Danger : Ui.Muted;
         }
 
-        // ---- 标注保存目录读写与默认解析 ----
+        // ---- 标注保存目录与过滤偏好读写 ----
 
         private void LoadDetectSettings()
         {
             _labelSaveDir = null;
             _userPickedLabelDir = false;
+            _hideAnnotated = false;
             try
             {
                 string p = DetectSettingsPath();
                 if (!File.Exists(p))
                 {
+                    SyncFilterCheckBoxUi();
                     UpdateLabelDirDisplay();
                     return;
                 }
@@ -344,14 +355,36 @@ namespace yolotest
                                 _labelSaveDir = dir;
                         }
                     }
+                    if (d.TryGetValue("hideAnnotated", out v) && v != null)
+                    {
+                        bool h;
+                        if (bool.TryParse(v.ToString(), out h)) _hideAnnotated = h;
+                    }
                 }
             }
             catch
             {
                 _labelSaveDir = null;
                 _userPickedLabelDir = false;
+                _hideAnnotated = false;
             }
+            SyncFilterCheckBoxUi();
             UpdateLabelDirDisplay();
+        }
+
+        private void SyncFilterCheckBoxUi()
+        {
+            if (chkHideAnnotated == null) return;
+            _suppressFilterToggle = true;
+            try
+            {
+                chkHideAnnotated.Checked = _hideAnnotated;
+                chkHideAnnotated.ForeColor = _hideAnnotated ? Ui.Accent : Ui.TextSecondary;
+            }
+            finally
+            {
+                _suppressFilterToggle = false;
+            }
         }
 
         private void SaveDetectSettings()
@@ -362,6 +395,7 @@ namespace yolotest
                 {
                     { "labelDir", _labelSaveDir ?? "" },
                     { "userPickedLabelDir", _userPickedLabelDir },
+                    { "hideAnnotated", _hideAnnotated },
                 };
                 File.WriteAllText(DetectSettingsPath(), new JavaScriptSerializer().Serialize(d), new UTF8Encoding(false));
             }
@@ -454,12 +488,11 @@ namespace yolotest
 
                 ReloadClassNames();
                 int loadedCount = RescanLabelDirForItems();
-                lstImages.Invalidate();
-                UpdateSummaryBar();
-                UpdateActionButtons();
-
+                RebuildVisibleList(true, false);
                 if (_currentIndex >= 0)
                     ShowImageAt(_currentIndex, false);
+                UpdateSummaryBar();
+                UpdateActionButtons();
 
                 string note = loadedCount > 0
                     ? string.Format("（已从该目录载入 {0} 张已有标注 .txt，不会被检测覆盖）", loadedCount)
@@ -1198,7 +1231,7 @@ namespace yolotest
             base.OnFormClosing(e);
         }
 
-        // ---- 批量导入、已有标注扫描、导航与切图 ----
+        // ---- 批量导入、已有标注扫描、过滤映射、导航与切图 ----
 
         private static bool IsSupportedImageFile(string path)
         {
@@ -1328,6 +1361,225 @@ namespace yolotest
             return loadedCount;
         }
 
+        /// <summary>过滤口径完全复用已有保护口径：已有 .txt（含空标签）、本轮已编辑或已标正常</summary>
+        private static bool IsAnnotatedForFilter(DetectImageItem item)
+        {
+            return item != null && item.IsAnnotationProtected;
+        }
+
+        private int ItemIndexToVisibleIndex(int itemIdx)
+        {
+            if (itemIdx < 0) return -1;
+            for (int i = 0; i < _visibleIndices.Count; i++)
+            {
+                if (_visibleIndices[i] == itemIdx) return i;
+            }
+            return -1;
+        }
+
+        private int VisibleIndexToItemIndex(int visIdx)
+        {
+            if (visIdx < 0 || visIdx >= _visibleIndices.Count) return -1;
+            return _visibleIndices[visIdx];
+        }
+
+        private int FindNearestVisibleItemIndex(int fromItemIdx)
+        {
+            if (_visibleIndices.Count == 0) return -1;
+            if (fromItemIdx < 0) return _visibleIndices[0];
+            for (int i = 0; i < _visibleIndices.Count; i++)
+            {
+                if (_visibleIndices[i] >= fromItemIdx)
+                    return _visibleIndices[i];
+            }
+            for (int i = _visibleIndices.Count - 1; i >= 0; i--)
+            {
+                if (_visibleIndices[i] < fromItemIdx)
+                    return _visibleIndices[i];
+            }
+            return _visibleIndices[0];
+        }
+
+        private void chkHideAnnotated_CheckedChanged(object sender, EventArgs e)
+        {
+            if (_suppressFilterToggle) return;
+            _hideAnnotated = chkHideAnnotated.Checked;
+            chkHideAnnotated.ForeColor = _hideAnnotated ? Ui.Accent : Ui.TextSecondary;
+            SaveDetectSettings();
+
+            RebuildVisibleList(true, false);
+
+            if (!_detecting && _items.Count > 0)
+            {
+                if (_hideAnnotated)
+                {
+                    if (_visibleIndices.Count == 0)
+                        SetStatus(string.Format("已开启「隐藏已标注图片」：共 {0} 张都已有标注（已全部隐藏，关闭过滤可查看）", _items.Count));
+                    else
+                        SetStatus(string.Format("已开启「隐藏已标注图片」：显示 {0} / 共 {1} 张（已隐藏 {2} 张）",
+                            _visibleIndices.Count, _items.Count, _items.Count - _visibleIndices.Count));
+                }
+                else
+                {
+                    SetStatus(string.Format("已关闭「隐藏已标注图片」：恢复显示全部 {0} 张图片", _items.Count));
+                }
+            }
+        }
+
+        private void RebuildVisibleList(bool autoJumpIfCurrentHidden, bool keepCurrentEditing)
+        {
+            int prevItemIdx = (_currentIndex >= 0 && _currentIndex < _items.Count) ? _currentIndex : _lastActiveItemIndex;
+
+            List<int> nextVisible = new List<int>(_items.Count);
+            for (int i = 0; i < _items.Count; i++)
+            {
+                if (!_hideAnnotated || !IsAnnotatedForFilter(_items[i]))
+                    nextVisible.Add(i);
+            }
+
+            _visibleIndices.Clear();
+            _visibleIndices.AddRange(nextVisible);
+
+            _suppressImageListSelect = true;
+            lstImages.BeginUpdate();
+            try
+            {
+                lstImages.Items.Clear();
+                for (int i = 0; i < _visibleIndices.Count; i++)
+                    lstImages.Items.Add(_items[_visibleIndices[i]]);
+            }
+            finally
+            {
+                lstImages.EndUpdate();
+                _suppressImageListSelect = false;
+            }
+
+            if (_items.Count == 0)
+            {
+                lblImagesEmpty.Text = "还没有导入待检图片\r\n\r\n· 点「选择待检图片」可单选或按 Ctrl/Shift 多选\r\n· 点「选择文件夹」可一次导入目录顶层全部图片";
+                lblImagesEmpty.Visible = true;
+                UpdateSummaryBar();
+                UpdateActionButtons();
+                return;
+            }
+
+            if (_visibleIndices.Count == 0)
+            {
+                ShowFilteredEmptyState();
+                UpdateSummaryBar();
+                UpdateActionButtons();
+                return;
+            }
+
+            lblImagesEmpty.Visible = false;
+            int curVis = (_currentIndex >= 0 && _currentIndex < _items.Count)
+                ? ItemIndexToVisibleIndex(_currentIndex)
+                : -1;
+
+            if (curVis >= 0)
+            {
+                SyncVisibleSelectionAndNav(curVis);
+                UpdateSummaryBar();
+                UpdateActionButtons();
+            }
+            else if (autoJumpIfCurrentHidden && !keepCurrentEditing)
+            {
+                int targetItemIdx = FindNearestVisibleItemIndex(prevItemIdx);
+                if (targetItemIdx >= 0)
+                    ShowImageAt(targetItemIdx, true);
+                UpdateSummaryBar();
+                UpdateActionButtons();
+            }
+            else
+            {
+                UpdateSummaryBar();
+            }
+        }
+
+        private void SyncVisibleSelectionAndNav(int visIdx)
+        {
+            if (visIdx < 0 || visIdx >= _visibleIndices.Count) return;
+            int itemIdx = _visibleIndices[visIdx];
+            DetectImageItem item = _items[itemIdx];
+
+            if (lstImages.SelectedIndex != visIdx)
+            {
+                _suppressImageListSelect = true;
+                try { lstImages.SelectedIndex = visIdx; }
+                finally { _suppressImageListSelect = false; }
+            }
+
+            if (_hideAnnotated && _visibleIndices.Count < _items.Count)
+            {
+                txtImagePath.Text = string.Format("[第 {0}/{1} 张 · 总第 {2}/{3}] {4}",
+                    visIdx + 1, _visibleIndices.Count, itemIdx + 1, _items.Count, item.FilePath);
+            }
+            else
+            {
+                txtImagePath.Text = _items.Count == 1
+                    ? item.FilePath
+                    : string.Format("[第 {0}/{1} 张] {2}", visIdx + 1, _visibleIndices.Count, item.FilePath);
+            }
+
+            lblPageIndex.Text = string.Format("第 {0} / {1} 张", visIdx + 1, _visibleIndices.Count);
+            btnPrev.Enabled = visIdx > 0;
+            btnNext.Enabled = visIdx < _visibleIndices.Count - 1;
+        }
+
+        private void ShowFilteredEmptyState()
+        {
+            if (_currentIndex >= 0 && _currentIndex < _items.Count)
+                _lastActiveItemIndex = _currentIndex;
+
+            _currentIndex = -1;
+            _loadedViewerPath = null;
+
+            viewer.CancelActiveEdit();
+            viewer.ClearImage();
+            viewer.RoiRect = null;
+            viewer.Markers.Clear();
+            viewer.AnnotBoxes.Clear();
+            viewer.SelectedBoxIndex = -1;
+            viewer.Invalidate();
+
+            lblImagesEmpty.Text = "全部图片都已标注，关闭过滤可查看\r\n\r\n· 取消勾选上方「隐藏已标注图片」可恢复显示全部图片\r\n· 也可直接点顶部「合并到训练集」将已核对图片并入训练集";
+            lblImagesEmpty.Visible = true;
+
+            txtImagePath.Text = string.Format("共 {0} 张图片均已标注（当前已过滤隐藏）", _items.Count);
+            lblPageIndex.Text = "0 / 0 张";
+            btnPrev.Enabled = false;
+            btnNext.Enabled = false;
+            lblCurrentFile.Text = "全部图片都已标注，关闭过滤可查看";
+            lblCurrentFile.ForeColor = Ui.Accent;
+
+            _suppressDetListSelect = true;
+            try { lstDetections.Items.Clear(); }
+            finally { _suppressDetListSelect = false; }
+
+            lblListTitle.Text = "当前图缺陷明细（点击定位）";
+            lblListEmpty.Text = "全部图片都已标注，关闭「隐藏已标注图片」即可查看或修改。";
+            lblListEmpty.Visible = true;
+
+            UpdateAnnotControls();
+            UpdateAnnotHint();
+        }
+
+        /// <summary>供合并到训练集等外部动作完成后实时刷新过滤清单与计数</summary>
+        internal void RefreshFilterAfterExternalChange()
+        {
+            if (_items.Count == 0) return;
+            if (_hideAnnotated)
+            {
+                RebuildVisibleList(true, false);
+            }
+            else
+            {
+                lstImages.Invalidate();
+                UpdateSummaryBar();
+                UpdateActionButtons();
+            }
+        }
+
         private void ImportImages(IEnumerable<string> rawPaths, bool fromFolder)
         {
             if (rawPaths == null) return;
@@ -1377,53 +1629,48 @@ namespace yolotest
 
             _batchGeneration++;
             _items.Clear();
+            _visibleIndices.Clear();
             _currentIndex = -1;
+            _lastActiveItemIndex = 0;
             _loadedViewerPath = null;
 
             EnsureLabelSaveDirReady(clean[0]);
 
-            _suppressImageListSelect = true;
-            lstImages.BeginUpdate();
-            try
+            for (int i = 0; i < clean.Count; i++)
             {
-                lstImages.Items.Clear();
-                for (int i = 0; i < clean.Count; i++)
+                DetectImageItem item = new DetectImageItem
                 {
-                    DetectImageItem item = new DetectImageItem
-                    {
-                        FilePath = clean[i],
-                        FileName = Path.GetFileName(clean[i]),
-                        Status = DetectItemStatus.Pending,
-                    };
-                    _items.Add(item);
-                    lstImages.Items.Add(item);
-                }
-            }
-            finally
-            {
-                lstImages.EndUpdate();
-                _suppressImageListSelect = false;
+                    FilePath = clean[i],
+                    FileName = Path.GetFileName(clean[i]),
+                    Status = DetectItemStatus.Pending,
+                };
+                _items.Add(item);
             }
 
             ReloadClassNames();
             int preloaded = RescanLabelDirForItems();
             ReloadClassNames();
 
-            lblImagesEmpty.Visible = false;
-            ShowImageAt(0, true);
-            UpdateSummaryBar();
-            UpdateActionButtons();
+            RebuildVisibleList(true, false);
+
+            if (_hideAnnotated && _visibleIndices.Count == 0)
+            {
+                SetStatus(string.Format("✓ 已导入 {0} 张图片（保存目录均有已有标注 .txt，当前已隐藏；关闭「隐藏已标注图片」可查看）", _items.Count));
+                return;
+            }
 
             string preloadNote = preloaded > 0
-                ? string.Format("（其中 {0} 张在保存目录已有标注 .txt，已载入且不会被检测覆盖）", preloaded)
+                ? string.Format("（其中 {0} 张在保存目录已有标注 .txt，已载入且不会被检测覆盖{1}）",
+                    preloaded,
+                    _hideAnnotated ? string.Format("；已隐藏已标注，当前显示 {0}/{1} 张", _visibleIndices.Count, _items.Count) : "")
                 : "";
 
             if (_items.Count == 1)
                 SetStatus("✓ 已载入 1 张图片：滚轮缩放 / 右键平移 / 左键画框改标注。点「开始检测缺陷」或直接标注保存" + preloadNote);
             else if (fromFolder)
-                SetStatus(string.Format("✓ 已从文件夹导入 {0} 张图片（顶层自然排序），当前第 1/{0} 张。点「开始检测缺陷」将逐张出结果{1}", _items.Count, preloadNote));
+                SetStatus(string.Format("✓ 已从文件夹导入 {0} 张图片（顶层自然排序）。点「开始检测缺陷」将逐张出结果{1}", _items.Count, preloadNote));
             else
-                SetStatus(string.Format("✓ 已导入 {0} 张图片，当前第 1/{0} 张。点「开始检测缺陷」将逐张出结果，检测中可随时切图看与改框{1}", _items.Count, preloadNote));
+                SetStatus(string.Format("✓ 已导入 {0} 张图片。点「开始检测缺陷」将逐张出结果，检测中可随时切图看与改框{1}", _items.Count, preloadNote));
         }
 
         private void btnPrev_Click(object sender, EventArgs e)
@@ -1439,26 +1686,33 @@ namespace yolotest
         private void lstImages_SelectedIndexChanged(object sender, EventArgs e)
         {
             if (_suppressImageListSelect) return;
-            int idx = lstImages.SelectedIndex;
-            if (idx < 0 || idx >= _items.Count || idx == _currentIndex) return;
-            ShowImageAt(idx, true);
+            int itemIdx = VisibleIndexToItemIndex(lstImages.SelectedIndex);
+            if (itemIdx < 0 || itemIdx >= _items.Count || itemIdx == _currentIndex) return;
+            ShowImageAt(itemIdx, true);
         }
 
         private void NavigateRelative(int delta)
         {
-            if (_items.Count == 0) return;
-            int next = _currentIndex + delta;
-            if (next < 0)
+            if (_visibleIndices.Count == 0) return;
+            int curVis = ItemIndexToVisibleIndex(_currentIndex);
+            if (curVis < 0)
             {
-                if (!_detecting) SetStatus("已经是第一张图片了");
+                int fallback = FindNearestVisibleItemIndex(_lastActiveItemIndex);
+                if (fallback >= 0) ShowImageAt(fallback, true);
                 return;
             }
-            if (next >= _items.Count)
+            int nextVis = curVis + delta;
+            if (nextVis < 0)
             {
-                if (!_detecting) SetStatus("已经是最后一张图片了");
+                if (!_detecting) SetStatus(_hideAnnotated ? "已经是第一张未标注图片了" : "已经是第一张图片了");
                 return;
             }
-            ShowImageAt(next, true);
+            if (nextVis >= _visibleIndices.Count)
+            {
+                if (!_detecting) SetStatus(_hideAnnotated ? "已经是最后一张未标注图片了" : "已经是最后一张图片了");
+                return;
+            }
+            ShowImageAt(_visibleIndices[nextVis], true);
         }
 
         private bool IsTextInputFocused()
@@ -1480,7 +1734,7 @@ namespace yolotest
         {
             if (Visible && Enabled && !IsTextInputFocused())
             {
-                if (_items.Count > 1 && (keyData == Keys.Left || keyData == Keys.Right))
+                if (_visibleIndices.Count > 1 && (keyData == Keys.Left || keyData == Keys.Right))
                 {
                     NavigateRelative(keyData == Keys.Left ? -1 : 1);
                     return true;
@@ -1512,22 +1766,27 @@ namespace yolotest
             }
 
             _currentIndex = idx;
+            _lastActiveItemIndex = idx;
             DetectImageItem item = _items[idx];
 
-            if (lstImages.SelectedIndex != idx)
+            // 若刚切走时自动保存了上一张，开启过滤模式下立即将上一张从可见清单移除并对齐当前行号
+            if (switchingImage && _hideAnnotated)
+                RebuildVisibleList(false, false);
+
+            int visIdx = ItemIndexToVisibleIndex(idx);
+            if (visIdx >= 0)
             {
-                _suppressImageListSelect = true;
-                try { lstImages.SelectedIndex = idx; }
-                finally { _suppressImageListSelect = false; }
+                SyncVisibleSelectionAndNav(visIdx);
             }
-
-            txtImagePath.Text = _items.Count == 1
-                ? item.FilePath
-                : string.Format("[第 {0}/{1} 张] {2}", idx + 1, _items.Count, item.FilePath);
-
-            lblPageIndex.Text = string.Format("第 {0} / {1} 张", idx + 1, _items.Count);
-            btnPrev.Enabled = idx > 0;
-            btnNext.Enabled = idx < _items.Count - 1;
+            else
+            {
+                txtImagePath.Text = _items.Count == 1
+                    ? item.FilePath
+                    : string.Format("[第 {0}/{1} 张] {2}", idx + 1, _items.Count, item.FilePath);
+                lblPageIndex.Text = string.Format("第 {0} / {1} 张", idx + 1, _items.Count);
+                btnPrev.Enabled = idx > 0;
+                btnNext.Enabled = idx < _items.Count - 1;
+            }
 
             if (reloadImage && !string.Equals(_loadedViewerPath, item.FilePath, StringComparison.OrdinalIgnoreCase))
             {
@@ -1595,6 +1854,7 @@ namespace yolotest
             RefreshCurrentDefectList(item, viewer.SelectedBoxIndex);
             UpdateAnnotControls();
             UpdateAnnotHint();
+            UpdateActionButtons();
 
             if (item.Status == DetectItemStatus.Failed && !item.IsAnnotationProtected && !_detecting && !string.IsNullOrEmpty(item.ErrorMessage))
                 SetStatus("当前图检测失败（" + item.FileName + "）：" + item.ErrorMessage, true);
@@ -1734,7 +1994,9 @@ namespace yolotest
             item.AnnotationsModified = true;
             item.ErrorMessage = null;
 
-            SaveItemAnnotations(item, _currentIndex, true);
+            bool saved = SaveItemAnnotations(item, _currentIndex, true);
+            if (saved && _hideAnnotated)
+                RebuildVisibleList(true, false);
         }
 
         private void btnSaveAnnot_Click(object sender, EventArgs e)
@@ -1742,7 +2004,9 @@ namespace yolotest
             DetectImageItem item = CurrentItem;
             if (item == null) return;
             viewer.CancelActiveEdit();
-            SaveItemAnnotations(item, _currentIndex, true);
+            bool saved = SaveItemAnnotations(item, _currentIndex, true);
+            if (saved && _hideAnnotated)
+                RebuildVisibleList(true, false);
         }
 
         private void btnToggleMode_Click(object sender, EventArgs e)
@@ -1872,6 +2136,12 @@ namespace yolotest
             DetectImageItem item = CurrentItem;
             if (item == null)
             {
+                if (_items.Count > 0 && _hideAnnotated && _visibleIndices.Count == 0)
+                {
+                    lblAnnotHint.Text = "全部图片都已标注，关闭右侧「隐藏已标注图片」可查看；或点顶栏「合并到训练集」";
+                    lblAnnotHint.ForeColor = Ui.Accent;
+                    return;
+                }
                 lblAnnotHint.Text = "空白处左键拖=画框 · 框内拖=移动 · 四角=缩放 · Delete=删框 · 右键拖=平移 · 滚轮=缩放 · 切图自动保存";
                 lblAnnotHint.ForeColor = Ui.Muted;
                 return;
@@ -2051,11 +2321,12 @@ namespace yolotest
 
         private void RefreshImageListItem(int idx)
         {
-            if (idx < 0 || idx >= _items.Count) return;
+            int visIdx = ItemIndexToVisibleIndex(idx);
+            if (visIdx < 0 || visIdx >= lstImages.Items.Count) return;
             try
             {
                 if (lstImages.IsHandleCreated)
-                    lstImages.Invalidate(lstImages.GetItemRectangle(idx));
+                    lstImages.Invalidate(lstImages.GetItemRectangle(visIdx));
                 else
                     lstImages.Invalidate();
             }
@@ -2106,9 +2377,21 @@ namespace yolotest
                 }
             }
 
-            lblImagesTitle.Text = string.Format("图片结果清单（共 {0} 张）", total);
-            string summary = string.Format("完成 {0}/{1} · 框 {2} · 正常 {3} · 已标 {4}",
-                completed, total, defects, normal, labeled);
+            string summary;
+            if (_hideAnnotated)
+            {
+                int shown = _visibleIndices.Count;
+                int hidden = Math.Max(0, total - shown);
+                lblImagesTitle.Text = string.Format("图片清单（显示 {0} / 共 {1} 张）", shown, total);
+                summary = string.Format("已隐藏已标注 {0} 张 · 完成 {1}/{2} · 框 {3} · 正常 {4}",
+                    hidden, completed, total, defects, normal);
+            }
+            else
+            {
+                lblImagesTitle.Text = string.Format("图片结果清单（共 {0} 张）", total);
+                summary = string.Format("完成 {0}/{1} · 框 {2} · 正常 {3} · 已标 {4}",
+                    completed, total, defects, normal, labeled);
+            }
             if (dirty > 0) summary += string.Format(" · 待存 {0}", dirty);
             if (failed > 0) summary += string.Format(" · 失败 {0}", failed);
             if (!_detecting && stopped > 0) summary += string.Format(" · 已停 {0}", stopped);
@@ -2316,7 +2599,7 @@ namespace yolotest
             if (targets.Count == 0)
             {
                 SetStatus(protectedSkipped > 0
-                    ? string.Format("其余 {0} 张均已有人工标注或已修改，已受保护跳过，不会被检测覆盖", protectedSkipped)
+                    ? string.Format("全部 {0} 张均已有人工标注或已修改，已受保护跳过，不会被检测覆盖", protectedSkipped)
                     : "所有图片都已检测完成，如需重测请点「重新检测全部」");
                 UpdateActionButtons();
                 return;
@@ -2376,8 +2659,7 @@ namespace yolotest
                 {
                     if (singleMode)
                     {
-                        SetStatus(string.Format("正在重检当前图（第 {0}/{1} 张：{2}），其余图片保持不变…",
-                            idx + 1, total, item.FileName));
+                        SetStatus(string.Format("正在重检当前图（{0}），其余图片保持不变…", item.FileName));
                     }
                     else
                     {
@@ -2663,7 +2945,7 @@ namespace yolotest
                 return;
             }
 
-            // 汇总最终状态栏反馈
+            // 汇总最终状态栏反馈（按全部图片统计，过滤开启时补充显示数与总数）
             int doneCount = 0, normalCount = 0, totalDefects = 0, failedCount = 0, stoppedCount = 0;
             for (int i = 0; i < _items.Count; i++)
             {
@@ -2680,12 +2962,16 @@ namespace yolotest
             }
 
             string skipNote = protectedSkipped > 0 ? string.Format(" · 已跳过保护图 {0} 张", protectedSkipped) : "";
+            string filterNote = (_hideAnnotated && _visibleIndices.Count < total)
+                ? string.Format("（当前过滤显示 {0}/{1} 张，已隐藏已标注 {2} 张）",
+                    _visibleIndices.Count, total, total - _visibleIndices.Count)
+                : "";
 
             if (stoppedByUser)
             {
                 SetStatus(string.Format(
-                    "检测已停止：完成 {0}/{1}（共 {2} 处框，{3} 张正常，失败 {4} 张，剩余 {5} 张可点「补检未完成」{6}）",
-                    doneCount, total, totalDefects, normalCount, failedCount, stoppedCount + failedCount, skipNote));
+                    "检测已停止：完成 {0}/{1}（共 {2} 处框，{3} 张正常，失败 {4} 张，剩余 {5} 张可点「补检未完成」{6}）{7}",
+                    doneCount, total, totalDefects, normalCount, failedCount, stoppedCount + failedCount, skipNote, filterNote));
                 return;
             }
 
@@ -2711,14 +2997,14 @@ namespace yolotest
                 if (failedCount > 0)
                 {
                     SetStatus(string.Format(
-                        "批量检测完成：完成 {0}/{1} 张 · 共 {2} 处框 · {3} 张正常 · 失败 {4} 张{5}{6}",
-                        doneCount, total, totalDefects, normalCount, failedCount, skipNote, costNote), true);
+                        "批量检测完成：完成 {0}/{1} 张 · 共 {2} 处框 · {3} 张正常 · 失败 {4} 张{5}{6}{7}",
+                        doneCount, total, totalDefects, normalCount, failedCount, skipNote, costNote, filterNote), true);
                 }
                 else
                 {
                     SetStatus(string.Format(
-                        "批量检测全部完成：共 {0} 张 · 共 {1} 处框 · {2} 张正常{3}{4}。可直接边看边改框，切图自动保存",
-                        total, totalDefects, normalCount, skipNote, costNote));
+                        "批量检测全部完成：共 {0} 张 · 共 {1} 处框 · {2} 张正常{3}{4}。可直接边看边改框，切图自动保存{5}",
+                        total, totalDefects, normalCount, skipNote, costNote, filterNote));
                 }
             }
         }
@@ -2846,8 +3132,10 @@ namespace yolotest
 
         private void lstImages_DrawItem(object sender, DrawItemEventArgs e)
         {
-            if (e.Index < 0 || e.Index >= _items.Count) return;
-            DetectImageItem item = _items[e.Index];
+            if (e.Index < 0 || e.Index >= lstImages.Items.Count) return;
+            int itemIdx = VisibleIndexToItemIndex(e.Index);
+            if (itemIdx < 0 || itemIdx >= _items.Count) return;
+            DetectImageItem item = _items[itemIdx];
             bool sel = (e.State & DrawItemState.Selected) == DrawItemState.Selected;
             Color back = sel ? Ui.AccentSoft : ((e.Index % 2 == 1) ? Ui.RowAlt : Ui.Card);
             using (var b = new SolidBrush(back))

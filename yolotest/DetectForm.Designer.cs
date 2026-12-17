@@ -59,6 +59,7 @@ namespace yolotest
             this.lblAnnotHint = new System.Windows.Forms.Label();
             this.cardList = new yolotest.UiCard();
             this.lblImagesTitle = new System.Windows.Forms.Label();
+            this.chkHideAnnotated = new System.Windows.Forms.CheckBox();
             this.lblBatchSummary = new System.Windows.Forms.Label();
             this.pbBatch = new yolotest.UiProgressBar();
             this.lstImages = new System.Windows.Forms.ListBox();
@@ -509,6 +510,7 @@ namespace yolotest
             this.cardList.Anchor = ((System.Windows.Forms.AnchorStyles)(((System.Windows.Forms.AnchorStyles.Top | System.Windows.Forms.AnchorStyles.Bottom)
             | System.Windows.Forms.AnchorStyles.Right)));
             this.cardList.Controls.Add(this.lblImagesTitle);
+            this.cardList.Controls.Add(this.chkHideAnnotated);
             this.cardList.Controls.Add(this.lblBatchSummary);
             this.cardList.Controls.Add(this.pbBatch);
             this.cardList.Controls.Add(this.lblImagesEmpty);
@@ -524,13 +526,29 @@ namespace yolotest
             //
             // lblImagesTitle
             //
-            this.lblImagesTitle.AutoSize = true;
+            this.lblImagesTitle.AutoEllipsis = true;
+            this.lblImagesTitle.AutoSize = false;
             this.lblImagesTitle.BackColor = System.Drawing.Color.Transparent;
             this.lblImagesTitle.Font = yolotest.Ui.Font(10F, System.Drawing.FontStyle.Bold);
             this.lblImagesTitle.ForeColor = yolotest.Ui.Text;
-            this.lblImagesTitle.Location = new System.Drawing.Point(16, 12);
+            this.lblImagesTitle.Location = new System.Drawing.Point(16, 11);
             this.lblImagesTitle.Name = "lblImagesTitle";
+            this.lblImagesTitle.Size = new System.Drawing.Size(304, 20);
             this.lblImagesTitle.Text = "图片结果清单（0 张）";
+            //
+            // chkHideAnnotated
+            //
+            this.chkHideAnnotated.AutoSize = true;
+            this.chkHideAnnotated.BackColor = System.Drawing.Color.Transparent;
+            this.chkHideAnnotated.Cursor = System.Windows.Forms.Cursors.Hand;
+            this.chkHideAnnotated.Font = yolotest.Ui.Font(8.5F);
+            this.chkHideAnnotated.ForeColor = yolotest.Ui.TextSecondary;
+            this.chkHideAnnotated.Location = new System.Drawing.Point(16, 33);
+            this.chkHideAnnotated.Name = "chkHideAnnotated";
+            this.chkHideAnnotated.Size = new System.Drawing.Size(118, 20);
+            this.chkHideAnnotated.TabIndex = 2;
+            this.chkHideAnnotated.Text = "隐藏已标注图片";
+            this.chkHideAnnotated.CheckedChanged += new System.EventHandler(this.chkHideAnnotated_CheckedChanged);
             //
             // lblBatchSummary
             //
@@ -539,14 +557,14 @@ namespace yolotest
             this.lblBatchSummary.BackColor = System.Drawing.Color.Transparent;
             this.lblBatchSummary.Font = yolotest.Ui.Font(8F);
             this.lblBatchSummary.ForeColor = yolotest.Ui.Muted;
-            this.lblBatchSummary.Location = new System.Drawing.Point(16, 36);
+            this.lblBatchSummary.Location = new System.Drawing.Point(16, 56);
             this.lblBatchSummary.Name = "lblBatchSummary";
             this.lblBatchSummary.Size = new System.Drawing.Size(304, 18);
             this.lblBatchSummary.Text = "支持多选图片或选择文件夹导入";
             //
             // pbBatch
             //
-            this.pbBatch.Location = new System.Drawing.Point(16, 58);
+            this.pbBatch.Location = new System.Drawing.Point(16, 77);
             this.pbBatch.Maximum = 100;
             this.pbBatch.Minimum = 0;
             this.pbBatch.Name = "pbBatch";
@@ -563,9 +581,9 @@ namespace yolotest
             this.lstImages.FormattingEnabled = true;
             this.lstImages.IntegralHeight = false;
             this.lstImages.ItemHeight = 36;
-            this.lstImages.Location = new System.Drawing.Point(12, 70);
+            this.lstImages.Location = new System.Drawing.Point(12, 89);
             this.lstImages.Name = "lstImages";
-            this.lstImages.Size = new System.Drawing.Size(312, 186);
+            this.lstImages.Size = new System.Drawing.Size(312, 167);
             this.lstImages.TabIndex = 0;
             this.lstImages.DrawItem += new System.Windows.Forms.DrawItemEventHandler(this.lstImages_DrawItem);
             this.lstImages.SelectedIndexChanged += new System.EventHandler(this.lstImages_SelectedIndexChanged);
@@ -575,9 +593,9 @@ namespace yolotest
             this.lblImagesEmpty.BackColor = yolotest.Ui.Card;
             this.lblImagesEmpty.Font = yolotest.Ui.Font(8.5F);
             this.lblImagesEmpty.ForeColor = yolotest.Ui.Muted;
-            this.lblImagesEmpty.Location = new System.Drawing.Point(16, 72);
+            this.lblImagesEmpty.Location = new System.Drawing.Point(16, 91);
             this.lblImagesEmpty.Name = "lblImagesEmpty";
-            this.lblImagesEmpty.Size = new System.Drawing.Size(304, 182);
+            this.lblImagesEmpty.Size = new System.Drawing.Size(304, 163);
             this.lblImagesEmpty.Text = "还没有导入待检图片\r\n\r\n· 点「选择待检图片」可单选或按 Ctrl/Shift 多选\r\n· 点「选择文件夹」可一次导入目录顶层全部图片";
             this.lblImagesEmpty.TextAlign = System.Drawing.ContentAlignment.MiddleLeft;
             //
@@ -695,6 +713,7 @@ namespace yolotest
         private System.Windows.Forms.Label lblAnnotHint;
         private yolotest.UiCard cardList;
         private System.Windows.Forms.Label lblImagesTitle;
+        private System.Windows.Forms.CheckBox chkHideAnnotated;
         private System.Windows.Forms.Label lblBatchSummary;
         private yolotest.UiProgressBar pbBatch;
         private System.Windows.Forms.ListBox lstImages;

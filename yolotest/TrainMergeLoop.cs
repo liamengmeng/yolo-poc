@@ -261,6 +261,7 @@ namespace yolotest
             TrackMergeCurrentState();
 
             HashSet<DetectImageItem> saveFailedItems = new HashSet<DetectImageItem>();
+            bool anyAutoSaved = false;
             for (int i = 0; i < _items.Count; i++)
             {
                 DetectImageItem it = _items[i];
@@ -270,8 +271,12 @@ namespace yolotest
                     AutoSaveIfModified(it, i);
                     if (it.AnnotationsModified)
                         saveFailedItems.Add(it);
+                    else
+                        anyAutoSaved = true;
                 }
             }
+            if (anyAutoSaved)
+                RefreshFilterAfterExternalChange();
 
             if (saveFailedItems.Count > 0)
             {
@@ -355,8 +360,9 @@ namespace yolotest
             TrainMergeEngine.SaveRememberedDirs(finalPlan.TrainImagesDir, finalPlan.TrainLabelsDir);
             TrainMergeResult result = TrainMergeEngine.Execute(finalPlan);
 
-            // 6. 写入训练页会读取的 settings.json
+            // 6. 写入训练页会读取的 settings.json 并实时刷新过滤列表
             TrainerForm.SaveDatasetDirsToSettings(finalPlan.TrainImagesDir, finalPlan.TrainLabelsDir);
+            RefreshFilterAfterExternalChange();
 
             SetStatus(string.Format(
                 "合并完成：新增图 {0} · 新增标 {1} · 更新标 {2} · 登记人工 {3} · 跳过未核对 {4} · 已在训练集跳过 {5} · 改名 {6}",
@@ -951,6 +957,7 @@ namespace yolotest
 
             return plan;
         }
+
 
         private static string BuildItemSummary(
             bool copyImg, bool writeLbl, bool updateLbl, bool renamed, bool isEmpty, bool regManual,
