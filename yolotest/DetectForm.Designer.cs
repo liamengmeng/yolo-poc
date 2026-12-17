@@ -38,6 +38,7 @@ namespace yolotest
             this.btnSetRoi = new yolotest.UiButton();
             this.btnClearRoi = new yolotest.UiButton();
             this.lblDetectStatus = new System.Windows.Forms.Label();
+            this.btnRedetectCurrent = new yolotest.UiButton();
             this.btnRedetectAll = new yolotest.UiButton();
             this.btnStop = new yolotest.UiButton();
             this.btnDetect = new yolotest.UiButton();
@@ -115,6 +116,7 @@ namespace yolotest
             this.cardTop.Controls.Add(this.btnSetRoi);
             this.cardTop.Controls.Add(this.btnClearRoi);
             this.cardTop.Controls.Add(this.lblDetectStatus);
+            this.cardTop.Controls.Add(this.btnRedetectCurrent);
             this.cardTop.Controls.Add(this.btnRedetectAll);
             this.cardTop.Controls.Add(this.btnStop);
             this.cardTop.Controls.Add(this.btnDetect);
@@ -269,9 +271,21 @@ namespace yolotest
             this.lblDetectStatus.ForeColor = yolotest.Ui.Muted;
             this.lblDetectStatus.Location = new System.Drawing.Point(20, 124);
             this.lblDetectStatus.Name = "lblDetectStatus";
-            this.lblDetectStatus.Size = new System.Drawing.Size(612, 36);
+            this.lblDetectStatus.Size = new System.Drawing.Size(506, 36);
             this.lblDetectStatus.Text = "下一步：点「选择待检图片」（可多选）或「选择文件夹」导入图片，确认模型权重后点「开始检测缺陷」";
             this.lblDetectStatus.TextAlign = System.Drawing.ContentAlignment.MiddleLeft;
+            //
+            // btnRedetectCurrent
+            //
+            this.btnRedetectCurrent.Anchor = ((System.Windows.Forms.AnchorStyles)((System.Windows.Forms.AnchorStyles.Top | System.Windows.Forms.AnchorStyles.Right)));
+            this.btnRedetectCurrent.Enabled = false;
+            this.btnRedetectCurrent.Kind = yolotest.UiButtonKind.Secondary;
+            this.btnRedetectCurrent.Location = new System.Drawing.Point(538, 124);
+            this.btnRedetectCurrent.Name = "btnRedetectCurrent";
+            this.btnRedetectCurrent.Size = new System.Drawing.Size(98, 36);
+            this.btnRedetectCurrent.TabIndex = 13;
+            this.btnRedetectCurrent.Text = "重检当前图";
+            this.btnRedetectCurrent.Click += new System.EventHandler(this.btnRedetectCurrent_Click);
             //
             // btnRedetectAll
             //
@@ -660,6 +674,7 @@ namespace yolotest
         private yolotest.UiButton btnSetRoi;
         private yolotest.UiButton btnClearRoi;
         private System.Windows.Forms.Label lblDetectStatus;
+        private yolotest.UiButton btnRedetectCurrent;
         private yolotest.UiButton btnRedetectAll;
         private yolotest.UiButton btnStop;
         private yolotest.UiButton btnDetect;
