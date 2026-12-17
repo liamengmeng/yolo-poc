@@ -219,6 +219,19 @@ namespace yolotest
             RefreshEnvFooter();
         }
 
+        /// <summary>切换到「3. 训练模型」页并自动填入训练图片与标注目录。</summary>
+        public void NavigateToTrainer(string imagesDir, string labelsDir)
+        {
+            TrainerForm.SaveDatasetDirsToSettings(imagesDir, labelsDir);
+            bool existed = _pages[1] != null && !_pages[1].IsDisposed;
+            ShowPage(1);
+            TrainerForm trainer = _pages[1] as TrainerForm;
+            if (trainer != null && !trainer.IsDisposed)
+            {
+                trainer.ApplyDatasetDirs(imagesDir, labelsDir, existed);
+            }
+        }
+
         private void OnMainClosing(object sender, FormClosingEventArgs e)
         {
             // 先关训练页：若正在训练会弹确认，用户取消则整个窗口都不关

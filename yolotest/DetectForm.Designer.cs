@@ -31,6 +31,7 @@ namespace yolotest
             this.lblLabelDir = new System.Windows.Forms.Label();
             this.txtLabelDir = new yolotest.UiTextBox();
             this.btnPickLabelDir = new yolotest.UiButton();
+            this.btnMergeToTrain = new yolotest.UiButton();
             this.lblModel = new System.Windows.Forms.Label();
             this.cboModel = new System.Windows.Forms.ComboBox();
             this.btnPickModel = new yolotest.UiButton();
@@ -107,6 +108,7 @@ namespace yolotest
             this.cardTop.Controls.Add(this.lblLabelDir);
             this.cardTop.Controls.Add(this.txtLabelDir);
             this.cardTop.Controls.Add(this.btnPickLabelDir);
+            this.cardTop.Controls.Add(this.btnMergeToTrain);
             this.cardTop.Controls.Add(this.lblModel);
             this.cardTop.Controls.Add(this.cboModel);
             this.cardTop.Controls.Add(this.btnPickModel);
@@ -174,19 +176,31 @@ namespace yolotest
             this.txtLabelDir.Location = new System.Drawing.Point(84, 50);
             this.txtLabelDir.Name = "txtLabelDir";
             this.txtLabelDir.ReadOnly = true;
-            this.txtLabelDir.Size = new System.Drawing.Size(776, 30);
+            this.txtLabelDir.Size = new System.Drawing.Size(652, 30);
             this.txtLabelDir.TabIndex = 3;
             //
             // btnPickLabelDir
             //
             this.btnPickLabelDir.Anchor = ((System.Windows.Forms.AnchorStyles)((System.Windows.Forms.AnchorStyles.Top | System.Windows.Forms.AnchorStyles.Right)));
             this.btnPickLabelDir.Kind = yolotest.UiButtonKind.Secondary;
-            this.btnPickLabelDir.Location = new System.Drawing.Point(868, 50);
+            this.btnPickLabelDir.Location = new System.Drawing.Point(744, 50);
             this.btnPickLabelDir.Name = "btnPickLabelDir";
             this.btnPickLabelDir.Size = new System.Drawing.Size(116, 30);
             this.btnPickLabelDir.TabIndex = 4;
             this.btnPickLabelDir.Text = "选择保存目录";
             this.btnPickLabelDir.Click += new System.EventHandler(this.btnPickLabelDir_Click);
+            //
+            // btnMergeToTrain
+            //
+            this.btnMergeToTrain.Anchor = ((System.Windows.Forms.AnchorStyles)((System.Windows.Forms.AnchorStyles.Top | System.Windows.Forms.AnchorStyles.Right)));
+            this.btnMergeToTrain.Enabled = false;
+            this.btnMergeToTrain.Kind = yolotest.UiButtonKind.Secondary;
+            this.btnMergeToTrain.Location = new System.Drawing.Point(868, 50);
+            this.btnMergeToTrain.Name = "btnMergeToTrain";
+            this.btnMergeToTrain.Size = new System.Drawing.Size(116, 30);
+            this.btnMergeToTrain.TabIndex = 12;
+            this.btnMergeToTrain.Text = "合并到训练集";
+            this.btnMergeToTrain.Click += new System.EventHandler(this.btnMergeToTrain_Click);
             //
             // lblModel
             //
@@ -614,6 +628,7 @@ namespace yolotest
             this.Font = yolotest.Ui.Font(9F);
             this.Name = "DetectForm";
             this.Text = "缺陷检测";
+            this.Load += new System.EventHandler(this.DetectForm_MergeLoad);
             this.cardTop.ResumeLayout(false);
             this.cardTop.PerformLayout();
             this.cardView.ResumeLayout(false);
@@ -638,6 +653,7 @@ namespace yolotest
         private System.Windows.Forms.Label lblLabelDir;
         private yolotest.UiTextBox txtLabelDir;
         private yolotest.UiButton btnPickLabelDir;
+        private yolotest.UiButton btnMergeToTrain;
         private System.Windows.Forms.Label lblModel;
         private System.Windows.Forms.ComboBox cboModel;
         private yolotest.UiButton btnPickModel;
