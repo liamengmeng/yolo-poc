@@ -72,10 +72,19 @@ namespace yolotest
         public void LoadFile(string path)
         {
             ClearImage();
-            _stream = new System.IO.FileStream(path, System.IO.FileMode.Open,
-                System.IO.FileAccess.Read, System.IO.FileShare.ReadWrite);
-            _image = Image.FromStream(_stream);
-            Fit();
+            FileStream fs = null;
+            try
+            {
+                fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                _image = Image.FromStream(fs);
+                _stream = fs;
+                fs = null;
+                Fit();
+            }
+            finally
+            {
+                if (fs != null) fs.Dispose();
+            }
         }
 
         public void ClearImage()
@@ -124,7 +133,7 @@ namespace yolotest
                 using (Brush b = new SolidBrush(Ui.Muted))
                 using (StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
                     e.Graphics.DrawString(
-                        "暂无待检图片\n\n请点击上方「选择待检图片」打开一张图片\n加载后支持：滚轮缩放 · 左键拖动平移 · 双击恢复全图",
+                        "暂无待检图片\n\n请点击上方「选择待检图片」（可多选）或「选择文件夹」导入图片\n加载后支持：滚轮缩放 · 左键拖动平移 · 双击恢复全图 · 左右方向键切图",
                         f, b, ClientRectangle, sf);
                 return;
             }
