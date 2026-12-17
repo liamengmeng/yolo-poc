@@ -45,3 +45,6 @@ yolotest/bin/Debug/*
 # 系统
 .DS_Store
 Thumbs.db
+
+# 服务端运行时数据（用户/令牌/检测结果）
+server/data/
