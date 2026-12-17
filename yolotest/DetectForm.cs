@@ -2173,9 +2173,12 @@ namespace yolotest
             }
             else
             {
-                btnDetect.Text = "全部已检完";
-                btnDetect.Enabled = false;
-                btnRedetectAll.Enabled = _items.Any(x => !x.IsAnnotationProtected);
+                // 全部检完后主按钮不禁用：换了模型/ROI 后可直接点它重新检测
+                // （已人工标注或已编辑的图片仍受保护跳过，不会被覆盖）。
+                bool anyRedetectable = _items.Any(x => !x.IsAnnotationProtected);
+                btnDetect.Text = "重新检测";
+                btnDetect.Enabled = anyRedetectable;
+                btnRedetectAll.Enabled = anyRedetectable;
             }
         }
 
@@ -2183,7 +2186,10 @@ namespace yolotest
 
         private void btnDetect_Click(object sender, EventArgs e)
         {
-            StartBatchDetect(false);
+            // 有待检图时只补检未完成的；全部检完时主按钮即「重新检测」，
+            // 重检全部未受标注保护的图片（换模型/ROI 后常用）。
+            bool anyNeedsDetect = _items.Any(x => x.NeedsDetect);
+            StartBatchDetect(!anyNeedsDetect && _items.Count > 0);
         }
 
         private void btnRedetectAll_Click(object sender, EventArgs e)
