@@ -58,25 +58,34 @@ namespace yolotest
             _clsNames = ClassNames.Load(_lblDir);
             if (_clsNames.Count == 0) _clsNames = ClassNames.Load(_outDir);
 
-            // 训练用的合并目录 = 输出目录的同级「标注-训练」；核对保存时同步过去，改完直接能重训
+            // 训练用的合并目录 = 输出目录的同级「标注-训练」；核对保存时同步过去，改完直接能重训。
+            // 增量模式下标注目录本身就是「标注-训练」（可能和输出目录不在同一父目录），直接认它。
             try
             {
                 string outFull = Path.GetFullPath(outDir).TrimEnd('\\', '/');
-                string parent = Path.GetDirectoryName(outFull);
-                if (!string.IsNullOrEmpty(parent))
+                if (!string.IsNullOrEmpty(lblDir) && Directory.Exists(lblDir) &&
+                    (string.Equals(Path.GetFileName(Path.GetFullPath(lblDir).TrimEnd('\\', '/')), "标注-训练", StringComparison.OrdinalIgnoreCase) ||
+                     File.Exists(Path.Combine(lblDir, "_人工标注.txt"))))
+                    _mergeDir = lblDir;
+                if (string.IsNullOrEmpty(_mergeDir))
                 {
-                    string md = Path.Combine(parent, "标注-训练");
-                    if (Directory.Exists(md) && !string.Equals(Path.GetFullPath(md), outFull, StringComparison.OrdinalIgnoreCase))
+                    string parent = Path.GetDirectoryName(outFull);
+                    if (!string.IsNullOrEmpty(parent))
                     {
-                        _mergeDir = md;
-                        string manFile = Path.Combine(md, "_人工标注.txt");
-                        if (File.Exists(manFile))
-                            foreach (string ln in File.ReadAllLines(manFile, Encoding.UTF8))
-                            {
-                                string s = ln.Trim();
-                                if (s.Length > 0) _manualSet.Add(s);
-                            }
+                        string md = Path.Combine(parent, "标注-训练");
+                        if (Directory.Exists(md) && !string.Equals(Path.GetFullPath(md), outFull, StringComparison.OrdinalIgnoreCase))
+                            _mergeDir = md;
                     }
+                }
+                if (!string.IsNullOrEmpty(_mergeDir))
+                {
+                    string manFile = Path.Combine(_mergeDir, "_人工标注.txt");
+                    if (File.Exists(manFile))
+                        foreach (string ln in File.ReadAllLines(manFile, Encoding.UTF8))
+                        {
+                            string s = ln.Trim();
+                            if (s.Length > 0) _manualSet.Add(s);
+                        }
                 }
             }
             catch { _mergeDir = null; }
@@ -271,10 +280,23 @@ namespace yolotest
                 _list.Items.Clear();
                 _bases.Clear();
                 if (!Directory.Exists(_imgDir) || !Directory.Exists(_outDir)) return;
+                // 要从核对清单里排除的是「真人工标注」的图：
+                // - 标注目录是人工目录时，里面每个 .txt 都是人工标的；
+                // - 增量模式下标注目录就是「标注-训练」，里面还包含刚合并进来的本轮伪标签，
+                //   若全排除清单会变空，所以只排除 _人工标注.txt 里记录的真人工图。
                 var manual = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                if (!string.IsNullOrEmpty(_lblDir) && Directory.Exists(_lblDir))
+                bool lblIsMerge = !string.IsNullOrEmpty(_mergeDir) && !string.IsNullOrEmpty(_lblDir) &&
+                    string.Equals(Path.GetFullPath(_lblDir).TrimEnd('\\', '/'),
+                                  Path.GetFullPath(_mergeDir).TrimEnd('\\', '/'),
+                                  StringComparison.OrdinalIgnoreCase);
+                if (lblIsMerge)
+                {
+                    foreach (string b in _manualSet) manual.Add(b);
+                }
+                else if (!string.IsNullOrEmpty(_lblDir) && Directory.Exists(_lblDir))
                     foreach (string f in Directory.GetFiles(_lblDir, "*.txt"))
-                        if (!Path.GetFileName(f).StartsWith("_"))
+                        if (!Path.GetFileName(f).StartsWith("_") &&
+                            !string.Equals(Path.GetFileName(f), "classes.txt", StringComparison.OrdinalIgnoreCase))
                             manual.Add(Path.GetFileNameWithoutExtension(f));
 
                 string[] imgs = Directory.GetFiles(_imgDir)

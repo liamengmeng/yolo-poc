@@ -267,7 +267,8 @@ namespace yolotest
             _tip.SetToolTip(_btnPickLabels,
                 "选择存放人工标注 .txt 的文件夹。\n" +
                 "标注图片 = 在图上框出缺陷并记录类别，每张图对应一个同名 YOLO .txt 文件；没有缺陷的正常图对应空 .txt。\n" +
-                "注意：这里选「人工标注目录」，不要选自动合并生成的「标注-训练」。");
+                "第一轮选「人工标注目录」；第二轮起（有新图片要补标）可以选已有的「标注-训练」，\n" +
+                "同时把下方输出目录选成新目录（如「伪标签2」），已有标注不会被覆盖，只标新图。");
             _tip.SetToolTip(_btnScan, "统计图片与标注 .txt 的配对情况，检查是否有缺框、缺图或未标注图片。");
             _tip.SetToolTip(_btnPickWeights,
                 "选择已训练好的权重文件 best.pt（训练页产出的成绩最好的一版模型）。\n" +
@@ -682,20 +683,26 @@ namespace yolotest
             double conf = (double)_numConf.Value;
             string device = _cboDevice.SelectedIndex == 1 ? "cpu" : "0";
             int limit = (int)_numLimit.Value;
-            // 合并后的训练标注目录：自动标注目录的同级目录「标注-训练」= 人工标注 + 自动标注
+            // 增量模式（第二轮起）：标注目录选已有的「标注-训练」、输出选新目录（如 伪标签2），
+            // 只给还没标注的新图生成伪标签，已人工标/已核对改过的绝不覆盖，最后并回标注-训练。
+            // 真正要防的是输出目录和标注目录/标注-训练重合，那样会直接覆盖已有标注。
+            string lblFull = Path.GetFullPath(lblDir).TrimEnd('\\', '/');
+            // 合并后的训练标注目录：标注目录本身就是「标注-训练」时并回它自己（哪怕和输出不在同一父目录），
+            // 否则是输出目录的同级「标注-训练」= 人工标注 + 自动标注
             string outParent = Path.GetDirectoryName(outDir.TrimEnd('\\'));
             if (string.IsNullOrEmpty(outParent)) outParent = AppEnv.Root;
-            string mergeDir = Path.Combine(outParent, "标注-训练");
-
-            // 防呆：标注-训练 是自动合并出来的结果目录，不能当「标注目录」填——
-            // 否则所有图都会被当成已标注（0 张可标），合并时还会把源目录和目标目录指向同一处
-            string lblFull = Path.GetFullPath(lblDir).TrimEnd('\\', '/');
+            string mergeDir = string.Equals(Path.GetFileName(lblFull), "标注-训练", StringComparison.OrdinalIgnoreCase)
+                ? lblFull
+                : Path.Combine(outParent, "标注-训练");
             string mergeFull = Path.GetFullPath(mergeDir).TrimEnd('\\', '/');
-            if (string.Equals(lblFull, mergeFull, StringComparison.OrdinalIgnoreCase))
+            string outFull = Path.GetFullPath(outDir).TrimEnd('\\', '/');
+            bool incremental = string.Equals(lblFull, mergeFull, StringComparison.OrdinalIgnoreCase);
+            if (string.Equals(outFull, lblFull, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(outFull, mergeFull, StringComparison.OrdinalIgnoreCase))
             {
-                AppendLog("✖ 标注目录不能选「" + Path.GetFileName(mergeFull) + "」：它是自动合并生成的结果目录，不是人工标注目录。");
-                AppendLog("  请把「标注目录」改回人工标注的目录（例如 " + Path.Combine(Path.GetDirectoryName(mergeFull), "标注-样品") + "），再点「开始生成伪标签」。");
-                _lblPseudoStatus.Text = "标注目录选错了：请选人工标注目录，不要选「" + Path.GetFileName(mergeFull) + "」";
+                AppendLog("✖ 输出目录不能和标注目录/「标注-训练」是同一个目录：" + outDir);
+                AppendLog("  请给本轮伪标签选一个新目录（例如 " + Path.Combine(Path.GetDirectoryName(mergeFull), "伪标签2") + "），已有标注才不会被覆盖。");
+                _lblPseudoStatus.Text = "输出目录选错了：请选一个新目录，例如「伪标签2」";
                 _lblPseudoStatus.ForeColor = Ui.Danger;
                 return;
             }
@@ -720,7 +727,9 @@ namespace yolotest
             AppendLog("────────── 开始自动标注 " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " ──────────");
             AppendLog("用这个模型猜：" + weights);
             AppendLog("要标哪些图：" + imgDir);
-            AppendLog("已经人工标过的：" + lblDir + "（这些图不会被覆盖）");
+            AppendLog(incremental
+                ? "增量模式：标注目录是「标注-训练」，已有标注（人工+已核对）全部保留，只标还没标注的新图"
+                : "已经人工标过的：" + lblDir + "（这些图不会被覆盖）");
             AppendLog("自动标注结果放到：" + outDir);
             AppendLog("参数：conf=" + conf.ToString("0.##") + " · 设备=" + (device == "cpu" ? "CPU" : "GPU")
                 + (limit > 0 ? " · 只试跑前 " + limit + " 张" : " · 全部没标过的图")
@@ -761,7 +770,7 @@ namespace yolotest
                         {
                             AppendLog("════════ 自动标注完成 ════════");
                             AppendLog("自动标注结果：" + outDir + "（_核对清单.csv 可逐张核对；_核对图 下是缩略图与原分辨率裁块）");
-                            AppendLog("已自动合并成训练用的标注目录：" + mergeDir + "（你人工标的 + 模型自动标的）");
+                            AppendLog("已自动合并成训练用的标注目录：" + mergeDir + (incremental ? "（原有标注保留 + 本次新增伪标签）" : "（你人工标的 + 模型自动标的）"));
                             AppendLog("下一步：点「核对并修改标注框」逐张改错 → 改完去左侧「3. 训练模型」，标注目录选「" + Path.GetFileName(mergeDir) + "」再点「开始训练模型」");
                             _lblPseudoStatus.Text = "✓ 伪标签已生成并合并到「" + Path.GetFileName(mergeDir) + "」；下一步：点「核对并修改标注框」→ 去「3. 训练模型」重训";
                             _lblPseudoStatus.ForeColor = Ui.Accent;
@@ -876,7 +885,8 @@ namespace yolotest
             {
                 if (Directory.Exists(outDir))
                     n = Directory.GetFiles(outDir, "*.txt")
-                                 .Count(f => !Path.GetFileName(f).StartsWith("_"));
+                                 .Count(f => !Path.GetFileName(f).StartsWith("_") &&
+                                             !string.Equals(Path.GetFileName(f), "classes.txt", StringComparison.OrdinalIgnoreCase));
             }
             catch { }
             if (n == 0)

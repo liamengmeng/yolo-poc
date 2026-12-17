@@ -133,17 +133,34 @@ def _copy_file(src, dst):
 
 
 def merge_for_training(labeled_dir, out_dir, merge_dir):
-    """把「人工标注」和「伪标签」合并成一份可直接训练的标注目录。
+    """把「已有标注」和「伪标签」合并成一份可直接训练的标注目录。
 
-    - 文件名相同的以人工标注为准（人工重新标过的图不会被伪标签覆盖）
-    - 同时写 _人工标注.txt 记录哪些图是人工标的（训练时用来当验证集）
+    - 文件名相同的以已有标注为准（人工标过/已核对改过的图不会被伪标签覆盖）
+    - 同时写 _人工标注.txt 记录哪些图是真人工标的（训练时用来当验证集）
     - 清掉合并目录里已不存在的旧 .txt，避免覆盖重跑后残留
+
+    增量模式（第二轮起）：labeled_dir 就是合并目录本身（标注-训练），
+    out_dir 是新目录（如 伪标签2）。此时已有标注全部保留、只把本次新生成的
+    伪标签并进去，且 _人工标注.txt 沿用上一轮的真人工清单，
+    不能把已核对的伪标签误记成人工标注（否则验证集会被污染）。
+    返回 (真人工标注清单, 本次并入的伪标签清单, 合并前已有标注数)。
     """
+    incremental = _same_path(labeled_dir, merge_dir)
     os.makedirs(merge_dir, exist_ok=True)
     manual = sorted(f[:-4] for f in os.listdir(labeled_dir)
                     if f.lower().endswith(".txt") and not f.startswith("_")
                     and f.lower() != "classes.txt")
     manual_set = set(manual)
+    if incremental:
+        # 先读旧的真人工清单（下面会重写这个文件），只保留仍存在的图
+        true_manual = []
+        man_file = os.path.join(merge_dir, "_人工标注.txt")
+        if os.path.isfile(man_file):
+            with open(man_file, encoding="utf-8") as fp:
+                true_manual = [ln.strip() for ln in fp
+                               if ln.strip() and ln.strip() in manual_set]
+    else:
+        true_manual = manual
     pseudo = sorted(f[:-4] for f in os.listdir(out_dir)
                     if f.lower().endswith(".txt") and not f.startswith("_")
                     and f.lower() != "classes.txt" and f[:-4] not in manual_set)
@@ -177,9 +194,9 @@ def merge_for_training(labeled_dir, out_dir, merge_dir):
         _copy_file(os.path.join(out_dir, b + ".txt"),
                    os.path.join(merge_dir, b + ".txt"))
     with open(os.path.join(merge_dir, "_人工标注.txt"), "w", encoding="utf-8") as fp:
-        for b in manual:
+        for b in true_manual:
             fp.write(b + "\n")
-    return manual, pseudo
+    return true_manual, pseudo, len(manual)
 
 
 def main():
@@ -202,12 +219,20 @@ def main():
 
     if args.device is None:
         args.device = "0" if torch.cuda.is_available() else "cpu"
-    merge_dir = args.merge_to or os.path.join(os.path.dirname(os.path.abspath(args.out_dir)), "标注-训练")
+    if args.merge_to:
+        merge_dir = args.merge_to
+    elif os.path.basename(os.path.abspath(args.labeled_dir)) == "标注-训练":
+        merge_dir = os.path.abspath(args.labeled_dir)   # 增量模式：并回标注-训练本身
+    else:
+        merge_dir = os.path.join(os.path.dirname(os.path.abspath(args.out_dir)), "标注-训练")
 
-    if _same_path(args.labeled_dir, merge_dir):
-        print("[中止] 「标注目录」不能选自动合并的结果目录：%s" % merge_dir)
-        print("        它里面已经包含全部已标注的图，程序会认为没有图需要自动标。")
-        print("        请把「标注目录」改回人工标注的目录（例如 %s）。" % os.path.join(WS, "标注-样品"))
+    # 增量模式（第二轮起）：标注目录选已有的「标注-训练」、输出选新目录（如 伪标签2），
+    # 只给还没标注的新图生成伪标签，已人工标/已核对改过的绝不覆盖，最后并回标注-训练。
+    incremental = _same_path(args.labeled_dir, merge_dir)
+    if _same_path(args.out_dir, args.labeled_dir) or _same_path(args.out_dir, merge_dir):
+        print("[中止] 「输出目录」不能和「标注目录」/「标注-训练」是同一个目录：%s" % args.out_dir)
+        print("        请给本轮伪标签选一个新目录（例如 %s），已有标注才不会被覆盖。"
+              % os.path.join(os.path.dirname(os.path.abspath(merge_dir)), "伪标签2"))
         sys.exit(2)
 
     if not os.path.isfile(args.weights):
@@ -228,7 +253,9 @@ def main():
         todo = todo[:args.limit]
 
     print("模型:   %s" % args.weights)
-    print("图片:   %d 张（已人工标注 %d，还没标注 %d，本次处理 %d 张）" %
+    if incremental:
+        print("模式:   增量（标注目录=标注-训练，已有标注全部保留，只标还没标注的新图）")
+    print("图片:   %d 张（已有标注 %d，还没标注 %d，本次处理 %d 张）" %
           (len(images), len(labeled), pending, len(todo)))
     print("输出:   %s" % args.out_dir)
     print("参数:   conf=%.2f iou=%.2f tile=%d stride=%d device=%s\n" %
@@ -266,7 +293,12 @@ def main():
 
     if not todo:
         print("提示：没有需要自动标注的图（全部图片都已有标注或伪标签）。")
-        print("      如果是换了新模型想重标，请勾选「重新生成并覆盖上次自动结果」再跑。")
+        if incremental:
+            print("      标注-训练里已经有全部图片的标注了；有新图片时把新图放进图片目录再跑，")
+            print("      只会标新图。若想用新模型重标旧的伪标签，请把「标注目录」改回人工标注目录、")
+            print("      输出选新目录再跑（合并时会覆盖标注-训练里未人工核对的旧伪标签，先备份）。")
+        else:
+            print("      如果是换了新模型想重标，请勾选「重新生成并覆盖上次自动结果」再跑。")
 
     manifest = os.path.join(args.out_dir, "_核对清单.csv")
     if todo:   # 没有处理任何图时不要覆盖上一次的核对清单
@@ -286,9 +318,13 @@ def main():
         print("要并入训练集，请把「先试跑」张数改成 0（全部）再跑一次。")
         return
 
-    manual, pseudo = merge_for_training(args.labeled_dir, args.out_dir, merge_dir)
+    manual, pseudo, existing = merge_for_training(args.labeled_dir, args.out_dir, merge_dir)
     print("\n已合并成可直接训练的数据集: %s" % merge_dir)
-    print("  = 你人工标注的 %d 张 + 模型自动标注的 %d 张（同名时以人工为准）" % (len(manual), len(pseudo)))
+    if incremental:
+        print("  = 原有标注 %d 张（人工 %d 张，全部保留）+ 本次新增伪标签 %d 张"
+              % (existing, len(manual), len(pseudo)))
+    else:
+        print("  = 你人工标注的 %d 张 + 模型自动标注的 %d 张（同名时以人工为准）" % (len(manual), len(pseudo)))
     print("下一步：")
     print("  1) 打开工作台的「数据集 / 伪标签」页，点「核对并改框」检查自动标注结果（重点看框不对的和空标签的图）")
     print("  2) 核对完去「模型训练」页，把标注目录选成 %s，点「开始训练」" % merge_dir)
