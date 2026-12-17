@@ -25,7 +25,7 @@ namespace yolotest
         private CheckBox _chkVis, _chkOverwrite;
         private ComboBox _cboDevice;
         private UiButton _btnPickImages, _btnPickLabels, _btnPickOut, _btnPickWeights, _btnScan;
-        private UiButton _btnStart, _btnStop, _btnClearLog, _btnReview;
+        private UiButton _btnStart, _btnStop, _btnClearLog, _btnReview, _btnMerge;
         private Label _lblDataSummary, _lblPseudoStatus, _lblTitle, _lblSubtitle;
         private TextBox _txtLog;
         private ToolTip _tip;
@@ -46,7 +46,8 @@ namespace yolotest
             _btnPickOut.Click += (s, e) => PickFolder(_txtOut, "选择伪标签输出目录", false);
             _btnPickWeights.Click += (s, e) => PickWeights();
             _btnScan.Click += (s, e) => RunScan();
-            _btnStart.Click += (s, e) => StartPseudo();
+            _btnStart.Click += (s, e) => StartPseudo(false);
+            _btnMerge.Click += (s, e) => StartPseudo(true);
             _btnStop.Click += (s, e) => StopPseudo(true);
             _btnClearLog.Click += (s, e) => _txtLog.Clear();
             _btnReview.Click += (s, e) => OpenReview();
@@ -213,9 +214,10 @@ namespace yolotest
             {
                 Text = "还没有模型 best.pt？先去左侧「3. 训练模型」训出初版；已有则点右侧「开始生成伪标签」（正常图会生成空 .txt，勿删）",
                 Font = Ui.Font(8.5F), ForeColor = Ui.Muted, BackColor = Color.Transparent,
-                Location = new Point(20, 209), Size = new Size(582, 20), AutoEllipsis = true,
+                Location = new Point(20, 209), Size = new Size(432, 20), AutoEllipsis = true,
                 Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
             };
+            _btnMerge = MakeButton("合并到标注-训练", 464, 200, 140, 40, false);
             _btnStop = MakeButton("停止生成", 612, 200, 84, 40, false);
             _btnStop.Enabled = false;
             _btnStop.Click += (s, e) => StopPseudo(true);
@@ -227,6 +229,7 @@ namespace yolotest
                 Anchor = AnchorStyles.Top | AnchorStyles.Right,
             };
             _cardPseudo.Controls.Add(_lblPseudoStatus);
+            _cardPseudo.Controls.Add(_btnMerge);
             _cardPseudo.Controls.Add(_btnStop);
             _cardPseudo.Controls.Add(_btnReview);
             _cardPseudo.Controls.Add(_btnStart);
@@ -278,6 +281,7 @@ namespace yolotest
                 "跑完后会自动在同级生成「标注-训练」（人工标注 + 伪标签合并目录）供下一步重训。");
             _tip.SetToolTip(_numConf, "置信度阈值（0~1）：模型有多大把握才画框。伪标签阶段建议 0.25 偏低一些，防漏标。");
             _tip.SetToolTip(_btnStart, "用选定的权重 best.pt 给还没标过的图片自动画框生成伪标签，不会覆盖人工标注。");
+            _tip.SetToolTip(_btnMerge, "只把输出目录里已有的伪标签（例如先试跑 10 张并核对完的）与标注目录合并成「标注-训练」，不生成新伪标签。");
             _tip.SetToolTip(_btnReview, "逐张打开模型自动画好框的图片，手动挪框、补框、删错框或标为正常，改完自动同步进「标注-训练」。");
         }
 
@@ -661,7 +665,7 @@ namespace yolotest
             _txtLog.ScrollToCaret();
         }
 
-        private void StartPseudo()
+        private void StartPseudo(bool mergeOnly)
         {
             if (_running) return;
 
@@ -674,8 +678,8 @@ namespace yolotest
 
             if (!File.Exists(py)) { AppendLog("✖ 找不到 Python：" + AppEnv.PythonHint + "，请先到左侧「0. 运行环境」一键安装"); return; }
             if (!File.Exists(script)) { AppendLog("✖ 找不到脚本：" + script); return; }
-            if (!File.Exists(weights)) { AppendLog("✖ 找不到模型权重 best.pt：" + weights + "（请先到「3. 训练模型」训出初版，或点「选择权重 .pt」）"); return; }
-            if (!Directory.Exists(imgDir)) { AppendLog("✖ 图片目录不存在：" + imgDir + "（请点上方「选择图片目录」）"); return; }
+            if (!mergeOnly && !File.Exists(weights)) { AppendLog("✖ 找不到模型权重 best.pt：" + weights + "（请先到「3. 训练模型」训出初版，或点「选择权重 .pt」）"); return; }
+            if (!mergeOnly && !Directory.Exists(imgDir)) { AppendLog("✖ 图片目录不存在：" + imgDir + "（请点上方「选择图片目录」）"); return; }
             if (!Directory.Exists(lblDir)) { AppendLog("✖ 标注目录不存在：" + lblDir + "（请点上方「选择标注目录」）"); return; }
             if (string.IsNullOrEmpty(outDir)) { AppendLog("✖ 请先点「选择输出目录」设置伪标签保存位置"); return; }
             if (!Path.IsPathRooted(outDir)) outDir = Path.GetFullPath(Path.Combine(AppEnv.Root, outDir));
@@ -716,26 +720,33 @@ namespace yolotest
             sb.Append(" --conf ").Append(conf.ToString("0.##", CultureInfo.InvariantCulture));
             sb.Append(" --device ").Append(device);
             sb.Append(" --merge-to \"").Append(mergeDir).Append("\"");
-            if (limit > 0) sb.Append(" --limit ").Append(limit);
-            if (_chkOverwrite.Checked) sb.Append(" --overwrite");
-            if (_chkVis.Checked) sb.Append(" --vis");
+            if (mergeOnly) sb.Append(" --merge-only");
+            else
+            {
+                if (limit > 0) sb.Append(" --limit ").Append(limit);
+                if (_chkOverwrite.Checked) sb.Append(" --overwrite");
+                if (_chkVis.Checked) sb.Append(" --vis");
+            }
 
             Directory.CreateDirectory(outDir);
             _logPath = Path.Combine(outDir, "伪标签运行.log");
             SaveSettings();
 
-            AppendLog("────────── 开始自动标注 " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " ──────────");
-            AppendLog("用这个模型猜：" + weights);
-            AppendLog("要标哪些图：" + imgDir);
+            AppendLog("────────── " + (mergeOnly ? "合并到标注-训练" : "开始自动标注") + " " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " ──────────");
+            if (!mergeOnly)
+            {
+                AppendLog("用这个模型猜：" + weights);
+                AppendLog("要标哪些图：" + imgDir);
+            }
             AppendLog(incremental
                 ? "增量模式：标注目录是「标注-训练」，已有标注（人工+已核对）全部保留，只标还没标注的新图"
                 : "已经人工标过的：" + lblDir + "（这些图不会被覆盖）");
             AppendLog("自动标注结果放到：" + outDir);
-            AppendLog("参数：conf=" + conf.ToString("0.##") + " · 设备=" + (device == "cpu" ? "CPU" : "GPU")
+            if (!mergeOnly) AppendLog("参数：conf=" + conf.ToString("0.##") + " · 设备=" + (device == "cpu" ? "CPU" : "GPU")
                 + (limit > 0 ? " · 只试跑前 " + limit + " 张" : " · 全部没标过的图")
                 + (_chkOverwrite.Checked ? " · 覆盖上次结果" : " · 保留上次结果，只补没标过的图")
                 + (_chkVis.Checked ? " · 生成核对图" : ""));
-            AppendLog("提示：没缺陷的图也会生成空 .txt 标签，核对时不要删");
+            if (!mergeOnly) AppendLog("提示：没缺陷的图也会生成空 .txt 标签，核对时不要删");
 
             var psi = new ProcessStartInfo
             {
@@ -768,17 +779,21 @@ namespace yolotest
                         SetBusy(false);
                         if (code == 0)
                         {
-                            AppendLog("════════ 自动标注完成 ════════");
-                            AppendLog("自动标注结果：" + outDir + "（_核对清单.csv 可逐张核对；_核对图 下是缩略图与原分辨率裁块）");
+                            AppendLog(mergeOnly ? "════════ 合并完成 ════════" : "════════ 自动标注完成 ════════");
+                            if (!mergeOnly) AppendLog("自动标注结果：" + outDir + "（_核对清单.csv 可逐张核对；_核对图 下是缩略图与原分辨率裁块）");
                             AppendLog("已自动合并成训练用的标注目录：" + mergeDir + (incremental ? "（原有标注保留 + 本次新增伪标签）" : "（你人工标的 + 模型自动标的）"));
-                            AppendLog("下一步：点「核对并修改标注框」逐张改错 → 改完去左侧「3. 训练模型」，标注目录选「" + Path.GetFileName(mergeDir) + "」再点「开始训练模型」");
-                            _lblPseudoStatus.Text = "✓ 伪标签已生成并合并到「" + Path.GetFileName(mergeDir) + "」；下一步：点「核对并修改标注框」→ 去「3. 训练模型」重训";
+                            AppendLog(mergeOnly
+                                ? "下一步：去左侧「3. 训练模型」，标注目录选「" + Path.GetFileName(mergeDir) + "」再点「开始训练模型」"
+                                : "下一步：点「核对并修改标注框」逐张改错 → 改完去左侧「3. 训练模型」，标注目录选「" + Path.GetFileName(mergeDir) + "」再点「开始训练模型」");
+                            _lblPseudoStatus.Text = mergeOnly
+                                ? "✓ 已合并到「" + Path.GetFileName(mergeDir) + "」；下一步：去「3. 训练模型」，标注目录选「" + Path.GetFileName(mergeDir) + "」开始训练"
+                                : "✓ 伪标签已生成并合并到「" + Path.GetFileName(mergeDir) + "」；下一步：点「核对并修改标注框」→ 去「3. 训练模型」重训";
                             _lblPseudoStatus.ForeColor = Ui.Accent;
                         }
                         else
                         {
-                            AppendLog("✖ 伪标签脚本退出码 " + code + "（看日志上方报错）");
-                            _lblPseudoStatus.Text = "生成失败，查看日志末尾";
+                            AppendLog("✖ 脚本退出码 " + code + "（看日志上方报错）");
+                            _lblPseudoStatus.Text = (mergeOnly ? "合并失败" : "生成失败") + "，查看日志末尾";
                             _lblPseudoStatus.ForeColor = Ui.Danger;
                         }
                     }));
@@ -844,6 +859,7 @@ namespace yolotest
             _btnStart.Enabled = !busy;
             _btnStop.Enabled = busy;
             _btnReview.Enabled = !busy;
+            _btnMerge.Enabled = !busy;
             _btnScan.Enabled = !busy;
             _btnPickImages.Enabled = !busy;
             _btnPickLabels.Enabled = !busy;

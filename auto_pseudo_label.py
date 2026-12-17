@@ -215,6 +215,9 @@ def main():
     ap.add_argument("--limit", type=int, default=0, help="只处理前 N 张，先小批试跑用（0 = 全部）")
     ap.add_argument("--merge-to", default=None,
                     help="合并后的训练标注目录；默认是输出目录同级的「标注-训练」")
+    ap.add_argument("--merge-only", action="store_true",
+                    help="只把输出目录里已有的伪标签与标注目录合并成「标注-训练」，不生成新伪标签"
+                         "（试跑几张并核对完后，只想把这几张并入训练集时用）")
     args = ap.parse_args()
 
     if args.device is None:
@@ -234,6 +237,22 @@ def main():
         print("        请给本轮伪标签选一个新目录（例如 %s），已有标注才不会被覆盖。"
               % os.path.join(os.path.dirname(os.path.abspath(merge_dir)), "伪标签2"))
         sys.exit(2)
+
+    if args.merge_only:
+        for name, d in (("标注目录", args.labeled_dir), ("输出目录", args.out_dir)):
+            if not os.path.isdir(d):
+                print("[中止] %s不存在：%s" % (name, d))
+                sys.exit(2)
+        manual, pseudo, existing = merge_for_training(args.labeled_dir, args.out_dir, merge_dir)
+        print("已合并成可直接训练的数据集: %s" % merge_dir)
+        if incremental:
+            print("  = 原有标注 %d 张（人工 %d 张，全部保留）+ 本次并入伪标签 %d 张"
+                  % (existing, len(manual), len(pseudo)))
+        else:
+            print("  = 你人工标注的 %d 张 + 输出目录里的伪标签 %d 张（同名时以人工为准）"
+                  % (len(manual), len(pseudo)))
+        print("下一步：去「模型训练」页，标注目录选 %s，点「开始训练」" % merge_dir)
+        return
 
     if not os.path.isfile(args.weights):
         print("[中止] 找不到模型权重: %s" % args.weights)
@@ -315,7 +334,8 @@ def main():
     if args.limit and pending > len(todo):
         print("\n本次是试跑（只处理 %d / %d 张），不自动合并到训练目录。" % (len(todo), pending))
         print("自动合并目录（%s）保持原样未动；试跑结果只写在 %s。" % (merge_dir, args.out_dir))
-        print("要并入训练集，请把「先试跑」张数改成 0（全部）再跑一次。")
+        print("核对完这几张后，点「合并到标注-训练」只把这几张并入训练集；")
+        print("或把「先试跑」改成 0 再跑一次，把剩余未标图全部标完并合并。")
         return
 
     manual, pseudo, existing = merge_for_training(args.labeled_dir, args.out_dir, merge_dir)
