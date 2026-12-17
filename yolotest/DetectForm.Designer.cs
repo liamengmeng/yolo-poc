@@ -26,6 +26,7 @@ namespace yolotest
             this.cardTop = new yolotest.UiCard();
             this.lblImage = new System.Windows.Forms.Label();
             this.txtImagePath = new yolotest.UiTextBox();
+            this.btnLoadPending = new yolotest.UiButton();
             this.btnPickImage = new yolotest.UiButton();
             this.btnPickFolder = new yolotest.UiButton();
             this.lblLabelDir = new System.Windows.Forms.Label();
@@ -81,7 +82,7 @@ namespace yolotest
             this.lblTitle.BackColor = System.Drawing.Color.Transparent;
             this.lblTitle.Font = yolotest.Ui.Font(15F, System.Drawing.FontStyle.Bold);
             this.lblTitle.ForeColor = yolotest.Ui.Text;
-            this.lblTitle.Location = new System.Drawing.Point(24, 16);
+            this.lblTitle.Location = new System.Drawing.Point(24, 12);
             this.lblTitle.Name = "lblTitle";
             this.lblTitle.Text = "步骤 4 · 缺陷检测（用模型查新图）";
             //
@@ -94,10 +95,10 @@ namespace yolotest
             this.lblSubtitle.BackColor = System.Drawing.Color.Transparent;
             this.lblSubtitle.Font = yolotest.Ui.Font(8.5F);
             this.lblSubtitle.ForeColor = yolotest.Ui.Muted;
-            this.lblSubtitle.Location = new System.Drawing.Point(25, 45);
+            this.lblSubtitle.Location = new System.Drawing.Point(25, 40);
             this.lblSubtitle.Name = "lblSubtitle";
             this.lblSubtitle.Size = new System.Drawing.Size(1004, 20);
-            this.lblSubtitle.Text = "这一步干什么：用训练好的模型查新图中的缺陷；支持批量导入、逐张边检边看，还能直接在图上修改/新增标注框并自动保存为 YOLO .txt。";
+            this.lblSubtitle.Text = "这一步干什么：默认读取数据集「待检/」（也可导入任意图片），改框后自动写入数据集「标注/」，核对完一键「合并到训练集」拷入「图片/」。";
             //
             // cardTop
             //
@@ -105,6 +106,7 @@ namespace yolotest
             | System.Windows.Forms.AnchorStyles.Right)));
             this.cardTop.Controls.Add(this.lblImage);
             this.cardTop.Controls.Add(this.txtImagePath);
+            this.cardTop.Controls.Add(this.btnLoadPending);
             this.cardTop.Controls.Add(this.btnPickImage);
             this.cardTop.Controls.Add(this.btnPickFolder);
             this.cardTop.Controls.Add(this.lblLabelDir);
@@ -121,7 +123,7 @@ namespace yolotest
             this.cardTop.Controls.Add(this.btnRedetectAll);
             this.cardTop.Controls.Add(this.btnStop);
             this.cardTop.Controls.Add(this.btnDetect);
-            this.cardTop.Location = new System.Drawing.Point(24, 72);
+            this.cardTop.Location = new System.Drawing.Point(24, 66);
             this.cardTop.Name = "cardTop";
             this.cardTop.Size = new System.Drawing.Size(1004, 172);
             this.cardTop.TabIndex = 0;
@@ -140,8 +142,19 @@ namespace yolotest
             this.txtImagePath.Location = new System.Drawing.Point(84, 14);
             this.txtImagePath.Name = "txtImagePath";
             this.txtImagePath.ReadOnly = true;
-            this.txtImagePath.Size = new System.Drawing.Size(664, 30);
+            this.txtImagePath.Size = new System.Drawing.Size(574, 30);
             this.txtImagePath.TabIndex = 0;
+            //
+            // btnLoadPending
+            //
+            this.btnLoadPending.Anchor = ((System.Windows.Forms.AnchorStyles)((System.Windows.Forms.AnchorStyles.Top | System.Windows.Forms.AnchorStyles.Right)));
+            this.btnLoadPending.Kind = yolotest.UiButtonKind.Secondary;
+            this.btnLoadPending.Location = new System.Drawing.Point(666, 14);
+            this.btnLoadPending.Name = "btnLoadPending";
+            this.btnLoadPending.Size = new System.Drawing.Size(82, 30);
+            this.btnLoadPending.TabIndex = 14;
+            this.btnLoadPending.Text = "载入待检";
+            this.btnLoadPending.Click += new System.EventHandler(this.btnLoadPending_Click);
             //
             // btnPickImage
             //
@@ -273,7 +286,7 @@ namespace yolotest
             this.lblDetectStatus.Location = new System.Drawing.Point(20, 124);
             this.lblDetectStatus.Name = "lblDetectStatus";
             this.lblDetectStatus.Size = new System.Drawing.Size(506, 36);
-            this.lblDetectStatus.Text = "下一步：点「选择待检图片」（可多选）或「选择文件夹」导入图片，确认模型权重后点「开始检测缺陷」";
+            this.lblDetectStatus.Text = "下一步：把新图放进数据集「待检/」点「载入待检」（或点右侧选择任意图片），确认模型后点「开始检测缺陷」";
             this.lblDetectStatus.TextAlign = System.Drawing.ContentAlignment.MiddleLeft;
             //
             // btnRedetectCurrent
@@ -333,9 +346,9 @@ namespace yolotest
             this.cardView.Controls.Add(this.pnlViewBar);
             this.cardView.Controls.Add(this.pnlAnnotBar);
             this.cardView.Padding = new System.Windows.Forms.Padding(1);
-            this.cardView.Location = new System.Drawing.Point(24, 256);
+            this.cardView.Location = new System.Drawing.Point(24, 248);
             this.cardView.Name = "cardView";
-            this.cardView.Size = new System.Drawing.Size(656, 512);
+            this.cardView.Size = new System.Drawing.Size(656, 520);
             this.cardView.TabIndex = 1;
             //
             // viewer
@@ -346,7 +359,7 @@ namespace yolotest
             this.viewer.Name = "viewer";
             this.viewer.RoiMode = false;
             this.viewer.RoiRect = null;
-            this.viewer.Size = new System.Drawing.Size(654, 400);
+            this.viewer.Size = new System.Drawing.Size(654, 408);
             this.viewer.TabIndex = 1;
             //
             // pnlViewBar
@@ -420,7 +433,7 @@ namespace yolotest
             this.pnlAnnotBar.Controls.Add(this.btnToggleMode);
             this.pnlAnnotBar.Controls.Add(this.lblAnnotHint);
             this.pnlAnnotBar.Dock = System.Windows.Forms.DockStyle.Bottom;
-            this.pnlAnnotBar.Location = new System.Drawing.Point(1, 443);
+            this.pnlAnnotBar.Location = new System.Drawing.Point(1, 451);
             this.pnlAnnotBar.Name = "pnlAnnotBar";
             this.pnlAnnotBar.Size = new System.Drawing.Size(654, 68);
             this.pnlAnnotBar.TabIndex = 2;
@@ -519,9 +532,9 @@ namespace yolotest
             this.cardList.Controls.Add(this.lblListTitle);
             this.cardList.Controls.Add(this.lblListEmpty);
             this.cardList.Controls.Add(this.lstDetections);
-            this.cardList.Location = new System.Drawing.Point(692, 256);
+            this.cardList.Location = new System.Drawing.Point(692, 248);
             this.cardList.Name = "cardList";
-            this.cardList.Size = new System.Drawing.Size(336, 512);
+            this.cardList.Size = new System.Drawing.Size(336, 520);
             this.cardList.TabIndex = 2;
             //
             // lblImagesTitle
@@ -560,7 +573,7 @@ namespace yolotest
             this.lblBatchSummary.Location = new System.Drawing.Point(16, 56);
             this.lblBatchSummary.Name = "lblBatchSummary";
             this.lblBatchSummary.Size = new System.Drawing.Size(304, 18);
-            this.lblBatchSummary.Text = "支持多选图片或选择文件夹导入";
+            this.lblBatchSummary.Text = "默认读取「数据集/待检」，也可手动选择图片";
             //
             // pbBatch
             //
@@ -583,7 +596,7 @@ namespace yolotest
             this.lstImages.ItemHeight = 36;
             this.lstImages.Location = new System.Drawing.Point(12, 89);
             this.lstImages.Name = "lstImages";
-            this.lstImages.Size = new System.Drawing.Size(312, 167);
+            this.lstImages.Size = new System.Drawing.Size(312, 171);
             this.lstImages.TabIndex = 0;
             this.lstImages.DrawItem += new System.Windows.Forms.DrawItemEventHandler(this.lstImages_DrawItem);
             this.lstImages.SelectedIndexChanged += new System.EventHandler(this.lstImages_SelectedIndexChanged);
@@ -595,14 +608,14 @@ namespace yolotest
             this.lblImagesEmpty.ForeColor = yolotest.Ui.Muted;
             this.lblImagesEmpty.Location = new System.Drawing.Point(16, 91);
             this.lblImagesEmpty.Name = "lblImagesEmpty";
-            this.lblImagesEmpty.Size = new System.Drawing.Size(304, 163);
-            this.lblImagesEmpty.Text = "还没有导入待检图片\r\n\r\n· 点「选择待检图片」可单选或按 Ctrl/Shift 多选\r\n· 点「选择文件夹」可一次导入目录顶层全部图片";
+            this.lblImagesEmpty.Size = new System.Drawing.Size(304, 167);
+            this.lblImagesEmpty.Text = "还没有导入待检图片\r\n\r\n· 把新图放进「数据集/待检」后点「载入待检」\r\n· 或点「选择待检图片 / 选择文件夹」导入任意位置图片";
             this.lblImagesEmpty.TextAlign = System.Drawing.ContentAlignment.MiddleLeft;
             //
             // pnlListDivider
             //
             this.pnlListDivider.BackColor = yolotest.Ui.Divider;
-            this.pnlListDivider.Location = new System.Drawing.Point(12, 264);
+            this.pnlListDivider.Location = new System.Drawing.Point(12, 268);
             this.pnlListDivider.Name = "pnlListDivider";
             this.pnlListDivider.Size = new System.Drawing.Size(312, 1);
             //
@@ -612,7 +625,7 @@ namespace yolotest
             this.lblListTitle.BackColor = System.Drawing.Color.Transparent;
             this.lblListTitle.Font = yolotest.Ui.Font(9.5F, System.Drawing.FontStyle.Bold);
             this.lblListTitle.ForeColor = yolotest.Ui.Text;
-            this.lblListTitle.Location = new System.Drawing.Point(16, 274);
+            this.lblListTitle.Location = new System.Drawing.Point(16, 278);
             this.lblListTitle.Name = "lblListTitle";
             this.lblListTitle.Text = "当前图缺陷明细（点击定位）";
             //
@@ -626,9 +639,9 @@ namespace yolotest
             this.lstDetections.FormattingEnabled = true;
             this.lstDetections.IntegralHeight = false;
             this.lstDetections.ItemHeight = 32;
-            this.lstDetections.Location = new System.Drawing.Point(12, 300);
+            this.lstDetections.Location = new System.Drawing.Point(12, 304);
             this.lstDetections.Name = "lstDetections";
-            this.lstDetections.Size = new System.Drawing.Size(312, 200);
+            this.lstDetections.Size = new System.Drawing.Size(312, 204);
             this.lstDetections.TabIndex = 1;
             this.lstDetections.DrawItem += new System.Windows.Forms.DrawItemEventHandler(this.lstDetections_DrawItem);
             this.lstDetections.SelectedIndexChanged += new System.EventHandler(this.lstDetections_SelectedIndexChanged);
@@ -639,9 +652,9 @@ namespace yolotest
             this.lblListEmpty.BackColor = yolotest.Ui.Card;
             this.lblListEmpty.Font = yolotest.Ui.Font(8.5F);
             this.lblListEmpty.ForeColor = yolotest.Ui.Muted;
-            this.lblListEmpty.Location = new System.Drawing.Point(16, 302);
+            this.lblListEmpty.Location = new System.Drawing.Point(16, 306);
             this.lblListEmpty.Name = "lblListEmpty";
-            this.lblListEmpty.Size = new System.Drawing.Size(304, 196);
+            this.lblListEmpty.Size = new System.Drawing.Size(304, 200);
             this.lblListEmpty.Text = "导入并检测后，此处显示当前图片的缺陷列表。\r\n点击任意一条，左侧大图会自动放大定位到该缺陷处。";
             this.lblListEmpty.TextAlign = System.Drawing.ContentAlignment.TopLeft;
             //
@@ -680,6 +693,7 @@ namespace yolotest
         private yolotest.UiCard cardTop;
         private System.Windows.Forms.Label lblImage;
         private yolotest.UiTextBox txtImagePath;
+        private yolotest.UiButton btnLoadPending;
         private yolotest.UiButton btnPickImage;
         private yolotest.UiButton btnPickFolder;
         private System.Windows.Forms.Label lblLabelDir;

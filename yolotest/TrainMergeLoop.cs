@@ -80,6 +80,7 @@ namespace yolotest
                 _loading = false;
             }
 
+            UpdateDatasetModeUi();
             if (changed || forceScan)
                 OnPathsChanged();
             else
@@ -110,7 +111,7 @@ namespace yolotest
             if (components == null) components = new System.ComponentModel.Container();
             ToolTip tip = new ToolTip(components) { AutoPopDelay = 20000, InitialDelay = 220, ReshowDelay = 120 };
             tip.SetToolTip(btnMergeToTrain,
-                "将本轮已核对/修改过标注的图片与 .txt 合并到训练集，并更新 _人工标注.txt；\n" +
+                "将本轮已核对/修改过标注的待检图片复制到数据集「图片/」、同步标注到「标注/」并登记 _人工标注.txt；\n" +
                 "未核对的纯模型检测图会自动跳过，避免污染训练集和验证集。");
 
             btnPickLabelDir.EnabledChanged += (s, ev) => SyncMergeButtonEnabled();
@@ -222,7 +223,7 @@ namespace yolotest
             string txt = lblDetectStatus == null ? "" : (lblDetectStatus.Text ?? "");
             DetectImageItem item = CurrentItem;
 
-            if (item != null && txt.StartsWith("✓ 已保存 ", StringComparison.Ordinal))
+            if (item != null && (txt.StartsWith("✓ 已保存 ", StringComparison.Ordinal) || txt.StartsWith("✓ 已暂存 ", StringComparison.Ordinal)))
             {
                 if (item.HasSavedLabel)
                 {
@@ -230,7 +231,7 @@ namespace yolotest
                     _mergeViewedItems.Add(item);
                 }
             }
-            else if (item != null && txt.StartsWith("已标为正常并保存空标签：", StringComparison.Ordinal))
+            else if (item != null && txt.StartsWith("已标为正常", StringComparison.Ordinal))
             {
                 if (item.HasSavedLabel)
                 {
@@ -241,7 +242,6 @@ namespace yolotest
             }
             else if (txt.StartsWith("✓ 已设置标注保存目录：", StringComparison.Ordinal))
             {
-                // 切换了标注保存目录后，把新目录下无标签的旧状态清理掉
                 _mergeEditedItems.RemoveWhere(x => x == null || (!x.HasSavedLabel && !x.AnnotationsModified));
                 _mergeSavedItems.RemoveWhere(x => x == null || (!x.HasSavedLabel && !x.AnnotationsModified));
             }
@@ -280,10 +280,10 @@ namespace yolotest
 
             if (saveFailedItems.Count > 0)
             {
-                SetStatus(string.Format("有 {0} 张图片自动保存标注失败（请先检查图片路径或保存目录权限）", saveFailedItems.Count), true);
+                SetStatus(string.Format("有 {0} 张图片自动保存标注失败（请先检查数据集或保存目录权限）", saveFailedItems.Count), true);
             }
 
-            // 2. 推断默认训练图片目录与训练标注目录，推断不到则弹目录选择
+            // 2. 推断默认训练图片目录与训练标注目录：优先全局数据集 图片/ + 标注/
             string firstImg = _items.Count > 0 ? _items[0].FilePath : null;
             string inferredImgDir;
             string inferredLblDir;
@@ -293,7 +293,7 @@ namespace yolotest
             if (string.IsNullOrEmpty(trainImgDir))
             {
                 trainImgDir = PickFolderForMerge(
-                    "请选择训练图片目录（已核对的图片将复制到此处，不移动也不删除原图）",
+                    "请选择训练图片目录（建议先在顶部设置「数据集文件夹」，或在此选定图片目录；只复制不删原图）",
                     Path.GetDirectoryName(firstImg ?? ""));
                 if (string.IsNullOrEmpty(trainImgDir))
                 {
@@ -306,10 +306,10 @@ namespace yolotest
             if (string.IsNullOrEmpty(trainLblDir))
             {
                 string startHint = !string.IsNullOrEmpty(trainImgDir)
-                    ? Directory.GetParent(trainImgDir) != null ? Directory.GetParent(trainImgDir).FullName : trainImgDir
+                    ? (Directory.GetParent(trainImgDir) != null ? Directory.GetParent(trainImgDir).FullName : trainImgDir)
                     : _labelSaveDir;
                 trainLblDir = PickFolderForMerge(
-                    "请选择训练标注目录（推荐选择「标注-训练」目录；若目录不存在可先新建）",
+                    "请选择训练标注目录（推荐选择数据集的「标注」目录）",
                     startHint);
                 if (string.IsNullOrEmpty(trainLblDir))
                 {
@@ -318,7 +318,7 @@ namespace yolotest
                 }
             }
 
-            // 3. 构建本轮候选快照
+            // 3. 构建本轮候选快照（包含同名冲突暂存路径）
             List<TrainMergeCandidate> candidates = new List<TrainMergeCandidate>(_items.Count);
             for (int i = 0; i < _items.Count; i++)
             {
@@ -326,7 +326,7 @@ namespace yolotest
                 if (it == null) continue;
                 string labelPath = !string.IsNullOrEmpty(it.SavedLabelPath)
                     ? it.SavedLabelPath
-                    : YoloLabelIO.GetLabelPath(_labelSaveDir, it.FilePath);
+                    : ResolveLabelPathForItem(it.FilePath);
 
                 candidates.Add(new TrainMergeCandidate
                 {
@@ -360,9 +360,9 @@ namespace yolotest
             TrainMergeEngine.SaveRememberedDirs(finalPlan.TrainImagesDir, finalPlan.TrainLabelsDir);
             TrainMergeResult result = TrainMergeEngine.Execute(finalPlan);
 
-            // 6. 写入训练页会读取的 settings.json 并实时刷新过滤列表
+            // 6. 同步训练页配置、重新扫描标注（含刚改名入库的冲突图）并刷新过滤与顶栏计数
             TrainerForm.SaveDatasetDirsToSettings(finalPlan.TrainImagesDir, finalPlan.TrainLabelsDir);
-            RefreshFilterAfterExternalChange();
+            RescanLabelsAndRefreshAfterMerge();
 
             SetStatus(string.Format(
                 "合并完成：新增图 {0} · 新增标 {1} · 更新标 {2} · 登记人工 {3} · 跳过未核对 {4} · 已在训练集跳过 {5} · 改名 {6}",
@@ -610,54 +610,10 @@ namespace yolotest
             catch { return false; }
         }
 
-        private static string ReadJsonDir(string jsonPath, params string[] keys)
-        {
-            try
-            {
-                if (!File.Exists(jsonPath)) return null;
-                Dictionary<string, object> d = new JavaScriptSerializer()
-                    .Deserialize<Dictionary<string, object>>(File.ReadAllText(jsonPath, Encoding.UTF8));
-                if (d == null) return null;
-                for (int i = 0; i < keys.Length; i++)
-                {
-                    object v;
-                    if (d.TryGetValue(keys[i], out v) && v != null)
-                    {
-                        string s = v.ToString().Trim();
-                        if (!string.IsNullOrEmpty(s) && Directory.Exists(s))
-                            return s;
-                    }
-                }
-            }
-            catch { }
-            return null;
-        }
-
-        private static string FindSiblingTrainLabelDir(string path)
-        {
-            try
-            {
-                if (string.IsNullOrWhiteSpace(path)) return null;
-                string dir = File.Exists(path) ? Path.GetDirectoryName(Path.GetFullPath(path)) : Path.GetFullPath(path);
-                if (string.IsNullOrEmpty(dir)) return null;
-                if (string.Equals(Path.GetFileName(dir.TrimEnd('\\', '/')), "标注-训练", StringComparison.OrdinalIgnoreCase) &&
-                    Directory.Exists(dir))
-                    return dir;
-                DirectoryInfo parent = Directory.GetParent(dir.TrimEnd('\\', '/'));
-                if (parent != null)
-                {
-                    string cand = Path.Combine(parent.FullName, "标注-训练");
-                    if (Directory.Exists(cand)) return cand;
-                }
-            }
-            catch { }
-            return null;
-        }
-
         /// <summary>
         /// 默认推断训练图片目录与训练标注目录（纯只读，不创建任何目录）：
-        /// 标注目录：上次记住 -> 同级「标注-训练」 -> settings.json / dataset.json 里的标注目录；
-        /// 图片目录：上次记住 -> settings.json -> dataset.json。
+        /// 1) 全局数据集就绪时直接返回 数据集/图片 + 数据集/标注；
+        /// 2) 未设置全局数据集时仅回退已存在的上次合并记忆，绝不静默猜测不明确的旧目录。
         /// </summary>
         public static void InferDefaultDirs(
             string firstDetectImagePath,
@@ -665,52 +621,17 @@ namespace yolotest
             out string trainImagesDir,
             out string trainLabelsDir)
         {
+            if (DatasetManager.IsRootReady)
+            {
+                trainImagesDir = DatasetManager.ImagesDir;
+                trainLabelsDir = DatasetManager.LabelsDir;
+                return;
+            }
+
             string remImg, remLbl;
             LoadRememberedDirs(out remImg, out remLbl);
-
-            string trainJson = Path.Combine(AppEnv.SettingsDir, "settings.json");
-            string dsJson = Path.Combine(AppEnv.SettingsDir, "dataset.json");
-
-            // 1. 推断训练标注目录
-            trainLabelsDir = null;
-            if (!string.IsNullOrEmpty(remLbl) && Directory.Exists(remLbl))
-            {
-                trainLabelsDir = remLbl;
-            }
-            if (string.IsNullOrEmpty(trainLabelsDir))
-                trainLabelsDir = FindSiblingTrainLabelDir(firstDetectImagePath);
-            if (string.IsNullOrEmpty(trainLabelsDir))
-                trainLabelsDir = FindSiblingTrainLabelDir(detectLabelSaveDir);
-
-            if (string.IsNullOrEmpty(trainLabelsDir))
-            {
-                string fromTrain = ReadJsonDir(trainJson, "labels");
-                string fromDsOut = ReadJsonDir(dsJson, "out");
-                string fromDsLbl = ReadJsonDir(dsJson, "labels");
-                string[] cands = new[] { fromTrain, fromDsLbl, fromDsOut };
-                // 优先找名字是「标注-训练」或带 _人工标注.txt 的目录
-                for (int i = 0; i < cands.Length; i++)
-                {
-                    string c = cands[i];
-                    if (string.IsNullOrEmpty(c)) continue;
-                    string sib = FindSiblingTrainLabelDir(c);
-                    if (!string.IsNullOrEmpty(sib)) { trainLabelsDir = sib; break; }
-                    if (File.Exists(Path.Combine(c, "_人工标注.txt"))) { trainLabelsDir = c; break; }
-                }
-                if (string.IsNullOrEmpty(trainLabelsDir) && !string.IsNullOrEmpty(fromTrain))
-                    trainLabelsDir = fromTrain;
-                if (string.IsNullOrEmpty(trainLabelsDir) && !string.IsNullOrEmpty(fromDsLbl))
-                    trainLabelsDir = fromDsLbl;
-            }
-
-            // 2. 推断训练图片目录
-            trainImagesDir = null;
-            if (!string.IsNullOrEmpty(remImg) && Directory.Exists(remImg))
-                trainImagesDir = remImg;
-            if (string.IsNullOrEmpty(trainImagesDir))
-                trainImagesDir = ReadJsonDir(trainJson, "images");
-            if (string.IsNullOrEmpty(trainImagesDir))
-                trainImagesDir = ReadJsonDir(dsJson, "images");
+            trainImagesDir = (!string.IsNullOrEmpty(remImg) && Directory.Exists(remImg)) ? remImg : null;
+            trainLabelsDir = (!string.IsNullOrEmpty(remLbl) && Directory.Exists(remLbl)) ? remLbl : null;
         }
 
         /// <summary>
@@ -823,9 +744,10 @@ namespace yolotest
                     string targetLblPath = Path.Combine(plan.TrainLabelsDir, targetStem + ".txt");
 
                     bool needCopyImage = !imgMatchedExisting && !IsSamePath(cand.ImagePath, targetImgPath);
+                    bool labelAlreadyInPlace = IsSamePath(cand.LabelPath, targetLblPath);
                     bool targetLblExists = File.Exists(targetLblPath);
-                    bool sameLabelContent = false;
-                    if (targetLblExists)
+                    bool sameLabelContent = labelAlreadyInPlace;
+                    if (targetLblExists && !labelAlreadyInPlace)
                     {
                         string existingNorm;
                         int dummyCls;
@@ -902,7 +824,7 @@ namespace yolotest
                         ? TrainMergeActionKind.UpdateExistingLabel
                         : ((needCopyImage || needWriteLabel) ? TrainMergeActionKind.MergeNew : TrainMergeActionKind.RegisterManualOnly);
 
-                    string actionDesc = BuildItemSummary(needCopyImage, needWriteLabel, isUpdateExistingLabel, renamed, isEmptyNormal, needRegisterManual, targetStem, cand.FileName);
+                    string actionDesc = BuildItemSummary(needCopyImage, needWriteLabel, isUpdateExistingLabel, labelAlreadyInPlace, renamed, isEmptyNormal, needRegisterManual, targetStem, cand.FileName);
                     plan.Items.Add(new TrainMergeItemPlan
                     {
                         Candidate = cand,
@@ -958,14 +880,14 @@ namespace yolotest
             return plan;
         }
 
-
         private static string BuildItemSummary(
-            bool copyImg, bool writeLbl, bool updateLbl, bool renamed, bool isEmpty, bool regManual,
+            bool copyImg, bool writeLbl, bool updateLbl, bool labelAlreadyInPlace, bool renamed, bool isEmpty, bool regManual,
             string targetStem, string origFileName)
         {
             List<string> tags = new List<string>();
-            if (copyImg) tags.Add(renamed ? "复制并改名为 " + targetStem : "复制图片");
+            if (copyImg) tags.Add(renamed ? "复制并改名为 " + targetStem : "复制图片到「图片/」");
             if (writeLbl) tags.Add(updateLbl ? "更新已有标注" : (isEmpty ? "写空标签(正常)" : "写新标注"));
+            else if (labelAlreadyInPlace) tags.Add(isEmpty ? "标注已在「标注/」(空标签)" : "标注已在「标注/」");
             if (regManual) tags.Add("登记人工");
             return string.Format("{0} → {1}", origFileName, string.Join(" + ", tags.ToArray()));
         }
@@ -1151,11 +1073,9 @@ namespace yolotest
                     matchedExistingImage = true;
                     return origStem;
                 }
-                // 本批已有同名不同图占用了 origStem → 走后续改名分支
             }
             else
             {
-                // 检查目标图片目录中 origStem 是否已有图片
                 List<string> existingPaths;
                 if (existingImagesByStem.TryGetValue(origStem, out existingPaths) && existingPaths.Count > 0)
                 {
@@ -1164,7 +1084,6 @@ namespace yolotest
                         matchedExistingImage = true;
                         return origStem;
                     }
-                    // 同名但内容不同 → 不能覆盖，先查是否已有此前改名生成的相同内容副本（保证重复合并幂等）
                 }
                 else
                 {
@@ -1198,7 +1117,6 @@ namespace yolotest
                 }
                 else if (!occupiedStems.Contains(candStem) && !existingLabelsByStem.ContainsKey(candStem))
                 {
-                    // 找到最小未占用序号
                     renamed = true;
                     return candStem;
                 }
@@ -1482,7 +1400,7 @@ namespace yolotest
         {
             Label lblTitle = new Label
             {
-                Text = "合并已核对标注到训练集",
+                Text = "合并已核对图片到训练集",
                 Font = Ui.Font(13F, FontStyle.Bold),
                 ForeColor = Ui.Text,
                 BackColor = Color.Transparent,
@@ -1491,7 +1409,7 @@ namespace yolotest
             };
             Label lblSub = new Label
             {
-                Text = "仅合入本轮经你核对/修改/保存的图片并登记到 _人工标注.txt；纯模型检出未核对图会自动跳过，图片只复制不删原图。",
+                Text = "仅合入本轮经你核对/修改/保存的图片到数据集「图片/」并登记 _人工标注.txt；未核对纯检出图自动跳过，原图只复制不删。",
                 Font = Ui.Font(8.5F),
                 ForeColor = Ui.Muted,
                 BackColor = Color.Transparent,
@@ -1509,7 +1427,9 @@ namespace yolotest
             };
             cardDirs.Controls.Add(new Label
             {
-                Text = "01   确认训练目标目录（会自动记住上次选择）",
+                Text = DatasetManager.IsRootReady
+                    ? "01   目标训练目录（已自动绑定全局数据集 图片/ + 标注/）"
+                    : "01   确认训练目标目录（建议在顶部设置全局数据集）",
                 Font = Ui.Font(9.5F, FontStyle.Bold),
                 ForeColor = Ui.Text,
                 BackColor = Color.Transparent,
@@ -1539,7 +1459,7 @@ namespace yolotest
                 Location = new Point(616, 40),
                 Size = new Size(84, 30),
             };
-            btnPickImg.Click += (s, e) => PickTargetDir(_txtTrainImages, "选择训练图片目录");
+            btnPickImg.Click += (s, e) => PickTargetDir(_txtTrainImages, "选择训练图片目录（默认 数据集/图片）");
 
             cardDirs.Controls.Add(new Label
             {
@@ -1563,7 +1483,7 @@ namespace yolotest
                 Location = new Point(616, 74),
                 Size = new Size(84, 30),
             };
-            btnPickLbl.Click += (s, e) => PickTargetDir(_txtTrainLabels, "选择训练标注目录（推荐「标注-训练」）");
+            btnPickLbl.Click += (s, e) => PickTargetDir(_txtTrainLabels, "选择训练标注目录（默认 数据集/标注）");
 
             cardDirs.Controls.Add(_txtTrainImages);
             cardDirs.Controls.Add(btnPickImg);
@@ -1831,7 +1751,7 @@ namespace yolotest
             };
             cardSummary.Controls.Add(new Label
             {
-                Text = "结果汇总（已自动写入训练页目录配置）",
+                Text = "结果汇总（已同步到训练页目录配置）",
                 Font = Ui.Font(9.5F, FontStyle.Bold),
                 ForeColor = Ui.Text,
                 BackColor = Color.Transparent,
@@ -1841,7 +1761,7 @@ namespace yolotest
 
             StringBuilder sb = new StringBuilder();
             sb.AppendLine(string.Format("· 新增图片：{0} 张（已复制到训练图片目录，原图未移动未删除）", result.AddedImageCount));
-            sb.AppendLine(string.Format("· 新增标注：{0} 张（其中空标签正常图 {1} 张）", result.AddedLabelCount, result.EmptyNormalCount));
+            sb.AppendLine(string.Format("· 新增标注：{0} 张（其中空标签正常图 {1} 张；已在数据集「标注/」的无需重复写入）", result.AddedLabelCount, result.EmptyNormalCount));
             sb.AppendLine(string.Format("· 更新已有标注：{0} 张（仅本轮用户明确编辑过的图覆盖更新）", result.UpdatedLabelCount));
             sb.AppendLine(string.Format("· 新登记 _人工标注.txt：{0} 张（保留原有名单并去重）", result.RegisteredManualCount));
             sb.AppendLine(string.Format("· 跳过未核对：{0} 张（纯模型检出或未核对，未入库、未登记人工）", result.SkippedUnverifiedCount));

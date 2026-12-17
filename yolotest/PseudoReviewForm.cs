@@ -13,7 +13,7 @@ namespace yolotest
 {
     /// <summary>
     /// 伪标签核对编辑器：逐张打开模型自动标注的图，直接在图上改框（挪/缩放/新增/删除/整张标为正常），
-    /// 保存回 YOLO .txt。已核对的图记在 outDir\_已核对.txt，下次打开能看出进度。
+    /// 保存回 YOLO .txt 并同步到训练标注目录（默认 数据集/标注）。已核对的图记在 outDir\_已核对.txt。
     /// </summary>
     public class PseudoReviewForm : Form
     {
@@ -22,7 +22,7 @@ namespace yolotest
         private readonly List<Box> _boxes = new List<Box>();
         private readonly HashSet<string> _reviewed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private readonly string _reviewFile;
-        private readonly string _mergeDir;                       // 训练用的合并目录（标注-训练）
+        private readonly string _mergeDir;                       // 同步目标标注目录（默认 数据集/标注）
         private readonly HashSet<string> _manualSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private List<string> _clsNames;
 
@@ -48,25 +48,34 @@ namespace yolotest
             public float H { get { return Math.Abs(y2 - y1); } }
         }
 
-        public PseudoReviewForm(string imgDir, string lblDir, string outDir)
+        public PseudoReviewForm(string imgDir, string lblDir, string outDir, string mergeDir = null)
         {
             _imgDir = imgDir;
             _lblDir = lblDir;
             _outDir = outDir;
             _reviewFile = Path.Combine(outDir, "_已核对.txt");
-            // 类别名：优先用人工标注目录的 classes.txt，没有再看输出目录
+            // 类别名：优先用标注目录的 classes.txt，没有再看输出目录
             _clsNames = ClassNames.Load(_lblDir);
             if (_clsNames.Count == 0) _clsNames = ClassNames.Load(_outDir);
 
-            // 训练用的合并目录 = 输出目录的同级「标注-训练」；核对保存时同步过去，改完直接能重训。
-            // 增量模式下标注目录本身就是「标注-训练」（可能和输出目录不在同一父目录），直接认它。
+            // 同步目标目录：优先使用调用方显式指定的合并目录（单数据集下即 数据集/标注），
+            // 否则兼容旧结构自动识别「标注 / 标注-训练 / 含 _人工标注.txt 的目录」。
             try
             {
                 string outFull = Path.GetFullPath(outDir).TrimEnd('\\', '/');
-                if (!string.IsNullOrEmpty(lblDir) && Directory.Exists(lblDir) &&
-                    (string.Equals(Path.GetFileName(Path.GetFullPath(lblDir).TrimEnd('\\', '/')), "标注-训练", StringComparison.OrdinalIgnoreCase) ||
-                     File.Exists(Path.Combine(lblDir, "_人工标注.txt"))))
-                    _mergeDir = lblDir;
+                if (!string.IsNullOrWhiteSpace(mergeDir) &&
+                    !string.Equals(Path.GetFullPath(mergeDir).TrimEnd('\\', '/'), outFull, StringComparison.OrdinalIgnoreCase))
+                {
+                    _mergeDir = mergeDir;
+                }
+                if (string.IsNullOrEmpty(_mergeDir) && !string.IsNullOrEmpty(lblDir) && Directory.Exists(lblDir))
+                {
+                    string lblName = Path.GetFileName(Path.GetFullPath(lblDir).TrimEnd('\\', '/'));
+                    if (string.Equals(lblName, DatasetManager.SubLabels, StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(lblName, "标注-训练", StringComparison.OrdinalIgnoreCase) ||
+                        File.Exists(Path.Combine(lblDir, "_人工标注.txt")))
+                        _mergeDir = lblDir;
+                }
                 if (string.IsNullOrEmpty(_mergeDir))
                 {
                     string parent = Path.GetDirectoryName(outFull);
@@ -83,7 +92,7 @@ namespace yolotest
                     if (File.Exists(manFile))
                         foreach (string ln in File.ReadAllLines(manFile, Encoding.UTF8))
                         {
-                            string s = ln.Trim();
+                            string s = ln.Trim().TrimStart('\uFEFF');
                             if (s.Length > 0) _manualSet.Add(s);
                         }
                 }
@@ -122,6 +131,7 @@ namespace yolotest
 
         private void BuildUi()
         {
+            string mergeName = string.IsNullOrEmpty(_mergeDir) ? "标注" : Path.GetFileName(_mergeDir.TrimEnd('\\', '/'));
             var lblTitle = new Label
             {
                 Text = "步骤 2 · 核对并修改伪标签", Font = Ui.Font(14F, FontStyle.Bold), ForeColor = Ui.Text,
@@ -129,7 +139,7 @@ namespace yolotest
             };
             var lblSub = new Label
             {
-                Text = "这一步干什么：模型先替未标图片自动画了框（伪标签），请逐张检查——画偏了拖动改框、漏标了在空白处拖新框、误报了删除或标为正常图；保存后自动同步进「标注-训练」。",
+                Text = "这一步干什么：模型先替未标图片自动画了框（伪标签），请逐张检查——画偏了拖动改框、漏标了在空白处拖新框、误报了删除或标为正常图；保存后自动同步进「" + mergeName + "」目录。",
                 Font = Ui.Font(8.5F), ForeColor = Ui.Muted, BackColor = Color.Transparent,
                 AutoSize = false, AutoEllipsis = true, Location = new Point(16, 40), Size = new Size(1248, 22),
                 Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
@@ -236,7 +246,7 @@ namespace yolotest
 
             _tip = new ToolTip { AutoPopDelay = 18000, InitialDelay = 250 };
             _tip.SetToolTip(_btnNormal, "清空此图全部框并保存为空 .txt，告诉电脑「这张图没有缺陷」，能有效减少误报。");
-            _tip.SetToolTip(_btnSaveNext, "保存当前修改（自动同步到「标注-训练」目录）并切换到下一张待核对图片。");
+            _tip.SetToolTip(_btnSaveNext, "保存当前修改（已合并的图自动同步回「" + mergeName + "」目录）并切换到下一张待核对图片。");
             _tip.SetToolTip(_cboCls, "设置新画框或当前选中框的缺陷类别；在标注目录放 classes.txt 可显示中文名称。");
 
             Controls.Add(_canvas);
@@ -281,9 +291,8 @@ namespace yolotest
                 _bases.Clear();
                 if (!Directory.Exists(_imgDir) || !Directory.Exists(_outDir)) return;
                 // 要从核对清单里排除的是「真人工标注」的图：
-                // - 标注目录是人工目录时，里面每个 .txt 都是人工标的；
-                // - 增量模式下标注目录就是「标注-训练」，里面还包含刚合并进来的本轮伪标签，
-                //   若全排除清单会变空，所以只排除 _人工标注.txt 里记录的真人工图。
+                // - 统一/增量模式下 _lblDir == _mergeDir，目录里既含人工标注又含已并入的伪标签，
+                //   因此只排除 _人工标注.txt 里记录的真人工图，避免清单变空。
                 var manual = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 bool lblIsMerge = !string.IsNullOrEmpty(_mergeDir) && !string.IsNullOrEmpty(_lblDir) &&
                     string.Equals(Path.GetFullPath(_lblDir).TrimEnd('\\', '/'),
@@ -433,7 +442,7 @@ namespace yolotest
                         bx.cls, cx, cy, bw, bh));
                 }
                 File.WriteAllText(Path.Combine(_outDir, b + ".txt"), sb.ToString(), new UTF8Encoding(false));
-                // 同步到训练用的合并标注目录（人工标注的图以人工目录为准，不覆盖）
+                // 同步到训练标注目录（人工标注的图以人工目录为准，不覆盖）
                 if (!string.IsNullOrEmpty(_mergeDir) && !_manualSet.Contains(b))
                 {
                     try
@@ -444,6 +453,7 @@ namespace yolotest
                     }
                     catch { }
                 }
+                DatasetManager.NotifyCountsInvalidated();
             }
             catch (Exception ex)
             {

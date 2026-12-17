@@ -14,8 +14,9 @@ using System.Windows.Forms;
 namespace yolotest
 {
     /// <summary>
-    /// 缺陷检测页：单张/多选/文件夹导入 → 选标注保存目录/ROI/模型 → 逐张流式调 detect_server.py（常驻）或 detect.py（回退）→
-    /// 边检边看边标注（画框/移框/缩角/删框/改类别/标为正常）、切图自动保存 YOLO .txt、多场景竞态保护。
+    /// 缺陷检测页：默认读取全局数据集「待检/」（也支持单选/多选/任意文件夹）→ 标注保存默认写入数据集「标注/」→
+    /// 逐张流式调 detect_server.py（常驻）或 detect.py（回退）→ 边检边看边标注、切图自动保存、多场景竞态保护、
+    /// 隐藏已标注过滤、单图重检、一键合并到训练集。
     /// </summary>
     public partial class DetectForm : Form
     {
@@ -32,9 +33,12 @@ namespace yolotest
         private float[] _roiNorm;          // 归一化检测区域 [x1,y1,x2,y2]，null = 全图
         private Font _listBoldFont;
 
-        // 第 2 阶段：标注保存目录、类别与编辑联动
+        // 标注保存目录、类别与编辑联动（单数据集模式下默认绑定 数据集/标注）
         private string _labelSaveDir;
         private bool _userPickedLabelDir;
+        private string _legacyRememberedLabelDir;
+        private bool _initialPendingLoaded;
+        private bool _pendingDatasetRefreshAfterDetect;
         private List<string> _classNames = new List<string>();
         private bool _hasSaveDirClassesFile;
         private readonly Dictionary<int, string> _modelClassNames = new Dictionary<int, string>();
@@ -59,7 +63,7 @@ namespace yolotest
             return Path.Combine(AppEnv.Root, "roi.json");
         }
 
-        // ---- 检测页标注保存目录持久化：存在 %APPDATA%\YoloPOC\detect_settings.json ----
+        // ---- 检测页过滤与临时目录偏好持久化：存在 %APPDATA%\YoloPOC\detect_settings.json ----
 
         private string DetectSettingsPath()
         {
@@ -97,7 +101,7 @@ namespace yolotest
             LoadRoi();
             btnClearRoi.Enabled = _roiNorm != null;
 
-            // 标注保存目录与类别名
+            // 标注保存目录、过滤开关与类别名
             LoadDetectSettings();
             ReloadClassNames();
 
@@ -113,10 +117,13 @@ namespace yolotest
             SetupTooltips();
             lblImagesEmpty.BringToFront();
             lblListEmpty.BringToFront();
+            UpdateEmptyStateHints();
             UpdateSummaryBar();
             UpdateActionButtons();
             UpdateAnnotControls();
             UpdateAnnotHint();
+
+            DatasetManager.DatasetChanged += OnGlobalDatasetChanged;
 
             // 后台预先把常驻检测进程（含模型与 GPU 预热）拉起来，
             // 这样第一次点「开始检测缺陷」不用再等 8~10 秒的冷启动
@@ -131,8 +138,19 @@ namespace yolotest
             });
         }
 
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
+            if (!_initialPendingLoaded)
+            {
+                _initialPendingLoaded = true;
+                TryAutoLoadDatasetPending(false);
+            }
+        }
+
         private void DisposeExtraResources()
         {
+            DatasetManager.DatasetChanged -= OnGlobalDatasetChanged;
             if (_batchCts != null)
             {
                 try { _batchCts.Cancel(); } catch { }
@@ -146,14 +164,149 @@ namespace yolotest
             }
         }
 
+        private void OnGlobalDatasetChanged(object sender, EventArgs e)
+        {
+            if (IsDisposed) return;
+            if (InvokeRequired)
+            {
+                try { BeginInvoke((Action)(() => OnGlobalDatasetChanged(sender, e))); } catch { }
+                return;
+            }
+            if (_detecting)
+            {
+                _pendingDatasetRefreshAfterDetect = true;
+                SetStatus("全局数据集已切换，待当前检测完成后将自动切换到新数据集");
+                return;
+            }
+
+            // 切换数据集前先自动保存当前未落盘的改动
+            viewer.CancelActiveEdit();
+            AutoSaveIfModified(CurrentItem, _currentIndex);
+
+            _userPickedLabelDir = false;
+            _labelSaveDir = DatasetManager.IsRootReady ? DatasetManager.LabelsDir : null;
+            _legacyRememberedLabelDir = null;
+            UpdateLabelDirDisplay();
+            SaveDetectSettings();
+            ReloadClassNames();
+
+            if (DatasetManager.IsRootReady)
+            {
+                TryAutoLoadDatasetPending(true);
+            }
+            else
+            {
+                ClearCurrentBatchToEmptyState();
+                SetStatus("尚未设置数据集文件夹：请先点击顶部「选择数据集」或「迁移旧目录」");
+            }
+        }
+
+        private void ClearCurrentBatchToEmptyState()
+        {
+            _batchGeneration++;
+            _items.Clear();
+            _visibleIndices.Clear();
+            _currentIndex = -1;
+            _lastActiveItemIndex = -1;
+            _loadedViewerPath = null;
+
+            viewer.CancelActiveEdit();
+            viewer.ClearImage();
+            viewer.RoiRect = null;
+            viewer.Markers.Clear();
+            viewer.AnnotBoxes.Clear();
+            viewer.SelectedBoxIndex = -1;
+            viewer.Invalidate();
+
+            _suppressImageListSelect = true;
+            try { lstImages.Items.Clear(); }
+            finally { _suppressImageListSelect = false; }
+
+            _suppressDetListSelect = true;
+            try { lstDetections.Items.Clear(); }
+            finally { _suppressDetListSelect = false; }
+
+            txtImagePath.Text = "";
+            lblPageIndex.Text = "未导入";
+            btnPrev.Enabled = false;
+            btnNext.Enabled = false;
+            lblCurrentFile.Text = "";
+            lblListTitle.Text = "当前图缺陷明细（点击定位）";
+            lblListEmpty.Text = "导入并检测后，此处显示当前图片的缺陷列表。\r\n点击任意一条，左侧大图会自动放大定位到该缺陷处。";
+            lblListEmpty.Visible = true;
+            UpdateEmptyStateHints();
+            UpdateSummaryBar();
+            UpdateActionButtons();
+            UpdateAnnotControls();
+            UpdateAnnotHint();
+        }
+
+        private void UpdateEmptyStateHints()
+        {
+            if (_items.Count > 0) return;
+            if (DatasetManager.IsRootReady)
+            {
+                lblImagesEmpty.Text =
+                    "数据集「待检/」目录暂无待检图片\r\n\r\n" +
+                    "· 把新图放入「" + DatasetManager.PendingDir + "」后点「载入待检」\r\n" +
+                    "· 或点「选择待检图片 / 选择文件夹」导入任意位置图片";
+            }
+            else
+            {
+                lblImagesEmpty.Text =
+                    "尚未设置数据集文件夹\r\n\r\n" +
+                    "· 推荐先点击顶部「选择数据集」或「迁移旧目录」\r\n" +
+                    "· 也可直接点「选择待检图片 / 选择文件夹」临时看图检测";
+            }
+            lblImagesEmpty.Visible = true;
+        }
+
+        private void TryAutoLoadDatasetPending(bool clearIfEmpty)
+        {
+            if (!DatasetManager.IsRootReady)
+            {
+                UpdateEmptyStateHints();
+                if (!string.IsNullOrEmpty(_legacyRememberedLabelDir))
+                {
+                    SetStatus("检测到旧版标注保存目录「" + Path.GetFileName(_legacyRememberedLabelDir) +
+                              "」，为防指错目录已停用默认写入；请先点顶部「迁移旧目录」或「选择数据集」");
+                }
+                return;
+            }
+
+            List<string> pendingImgs = DatasetManager.ListImageFiles(DatasetManager.PendingDir);
+            if (pendingImgs.Count > 0)
+            {
+                _lastImageFolder = DatasetManager.PendingDir;
+                ImportImages(pendingImgs, true);
+                if (!string.IsNullOrEmpty(_legacyRememberedLabelDir))
+                {
+                    SetStatus(lblDetectStatus.Text + "｜提示：检测到旧目录「" + Path.GetFileName(_legacyRememberedLabelDir) + "」仍有历史标注，可点顶部「迁移旧目录」安全并入");
+                    _legacyRememberedLabelDir = null;
+                }
+            }
+            else
+            {
+                if (clearIfEmpty) ClearCurrentBatchToEmptyState();
+                else UpdateEmptyStateHints();
+
+                string legacyNote = !string.IsNullOrEmpty(_legacyRememberedLabelDir)
+                    ? "｜提示：旧目录「" + Path.GetFileName(_legacyRememberedLabelDir) + "」仍有历史标注，可点顶部「迁移旧目录」并入"
+                    : "";
+                _legacyRememberedLabelDir = null;
+                SetStatus("已绑定数据集「待检/」与「标注/」：当前「待检/」暂无图片，放入新图后点「载入待检」或选择任意图片" + legacyNote);
+            }
+        }
+
         private void SetupTooltips()
         {
             if (components == null) components = new System.ComponentModel.Container();
             var tip = new ToolTip(components) { AutoPopDelay = 20000, InitialDelay = 220, ReshowDelay = 120 };
-            tip.SetToolTip(btnPickImage, "打开待检图片：支持单选，也可按住 Ctrl 或 Shift 多选多张图片（png / jpg / jpeg / bmp）。");
-            tip.SetToolTip(btnPickFolder, "选择一个文件夹，自动导入该文件夹顶层全部图片（不扫描子文件夹，按文件名自然排序）。");
-            tip.SetToolTip(txtLabelDir, "标注 .txt 的保存目录：默认在图片目录同级自动建「标注-检测修正」，不会写进原图目录污染样品图片。");
-            tip.SetToolTip(btnPickLabelDir, "选择标注 .txt 与 classes.txt 的保存目录（会自动记住上次选择；切图时自动保存已改动标注）。");
+            tip.SetToolTip(btnLoadPending, "一键载入当前数据集「待检/」目录中的全部图片（按文件名自然排序）。");
+            tip.SetToolTip(btnPickImage, "打开待检图片：默认定位到数据集「待检/」，也可单选或按 Ctrl/Shift 多选任意位置图片。");
+            tip.SetToolTip(btnPickFolder, "选择任意文件夹，导入该文件夹顶层全部图片（不扫描子文件夹，按文件名自然排序）。");
+            tip.SetToolTip(txtLabelDir, "标注 .txt 的保存目录：默认绑定全局数据集「标注/」目录（与训练、伪标签和隐藏已标注过滤统一）。");
+            tip.SetToolTip(btnPickLabelDir, "临时更换本页标注保存目录（默认使用全局数据集「标注/」，切换全局数据集后自动恢复同步）。");
             tip.SetToolTip(btnPrev, "切换到上一张图片（也可按键盘 ← 左方向键；若当前图已改框会自动保存）。");
             tip.SetToolTip(btnNext, "切换到下一张图片（也可按键盘 → 右方向键；若当前图已改框会自动保存）。");
             tip.SetToolTip(cboModel,
@@ -167,7 +320,7 @@ namespace yolotest
             tip.SetToolTip(btnStop, "停止当前批量检测（等待当前这一张完成后停下，已完成的结果和你的标注修改会保留）。");
             tip.SetToolTip(btnRedetectCurrent, "只用当前模型与检测区域重新检测当前界面这一张图，其余图片保持不变；若当前图已有人工标注会先弹窗确认。");
             tip.SetToolTip(btnRedetectAll, "清空尚未人工标注的检测结果并从头重测（已标注或已改框的图片会自动跳过受保护）。");
-            tip.SetToolTip(chkHideAnnotated, "开启后右侧清单和翻页只显示尚未标注的图片；批量检测和「合并到训练集」仍按全部图片处理，不会漏检或漏合并。");
+            tip.SetToolTip(chkHideAnnotated, "开启后右侧清单和翻页只显示尚未在「数据集/标注」中标注的图片；批量检测和「合并到训练集」仍按全部图片处理。");
             tip.SetToolTip(lstImages, "显示每张图片的检测与标注状态；点击任意一行可切换查看（切走前会自动保存改动）。");
             tip.SetToolTip(lstDetections, "点击任意一条缺陷记录，左侧大图会自动放大定位到该缺陷处。");
             tip.SetToolTip(cboEditClass, "设置新画框的缺陷类别；若已选中某个框，切换后会同步修改该框类别（顺序与 classes.txt 一致）。");
@@ -177,7 +330,7 @@ namespace yolotest
             tip.SetToolTip(btnToggleMode, "切换左键交互：「编辑框:开」时左键画框/移框/缩角、右键平移；「仅拖看图」时左键直接拖动看图。");
         }
 
-        /// <summary>顶栏四行紧凑 8px 网格布局：图片双入口 / 标注保存目录 / 模型+区域 / 状态+重检当前图+重检全部+停止+开始</summary>
+        /// <summary>顶栏四行紧凑 8px 网格布局：待检导入 / 标注保存与合并 / 模型+区域 / 状态+重检当前图+重检全部+停止+开始</summary>
         private void LayoutTop()
         {
             if (cardTop == null || btnPickImage == null) return;
@@ -186,19 +339,21 @@ namespace yolotest
             int right = W - padX;
             int fieldLeft = 84;
 
-            // 第一行：待检图片 + 选择待检图片（可多选） + 选择文件夹
+            // 第一行：待检图片 + 载入待检 + 选择待检图片 + 选择文件夹
             int row1 = 14;
             btnPickFolder.Top = row1;
             btnPickFolder.Left = right - btnPickFolder.Width;
             btnPickImage.Top = row1;
             btnPickImage.Left = btnPickFolder.Left - Ui.SpaceSm - btnPickImage.Width;
+            btnLoadPending.Top = row1;
+            btnLoadPending.Left = btnPickImage.Left - Ui.SpaceSm - btnLoadPending.Width;
             txtImagePath.Top = row1;
             txtImagePath.Left = fieldLeft;
-            txtImagePath.Width = Math.Max(120, btnPickImage.Left - Ui.SpaceSm - txtImagePath.Left);
+            txtImagePath.Width = Math.Max(100, btnLoadPending.Left - Ui.SpaceSm - txtImagePath.Left);
             lblImage.Left = padX;
             lblImage.Top = row1 + (txtImagePath.Height - lblImage.Height) / 2;
 
-            // 第二行：标注保存目录 + 选择保存目录
+            // 第二行：标注保存目录 + 选择保存目录（MergeLoad 会并排加入 合并到训练集）
             int row2 = 50;
             btnPickLabelDir.Top = row2;
             btnPickLabelDir.Left = right - btnPickLabelDir.Width;
@@ -318,56 +473,70 @@ namespace yolotest
             lblDetectStatus.ForeColor = error ? Ui.Danger : Ui.Muted;
         }
 
-        // ---- 标注保存目录与过滤偏好读写 ----
+        // ---- 标注保存目录与过滤偏好读写（单数据集下默认写 数据集/标注，退役旧「标注-检测修正」）----
 
         private void LoadDetectSettings()
         {
             _labelSaveDir = null;
             _userPickedLabelDir = false;
+            _legacyRememberedLabelDir = null;
             _hideAnnotated = false;
+
+            string oldRememberedDir = null;
             try
             {
                 string p = DetectSettingsPath();
-                if (!File.Exists(p))
+                if (File.Exists(p))
                 {
-                    SyncFilterCheckBoxUi();
-                    UpdateLabelDirDisplay();
-                    return;
-                }
-                Dictionary<string, object> d = new JavaScriptSerializer()
-                    .Deserialize<Dictionary<string, object>>(File.ReadAllText(p, Encoding.UTF8));
-                if (d != null)
-                {
-                    object v;
-                    if (d.TryGetValue("userPickedLabelDir", out v) && v != null)
+                    Dictionary<string, object> d = new JavaScriptSerializer()
+                        .Deserialize<Dictionary<string, object>>(File.ReadAllText(p, Encoding.UTF8));
+                    if (d != null)
                     {
-                        bool b;
-                        if (bool.TryParse(v.ToString(), out b)) _userPickedLabelDir = b;
-                    }
-                    if (d.TryGetValue("labelDir", out v) && v != null)
-                    {
-                        string dir = v.ToString().Trim();
-                        if (!string.IsNullOrEmpty(dir))
+                        object v;
+                        if (d.TryGetValue("labelDir", out v) && v != null)
                         {
-                            string root = null;
-                            try { root = Path.GetPathRoot(dir); } catch { }
-                            if (!string.IsNullOrEmpty(root) && Directory.Exists(root))
-                                _labelSaveDir = dir;
+                            string dir = DatasetManager.NormalizeDir(v.ToString());
+                            if (!string.IsNullOrEmpty(dir)) oldRememberedDir = dir;
                         }
-                    }
-                    if (d.TryGetValue("hideAnnotated", out v) && v != null)
-                    {
-                        bool h;
-                        if (bool.TryParse(v.ToString(), out h)) _hideAnnotated = h;
+                        if (d.TryGetValue("hideAnnotated", out v) && v != null)
+                        {
+                            bool h;
+                            if (bool.TryParse(v.ToString(), out h)) _hideAnnotated = h;
+                        }
                     }
                 }
             }
             catch
             {
-                _labelSaveDir = null;
-                _userPickedLabelDir = false;
                 _hideAnnotated = false;
             }
+
+            if (DatasetManager.IsRootReady)
+            {
+                // 全局数据集就绪时统一默认写入 数据集/标注；若旧配置记住的目录（如 标注-检测修正）仍有 .txt，提示迁移而非继续写入旧目录
+                _labelSaveDir = DatasetManager.LabelsDir;
+                _userPickedLabelDir = false;
+                if (!string.IsNullOrEmpty(oldRememberedDir) &&
+                    !DatasetManager.IsSamePath(oldRememberedDir, _labelSaveDir) &&
+                    Directory.Exists(oldRememberedDir) &&
+                    DatasetManager.ListLabelFiles(oldRememberedDir).Count > 0)
+                {
+                    _legacyRememberedLabelDir = oldRememberedDir;
+                }
+            }
+            else
+            {
+                // 未设全局数据集时，绝不静默指回退役的「标注-检测修正」目录；有历史标注则记住用于提示迁移
+                _labelSaveDir = null;
+                _userPickedLabelDir = false;
+                if (!string.IsNullOrEmpty(oldRememberedDir) &&
+                    Directory.Exists(oldRememberedDir) &&
+                    DatasetManager.ListLabelFiles(oldRememberedDir).Count > 0)
+                {
+                    _legacyRememberedLabelDir = oldRememberedDir;
+                }
+            }
+
             SyncFilterCheckBoxUi();
             UpdateLabelDirDisplay();
         }
@@ -391,9 +560,12 @@ namespace yolotest
         {
             try
             {
+                string persistedDir = DatasetManager.IsRootReady
+                    ? DatasetManager.LabelsDir
+                    : (_userPickedLabelDir ? (_labelSaveDir ?? "") : "");
                 Dictionary<string, object> d = new Dictionary<string, object>
                 {
-                    { "labelDir", _labelSaveDir ?? "" },
+                    { "labelDir", persistedDir },
                     { "userPickedLabelDir", _userPickedLabelDir },
                     { "hideAnnotated", _hideAnnotated },
                 };
@@ -405,49 +577,59 @@ namespace yolotest
         private void UpdateLabelDirDisplay()
         {
             if (txtLabelDir == null) return;
-            txtLabelDir.Text = string.IsNullOrEmpty(_labelSaveDir)
-                ? "（导入图片后自动设为同级「标注-检测修正」，或点右侧选择）"
-                : _labelSaveDir;
+            if (!string.IsNullOrEmpty(_labelSaveDir))
+            {
+                txtLabelDir.Text = _labelSaveDir;
+            }
+            else if (DatasetManager.IsRootReady)
+            {
+                txtLabelDir.Text = DatasetManager.LabelsDir;
+            }
+            else
+            {
+                txtLabelDir.Text = "（请先在顶部选择「数据集文件夹」或「迁移旧目录」；也可点右侧临时选保存目录）";
+            }
         }
 
-        /// <summary>默认保存到待检图片同级的「标注-检测修正」目录，绝不默认写入原图目录</summary>
-        private static string ResolveDefaultLabelDir(string firstImagePath)
+        private bool EnsureLabelSaveDirReady(bool promptIfMissing)
         {
-            try
+            if (_userPickedLabelDir && !string.IsNullOrWhiteSpace(_labelSaveDir))
+                return true;
+
+            if (DatasetManager.IsRootReady)
             {
-                if (!string.IsNullOrEmpty(firstImagePath))
-                {
-                    string imgDir = Path.GetDirectoryName(Path.GetFullPath(firstImagePath));
-                    if (!string.IsNullOrEmpty(imgDir))
-                    {
-                        DirectoryInfo parent = Directory.GetParent(imgDir);
-                        if (parent != null)
-                            return Path.Combine(parent.FullName, "标注-检测修正");
-                        return Path.Combine(imgDir, "标注-检测修正");
-                    }
-                }
+                _labelSaveDir = DatasetManager.LabelsDir;
+                UpdateLabelDirDisplay();
+                return true;
             }
-            catch { }
-            return Path.Combine(AppEnv.Root, "标注-检测修正");
+
+            if (!string.IsNullOrWhiteSpace(_labelSaveDir))
+                return true;
+
+            if (!promptIfMissing)
+                return false;
+
+            using (FolderBrowserDialog dlg = new FolderBrowserDialog())
+            {
+                dlg.Description = "尚未设置全局「数据集文件夹」：请为本次标注选择一个保存目录（推荐先在顶部「选择数据集」统一管理）";
+                dlg.ShowNewFolderButton = true;
+                if (dlg.ShowDialog(this) != DialogResult.OK || string.IsNullOrWhiteSpace(dlg.SelectedPath))
+                    return false;
+                _labelSaveDir = DatasetManager.NormalizeDir(dlg.SelectedPath);
+                _userPickedLabelDir = true;
+                UpdateLabelDirDisplay();
+                SaveDetectSettings();
+                return true;
+            }
         }
 
-        private void EnsureLabelSaveDirReady(string firstImagePath)
+        /// <summary>解析单张图片对应的标注 .txt 路径（供 Rescan / Save / Merge 全链路统一使用，防同名不同图覆盖）。</summary>
+        internal string ResolveLabelPathForItem(string imagePath)
         {
-            if (!_userPickedLabelDir || string.IsNullOrWhiteSpace(_labelSaveDir))
-            {
-                if (!string.IsNullOrEmpty(firstImagePath))
-                {
-                    _labelSaveDir = ResolveDefaultLabelDir(firstImagePath);
-                    UpdateLabelDirDisplay();
-                    SaveDetectSettings();
-                }
-                else if (string.IsNullOrWhiteSpace(_labelSaveDir))
-                {
-                    _labelSaveDir = Path.Combine(AppEnv.Root, "标注-检测修正");
-                    UpdateLabelDirDisplay();
-                    SaveDetectSettings();
-                }
-            }
+            if (string.IsNullOrWhiteSpace(imagePath) || string.IsNullOrWhiteSpace(_labelSaveDir))
+                return null;
+            DetectLabelResolution res = DatasetManager.ResolveDetectLabelPath(imagePath, _labelSaveDir);
+            return res == null ? null : res.LabelPath;
         }
 
         private void btnPickLabelDir_Click(object sender, EventArgs e)
@@ -459,7 +641,7 @@ namespace yolotest
 
             using (FolderBrowserDialog dlg = new FolderBrowserDialog())
             {
-                dlg.Description = "选择标注 .txt 保存目录（建议与原图目录分开；切图时会自动保存修改）";
+                dlg.Description = "临时选择标注 .txt 保存目录（默认自动同步全局数据集「标注/」目录）";
                 dlg.ShowNewFolderButton = true;
                 if (!string.IsNullOrEmpty(_labelSaveDir))
                 {
@@ -478,11 +660,11 @@ namespace yolotest
                 }
                 if (dlg.ShowDialog(this) != DialogResult.OK) return;
 
-                string chosen = dlg.SelectedPath;
+                string chosen = DatasetManager.NormalizeDir(dlg.SelectedPath);
                 if (string.IsNullOrWhiteSpace(chosen)) return;
 
                 _labelSaveDir = chosen;
-                _userPickedLabelDir = true;
+                _userPickedLabelDir = !(DatasetManager.IsRootReady && DatasetManager.IsSamePath(chosen, DatasetManager.LabelsDir));
                 UpdateLabelDirDisplay();
                 SaveDetectSettings();
 
@@ -501,7 +683,7 @@ namespace yolotest
             }
         }
 
-        // ---- 类别名称加载（classes.txt 优先，其次项目标注配置与模型元数据）----
+        // ---- 类别名称加载（classes.txt 优先，其次全局数据集标注目录与模型元数据）----
 
         private void AddCandidateLabelDirs(List<string> dirs, string jsonPath, params string[] keys)
         {
@@ -540,10 +722,13 @@ namespace yolotest
                 }
             }
 
-            // 2. 保存目录尚无 classes.txt 时，尝试从项目已有标注目录继承
+            // 2. 保存目录尚无 classes.txt 时，优先从全局数据集「标注/」再从项目候选目录继承
             if (!_hasSaveDirClassesFile)
             {
                 List<string> candidates = new List<string>();
+                if (DatasetManager.IsRootReady)
+                    candidates.Add(DatasetManager.LabelsDir);
+
                 if (_items.Count > 0 && !string.IsNullOrEmpty(_items[0].FilePath))
                 {
                     try
@@ -552,9 +737,9 @@ namespace yolotest
                         DirectoryInfo parent = string.IsNullOrEmpty(imgDir) ? null : Directory.GetParent(imgDir);
                         if (parent != null)
                         {
+                            candidates.Add(Path.Combine(parent.FullName, DatasetManager.SubLabels));
                             candidates.Add(Path.Combine(parent.FullName, "标注-训练"));
                             candidates.Add(Path.Combine(parent.FullName, "标注-人工"));
-                            candidates.Add(Path.Combine(parent.FullName, "标注"));
                         }
                     }
                     catch { }
@@ -563,8 +748,6 @@ namespace yolotest
                 AddCandidateLabelDirs(candidates, Path.Combine(AppEnv.SettingsDir, "dataset.json"), "labels", "out");
                 AddCandidateLabelDirs(candidates, Path.Combine(AppEnv.SettingsDir, "settings.json"), "labels");
                 candidates.Add(AppEnv.Root);
-                candidates.Add(Path.Combine(AppEnv.Root, "标注-训练"));
-                candidates.Add(Path.Combine(AppEnv.Root, "标注-人工"));
 
                 for (int i = 0; i < candidates.Count; i++)
                 {
@@ -798,7 +981,7 @@ namespace yolotest
         }
 
         // 扫描时跳过的目录：虚拟环境/缓存里没有可用模型，递归进去只会拖慢界面
-        private static readonly string[] ModelSkipDirs = new[] { ".venv", "__pycache__", ".git", "检测结果" };
+        private static readonly string[] ModelSkipDirs = new[] { ".venv", "__pycache__", ".git", "检测结果", ".工作区" };
 
         /// <summary>递归扫描 root 下所有 .pt / .onnx 模型文件</summary>
         private static void CollectModelFiles(string dir, List<string> files)
@@ -834,7 +1017,6 @@ namespace yolotest
                 string t = cboModel.Items[i].ToString();
                 int tw = TextRenderer.MeasureText(t, cboModel.Font).Width + 24;
                 if (tw > w) w = tw;
-
             }
             cboModel.DropDownWidth = Math.Min(w, 1400);
         }
@@ -853,7 +1035,6 @@ namespace yolotest
             {
                 List<string> files = new List<string>();
                 CollectModelFiles(scriptDir, files);
-                // 排序：默认部署目录里的排最前（best 优先），其次其它训练结果（best 优先），预训练基础权重垫底
                 files.Sort((a, b) =>
                 {
                     int c = ModelRank(a, scriptDir).CompareTo(ModelRank(b, scriptDir));
@@ -866,12 +1047,9 @@ namespace yolotest
                 List<ModelItem> pretrained = new List<ModelItem>();
                 for (int j = 0; j < files.Count; j++)
                 {
-                    // 同一份权重常被复制成多份（训练输出目录一份 + 部署到 runs\poc\weights 一份），
-                    // 内容完全相同的只保留一项，避免下拉里出现一堆同名 best.pt
                     string md5 = FileMd5(files[j]);
                     if (!seen.Add(md5)) continue;
 
-                    // 显示相对 yolo-poc 的路径：模型文件都叫 best.pt，靠前面的目录区分训练批次
                     string rel = files[j].Substring(scriptDir.Length).TrimStart('\\', '/');
                     string note;
                     if (IsPretrainedBase(files[j], scriptDir))
@@ -884,7 +1062,6 @@ namespace yolotest
                     }
                     else
                     {
-                        // 训练产出：补上训练时间与 mAP，方便区分是哪一轮、哪个模型
                         string info = File.GetLastWriteTime(files[j]).ToString("MM-dd HH:mm");
                         string map = ReadRunMap(files[j]);
                         if (map != "") info += " · " + map;
@@ -905,7 +1082,6 @@ namespace yolotest
             bool savedMissing = false;
             if (!string.IsNullOrEmpty(keepPath))
             {
-                // 刷新列表时保持当前选中的模型（外部导入的模型不在扫描目录里，需要补回列表）
                 if (File.Exists(keepPath)) AddModelItem(keepPath, keepPath);
                 SelectModel(keepPath);
             }
@@ -1027,7 +1203,6 @@ namespace yolotest
             CollectModelFiles(folder, files);
             if (files.Count == 0) return null;
 
-            // 同一次训练会同时产出 best.pt 和 last.pt，优先 best
             List<string> best = new List<string>();
             for (int i = 0; i < files.Count; i++)
                 if (string.Equals(Path.GetFileName(files[i]), "best.pt", StringComparison.OrdinalIgnoreCase))
@@ -1038,7 +1213,6 @@ namespace yolotest
                         best.Add(files[i]);
             List<string> pool = best.Count > 0 ? best : files;
 
-            // 选中的父文件夹下可能有多轮训练结果，取最新修改的那个
             string newest = pool[0];
             DateTime newestTime = File.GetLastWriteTime(newest);
             for (int i = 1; i < pool.Count; i++)
@@ -1163,8 +1337,6 @@ namespace yolotest
                         AppEnv.ApplyPythonLaunch(psi, py);
                         _worker = new Process { StartInfo = psi };
                         _worker.Start();
-                        // .NET Framework 没有 StandardInputEncoding：手动用 UTF-8 包装 stdin，
-                        // 否则默认按系统 ANSI(GBK) 写，Python 的 UTF-8 模式会把中文路径读成乱码
                         _workerIn = new StreamWriter(_worker.StandardInput.BaseStream,
                             new UTF8Encoding(false)) { AutoFlush = true };
                         _workerOut = _worker.StandardOutput;
@@ -1180,7 +1352,6 @@ namespace yolotest
                     catch (TimeoutException) { KillWorker(); throw; }
                     catch (Exception ex)
                     {
-                        // 进程刚启动就退出（偶发的创建失败等）：稍等后重试
                         last = ex;
                         KillWorker();
                         if (attempt < 2) Thread.Sleep(400);
@@ -1213,7 +1384,7 @@ namespace yolotest
                     Task<string> read = _workerOut.ReadLineAsync();
                     if (!read.Wait(300000)) { KillWorker(); throw new TimeoutException("检测超时"); }
                     if (read.Result == null) { KillWorker(); throw new Exception("检测服务意外退出"); }
-                    if (!read.Result.StartsWith("{")) continue;   // 跳过可能的杂散日志行
+                    if (!read.Result.StartsWith("{")) continue;
                     return read.Result;
                 }
             }
@@ -1244,6 +1415,53 @@ namespace yolotest
             return false;
         }
 
+        private string GetPreferredBrowseDir()
+        {
+            if (!string.IsNullOrEmpty(_lastImageFolder) && Directory.Exists(_lastImageFolder))
+                return _lastImageFolder;
+            if (DatasetManager.IsRootReady && Directory.Exists(DatasetManager.PendingDir))
+                return DatasetManager.PendingDir;
+            return null;
+        }
+
+        private void btnLoadPending_Click(object sender, EventArgs e)
+        {
+            if (_detecting) return;
+            if (!DatasetManager.IsRootReady)
+            {
+                SetStatus("尚未设置数据集文件夹：请先点击顶部「选择数据集」或「迁移旧目录」", true);
+                MainForm host = FindHostMainForm();
+                if (host != null)
+                {
+                    DialogResult ans = MessageBox.Show(
+                        this,
+                        "尚未设置数据集文件夹，无法定位「待检/」目录。\n\n是否现在选择数据集文件夹？",
+                        "尚未设置数据集",
+                        MessageBoxButtons.OKCancel,
+                        MessageBoxIcon.Information);
+                    if (ans == DialogResult.OK)
+                        host.PromptSelectDataset();
+                }
+                return;
+            }
+
+            string pendingDir = DatasetManager.PendingDir;
+            if (!Directory.Exists(pendingDir))
+                DatasetManager.EnsureStandardDirs(DatasetManager.Root);
+
+            List<string> imgs = DatasetManager.ListImageFiles(pendingDir);
+            if (imgs.Count == 0)
+            {
+                SetStatus("数据集「待检/」目录暂无图片（" + pendingDir + "）：请先放入待检新图，或点「选择待检图片 / 选择文件夹」", true);
+                DatasetManager.NotifyCountsInvalidated();
+                return;
+            }
+
+            _lastImageFolder = pendingDir;
+            ImportImages(imgs, true);
+            DatasetManager.NotifyCountsInvalidated();
+        }
+
         private void btnPickImage_Click(object sender, EventArgs e)
         {
             if (_detecting) return;
@@ -1252,8 +1470,9 @@ namespace yolotest
                 dlg.Filter = "图片|*.png;*.jpg;*.jpeg;*.bmp|所有文件|*.*";
                 dlg.Title = "选择待检测图片（可按 Ctrl / Shift 多选）";
                 dlg.Multiselect = true;
-                if (!string.IsNullOrEmpty(_lastImageFolder) && Directory.Exists(_lastImageFolder))
-                    dlg.InitialDirectory = _lastImageFolder;
+                string initDir = GetPreferredBrowseDir();
+                if (!string.IsNullOrEmpty(initDir))
+                    dlg.InitialDirectory = initDir;
                 if (dlg.ShowDialog(this) != DialogResult.OK) return;
 
                 if (dlg.FileNames != null && dlg.FileNames.Length > 0)
@@ -1271,8 +1490,9 @@ namespace yolotest
             {
                 dlg.Description = "选择待检图片所在文件夹（仅导入顶层 png / jpg / jpeg / bmp 图片，不扫描子文件夹）";
                 dlg.ShowNewFolderButton = false;
-                if (!string.IsNullOrEmpty(_lastImageFolder) && Directory.Exists(_lastImageFolder))
-                    dlg.SelectedPath = _lastImageFolder;
+                string initDir = GetPreferredBrowseDir();
+                if (!string.IsNullOrEmpty(initDir))
+                    dlg.SelectedPath = initDir;
                 if (dlg.ShowDialog(this) != DialogResult.OK) return;
 
                 string folder = dlg.SelectedPath;
@@ -1308,7 +1528,7 @@ namespace yolotest
 
         /// <summary>
         /// 轻量扫描保存目录内的已有同名 .txt（只读几百字节文本，不解码 5120×5120 大图）。
-        /// 载入后标记 HasSavedLabel = true，避免被批量检测覆盖。
+        /// 结合 DatasetManager.ResolveDetectLabelPath 避开与「图片/」同名不同图的标注误读。
         /// </summary>
         private int RescanLabelDirForItems()
         {
@@ -1320,7 +1540,7 @@ namespace yolotest
                 DetectImageItem item = _items[i];
                 if (item.AnnotationsModified) continue;
 
-                string txtPath = YoloLabelIO.GetLabelPath(_labelSaveDir, item.FilePath);
+                string txtPath = ResolveLabelPathForItem(item.FilePath);
                 if (!string.IsNullOrEmpty(txtPath) && File.Exists(txtPath))
                 {
                     try
@@ -1456,8 +1676,7 @@ namespace yolotest
 
             if (_items.Count == 0)
             {
-                lblImagesEmpty.Text = "还没有导入待检图片\r\n\r\n· 点「选择待检图片」可单选或按 Ctrl/Shift 多选\r\n· 点「选择文件夹」可一次导入目录顶层全部图片";
-                lblImagesEmpty.Visible = true;
+                UpdateEmptyStateHints();
                 UpdateSummaryBar();
                 UpdateActionButtons();
                 return;
@@ -1580,6 +1799,16 @@ namespace yolotest
             }
         }
 
+        /// <summary>合并到训练集执行完毕后重新解析标注路径（含刚改名入库的冲突图）并刷新过滤与顶栏计数。</summary>
+        internal void RescanLabelsAndRefreshAfterMerge()
+        {
+            RescanLabelDirForItems();
+            RefreshFilterAfterExternalChange();
+            if (_currentIndex >= 0 && _currentIndex < _items.Count)
+                ShowImageAt(_currentIndex, false);
+            DatasetManager.NotifyCountsInvalidated();
+        }
+
         private void ImportImages(IEnumerable<string> rawPaths, bool fromFolder)
         {
             if (rawPaths == null) return;
@@ -1595,7 +1824,6 @@ namespace yolotest
                 return;
             }
 
-            // 去重并过滤不存在的路径；多选/文件夹时跳过非图片后缀，单选保留兜底错误提示
             bool filterExt = fromFolder || rawList.Count > 1;
             HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             List<string> clean = new List<string>();
@@ -1634,7 +1862,7 @@ namespace yolotest
             _lastActiveItemIndex = 0;
             _loadedViewerPath = null;
 
-            EnsureLabelSaveDirReady(clean[0]);
+            EnsureLabelSaveDirReady(false);
 
             for (int i = 0; i < clean.Count; i++)
             {
@@ -1655,12 +1883,12 @@ namespace yolotest
 
             if (_hideAnnotated && _visibleIndices.Count == 0)
             {
-                SetStatus(string.Format("✓ 已导入 {0} 张图片（保存目录均有已有标注 .txt，当前已隐藏；关闭「隐藏已标注图片」可查看）", _items.Count));
+                SetStatus(string.Format("✓ 已导入 {0} 张图片（标注目录均有已有标注 .txt，当前已隐藏；关闭「隐藏已标注图片」可查看）", _items.Count));
                 return;
             }
 
             string preloadNote = preloaded > 0
-                ? string.Format("（其中 {0} 张在保存目录已有标注 .txt，已载入且不会被检测覆盖{1}）",
+                ? string.Format("（其中 {0} 张已有标注 .txt，已载入且不会被检测覆盖{1}）",
                     preloaded,
                     _hideAnnotated ? string.Format("；已隐藏已标注，当前显示 {0}/{1} 张", _visibleIndices.Count, _items.Count) : "")
                 : "";
@@ -1668,7 +1896,7 @@ namespace yolotest
             if (_items.Count == 1)
                 SetStatus("✓ 已载入 1 张图片：滚轮缩放 / 右键平移 / 左键画框改标注。点「开始检测缺陷」或直接标注保存" + preloadNote);
             else if (fromFolder)
-                SetStatus(string.Format("✓ 已从文件夹导入 {0} 张图片（顶层自然排序）。点「开始检测缺陷」将逐张出结果{1}", _items.Count, preloadNote));
+                SetStatus(string.Format("✓ 已导入 {0} 张图片（自然排序）。点「开始检测缺陷」将逐张出结果{1}", _items.Count, preloadNote));
             else
                 SetStatus(string.Format("✓ 已导入 {0} 张图片。点「开始检测缺陷」将逐张出结果，检测中可随时切图看与改框{1}", _items.Count, preloadNote));
         }
@@ -2057,7 +2285,12 @@ namespace yolotest
         private bool SaveItemAnnotations(DetectImageItem item, int itemIdx, bool showFeedback)
         {
             if (item == null) return false;
-            EnsureLabelSaveDirReady(item.FilePath);
+            if (!EnsureLabelSaveDirReady(showFeedback))
+            {
+                if (showFeedback)
+                    SetStatus("尚未设置数据集或标注保存目录，标注未保存（请先在顶部「选择数据集」）", true);
+                return false;
+            }
 
             if (!EnsureImageDimensions(item))
             {
@@ -2072,16 +2305,30 @@ namespace yolotest
                 item.PendingNormBoxes = null;
             }
 
-            string txtPath = YoloLabelIO.GetLabelPath(_labelSaveDir, item.FilePath);
+            DetectLabelResolution resolved = DatasetManager.ResolveDetectLabelPath(item.FilePath, _labelSaveDir);
+            string txtPath = resolved == null ? null : resolved.LabelPath;
+            if (string.IsNullOrEmpty(txtPath))
+            {
+                if (showFeedback)
+                    SetStatus("保存标注失败：无法解析目标 .txt 路径", true);
+                return false;
+            }
+
             try
             {
+                if (resolved.IsCollisionStaging && DatasetManager.IsRootReady)
+                {
+                    DatasetManager.EnsureWorkspaceSubdir(DatasetManager.DetectStagingDir);
+                }
                 YoloLabelIO.SaveNormalized(txtPath, item.Boxes, item.ImageWidth, item.ImageHeight);
-                YoloLabelIO.EnsureClassesFile(_labelSaveDir, _classNames);
+                if (!resolved.IsCollisionStaging)
+                    YoloLabelIO.EnsureClassesFile(_labelSaveDir, _classNames);
 
                 item.AnnotationsModified = false;
                 item.HasSavedLabel = true;
                 item.SavedLabelPath = txtPath;
                 item.MarkedAsNormal = (item.Boxes == null || item.Boxes.Count == 0);
+                item.ErrorMessage = null;
                 if (item.Status != DetectItemStatus.Detecting)
                     item.Status = DetectItemStatus.Done;
 
@@ -2089,6 +2336,7 @@ namespace yolotest
                     RefreshImageListItem(itemIdx);
                 UpdateSummaryBar();
                 UpdateActionButtons();
+                DatasetManager.NotifyCountsInvalidated();
 
                 if (itemIdx == _currentIndex)
                 {
@@ -2100,9 +2348,19 @@ namespace yolotest
 
                 if (showFeedback)
                 {
-                    string desc = item.MarkedAsNormal
-                        ? "已标为正常并保存空标签：" + txtPath
-                        : string.Format("✓ 已保存 {0} 个标注框：{1}", item.Boxes.Count, txtPath);
+                    string desc;
+                    if (resolved.IsCollisionStaging)
+                    {
+                        desc = item.MarkedAsNormal
+                            ? "已标为正常并安全暂存（训练集已有同名不同图，点「合并到训练集」时将自动改名入库，绝不覆盖原标注）"
+                            : string.Format("✓ 已暂存 {0} 个标注框（训练集已有同名不同图，点「合并到训练集」时将自动改名入库，绝不覆盖原标注）", item.Boxes.Count);
+                    }
+                    else
+                    {
+                        desc = item.MarkedAsNormal
+                            ? "已标为正常并保存空标签：" + txtPath
+                            : string.Format("✓ 已保存 {0} 个标注框：{1}", item.Boxes.Count, txtPath);
+                    }
                     SetStatus(desc);
                 }
                 return true;
@@ -2342,7 +2600,9 @@ namespace yolotest
             if (total == 0)
             {
                 lblImagesTitle.Text = "图片结果清单（0 张）";
-                lblBatchSummary.Text = "支持多选图片或选择文件夹导入";
+                lblBatchSummary.Text = DatasetManager.IsRootReady
+                    ? "默认读取「数据集/待检」，也可手动选择图片"
+                    : "请先在顶部「选择数据集」，或点「选择待检图片」";
                 pbBatch.Maximum = 100;
                 pbBatch.Value = 0;
                 return;
@@ -2406,6 +2666,7 @@ namespace yolotest
         {
             if (_detecting)
             {
+                if (btnLoadPending != null) btnLoadPending.Enabled = false;
                 btnPickImage.Enabled = false;
                 btnPickFolder.Enabled = false;
                 btnPickLabelDir.Enabled = false;
@@ -2421,6 +2682,7 @@ namespace yolotest
                 return;
             }
 
+            if (btnLoadPending != null) btnLoadPending.Enabled = true;
             btnPickImage.Enabled = true;
             btnPickFolder.Enabled = true;
             btnPickLabelDir.Enabled = true;
@@ -2462,8 +2724,6 @@ namespace yolotest
             }
             else
             {
-                // 全部检完后主按钮不禁用：换了模型/ROI 后可直接点它重新检测
-                // （已人工标注或已编辑的图片仍受保护跳过，不会被覆盖）。
                 bool anyRedetectable = _items.Any(x => !x.IsAnnotationProtected);
                 btnDetect.Text = "重新检测";
                 btnDetect.Enabled = anyRedetectable;
@@ -2475,8 +2735,6 @@ namespace yolotest
 
         private void btnDetect_Click(object sender, EventArgs e)
         {
-            // 有待检图时只补检未完成的；全部检完时主按钮即「重新检测」，
-            // 重检全部未受标注保护的图片（换模型/ROI 后常用）。
             bool anyNeedsDetect = _items.Any(x => x.NeedsDetect);
             StartBatchDetect(!anyNeedsDetect && _items.Count > 0);
         }
@@ -2525,7 +2783,7 @@ namespace yolotest
             if (_detecting) return;
             if (_items.Count == 0)
             {
-                SetStatus("请先选择图片或文件夹", true);
+                SetStatus("请先点「载入待检」或选择待检图片/文件夹", true);
                 return;
             }
 
@@ -2554,7 +2812,6 @@ namespace yolotest
             {
                 DetectImageItem targetItem = _items[singleTargetIndex];
                 singleSnapshot = CaptureItemSnapshot(targetItem);
-                // 仅暂清内存保护标记以进入单图重检（保留原有框，若失败/取消会完整回滚，且不删除磁盘 .txt）
                 targetItem.AnnotationsModified = false;
                 targetItem.MarkedAsNormal = false;
                 targetItem.HasSavedLabel = false;
@@ -2620,8 +2877,16 @@ namespace yolotest
             ModelItem modelItem = cboModel.SelectedItem as ModelItem;
             string model = modelItem == null ? null : modelItem.Path;
             string scriptDir = AppEnv.Root;
-            string outDir = Path.Combine(scriptDir, "检测结果",
-                "app_" + DateTime.Now.ToString("yyyyMMdd_HHmmss"));
+            string outDir;
+            if (DatasetManager.IsRootReady)
+            {
+                string detectBase = DatasetManager.EnsureWorkspaceSubdir(DatasetManager.DetectWorkDir);
+                outDir = Path.Combine(detectBase, "app_" + DateTime.Now.ToString("yyyyMMdd_HHmmss"));
+            }
+            else
+            {
+                outDir = Path.Combine(scriptDir, "检测结果", "app_" + DateTime.Now.ToString("yyyyMMdd_HHmmss"));
+            }
             float[] roi = _roiNorm == null ? null : (float[])_roiNorm.Clone();
 
             int total = _items.Count;
@@ -2718,7 +2983,6 @@ namespace yolotest
                     }
                     else
                     {
-                        // 常驻服务不可用时单张回退一次性进程：慢几秒但保证能用，且不中断后续图片
                         try
                         {
                             string imagePath = item.FilePath;
@@ -2762,7 +3026,6 @@ namespace yolotest
                     }
                     else if (item.Status == DetectItemStatus.Detecting)
                     {
-
                         item.Status = DetectItemStatus.Done;
                     }
                 }
@@ -2861,7 +3124,6 @@ namespace yolotest
                 RefreshImageListItem(idx);
                 UpdateSummaryBar();
 
-                // 只在用户停留在当前图且未接管编辑时就地刷新框；绝不自动跳图，也绝不打断正在拖拽的框
                 if (idx == _currentIndex)
                 {
                     if (userTookOver)
@@ -2918,6 +3180,13 @@ namespace yolotest
             UpdateSummaryBar();
             UpdateActionButtons();
 
+            if (_pendingDatasetRefreshAfterDetect)
+            {
+                _pendingDatasetRefreshAfterDetect = false;
+                OnGlobalDatasetChanged(this, EventArgs.Empty);
+                return;
+            }
+
             if (singleMode)
             {
                 DetectImageItem sItem = _items[singleTargetIndex];
@@ -2945,7 +3214,6 @@ namespace yolotest
                 return;
             }
 
-            // 汇总最终状态栏反馈（按全部图片统计，过滤开启时补充显示数与总数）
             int doneCount = 0, normalCount = 0, totalDefects = 0, failedCount = 0, stoppedCount = 0;
             for (int i = 0; i < _items.Count; i++)
             {
@@ -2984,11 +3252,10 @@ namespace yolotest
                     return;
                 }
                 string tookTag = FormatCost(single.Seconds, single.Device);
-                string dirNote = string.IsNullOrEmpty(single.OverviewPath) ? "" : "    结果目录：" + Path.GetDirectoryName(single.OverviewPath);
                 int cnt = single.EffectiveBoxCount;
                 SetStatus(cnt == 0
-                    ? string.Format("检测完成：未发现缺陷 · {0}（可直接在左图补框或点「标为正常」）{1}", tookTag, dirNote)
-                    : string.Format("检测完成：共 {0} 处缺陷 · {1}。可点击右侧定位，或直接拖改框并保存为 YOLO .txt{2}", cnt, tookTag, dirNote));
+                    ? string.Format("检测完成：未发现缺陷 · {0}（可直接在左图补框或点「标为正常」）", tookTag)
+                    : string.Format("检测完成：共 {0} 处缺陷 · {1}。可点击右侧定位，或直接拖改框并保存为 YOLO .txt", cnt, tookTag));
             }
             else
             {
@@ -3057,10 +3324,6 @@ namespace yolotest
             return (seconds > 0 ? seconds.ToString("F1", CultureInfo.InvariantCulture) + " 秒" : "") + dev;
         }
 
-        /// <summary>
-        /// 回退路径：起一个一次性 python 子进程跑 detect.py，等它写完 JSON 后反序列化返回。
-        /// 在后台线程执行，避免识别把界面卡死；支持中途取消时结束子进程。
-        /// </summary>
         private static Tuple<List<DetImage>, string> RunDetectOnce(
             string py, string script, string image, string model, string outDir, CancellationToken token)
         {
@@ -3226,7 +3489,6 @@ namespace yolotest
         private void lstDetections_SelectedIndexChanged(object sender, EventArgs e)
         {
             if (_suppressDetListSelect) return;
-            // 点列表项 = 同步画布选中框并放大跳转到该位置
             DetListItem item = lstDetections.SelectedItem as DetListItem;
             if (item == null) return;
 
@@ -3310,7 +3572,6 @@ namespace yolotest
         public int ImageWidth { get; set; }
         public int ImageHeight { get; set; }
 
-        // 第 2 阶段标注编辑与竞态保护状态
         public bool AnnotationsModified { get; set; }
         public bool MarkedAsNormal { get; set; }
         public bool HasSavedLabel { get; set; }
