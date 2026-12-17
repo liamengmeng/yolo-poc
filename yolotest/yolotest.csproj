@@ -44,6 +44,7 @@
     <Compile Include="Program.cs" />
     <Compile Include="AppEnv.cs" />
     <Compile Include="ClassNames.cs" />
+    <Compile Include="YoloAnnotCore.cs" />
     <Compile Include="SelfTest.cs" />
     <Compile Include="PseudoReviewForm.cs" />
     <Compile Include="UiTheme.cs" />

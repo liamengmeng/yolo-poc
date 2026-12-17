@@ -14,8 +14,8 @@ using System.Windows.Forms;
 namespace yolotest
 {
     /// <summary>
-    /// 缺陷检测页：单张/多选/文件夹导入 → 框 ROI / 选模型 → 逐张流式调 detect_server.py（常驻）或 detect.py（回退）→
-    /// 边检边看、上一张/下一张切换、右侧图片结果清单与当前图缺陷明细点击放大定位。
+    /// 缺陷检测页：单张/多选/文件夹导入 → 选标注保存目录/ROI/模型 → 逐张流式调 detect_server.py（常驻）或 detect.py（回退）→
+    /// 边检边看边标注（画框/移框/缩角/删框/改类别/标为正常）、切图自动保存 YOLO .txt、多场景竞态保护。
     /// </summary>
     public partial class DetectForm : Form
     {
@@ -32,6 +32,15 @@ namespace yolotest
         private float[] _roiNorm;          // 归一化检测区域 [x1,y1,x2,y2]，null = 全图
         private Font _listBoldFont;
 
+        // 第 2 阶段：标注保存目录、类别与编辑联动
+        private string _labelSaveDir;
+        private bool _userPickedLabelDir;
+        private List<string> _classNames = new List<string>();
+        private bool _hasSaveDirClassesFile;
+        private readonly Dictionary<int, string> _modelClassNames = new Dictionary<int, string>();
+        private bool _suppressClassSelect;
+        private bool _suppressDetListSelect;
+
         private DetectImageItem CurrentItem
         {
             get { return (_currentIndex >= 0 && _currentIndex < _items.Count) ? _items[_currentIndex] : null; }
@@ -44,28 +53,49 @@ namespace yolotest
             return Path.Combine(AppEnv.Root, "roi.json");
         }
 
+        // ---- 检测页标注保存目录持久化：存在 %APPDATA%\YoloPOC\detect_settings.json ----
+
+        private string DetectSettingsPath()
+        {
+            return Path.Combine(AppEnv.SettingsDir, "detect_settings.json");
+        }
+
         public DetectForm()
         {
             InitializeComponent();
             _listBoldFont = Ui.Font(8.5F, FontStyle.Bold);
 
-            // 确保顶部分页条先停靠、大图视口填充剩余区域
+            // 确保顶部分页条与底部分标条先停靠、大图视口填充中间区域
             viewer.BringToFront();
+            viewer.EditMode = true;
+            viewer.RoiSelected += Viewer_RoiSelected;
+            viewer.BoxSelected += Viewer_BoxSelected;
+            viewer.BoxesModified += Viewer_BoxesModified;
+
             pnlViewBar.Paint += (s, e) =>
             {
                 using (var pen = new Pen(Ui.Divider))
                     e.Graphics.DrawLine(pen, 0, pnlViewBar.Height - 1, pnlViewBar.Width, pnlViewBar.Height - 1);
             };
+            pnlAnnotBar.Paint += (s, e) =>
+            {
+                using (var pen = new Pen(Ui.Divider))
+                    e.Graphics.DrawLine(pen, 0, 0, pnlAnnotBar.Width, 0);
+            };
             pnlViewBar.Resize += (s, e) => LayoutViewBar();
+            pnlAnnotBar.Resize += (s, e) => LayoutAnnotBar();
             LayoutViewBar();
+            LayoutAnnotBar();
 
-            // 检测区域（ROI）：框选完成回调 + 启动时读回上次保存的区域
-            viewer.RoiSelected += Viewer_RoiSelected;
+            // 检测区域（ROI）：读回上次保存的区域
             LoadRoi();
             btnClearRoi.Enabled = _roiNorm != null;
 
+            // 标注保存目录与类别名
+            LoadDetectSettings();
+            ReloadClassNames();
+
             // 模型下拉框：扫描已有权重 + 读回上次导入/选择的模型
-            // 每次展开下拉框都重新扫描，训练出新模型后无需重启程序
             cboModel.DropDown += cboModel_DropDown;
             LoadModels();
 
@@ -79,6 +109,8 @@ namespace yolotest
             lblListEmpty.BringToFront();
             UpdateSummaryBar();
             UpdateActionButtons();
+            UpdateAnnotControls();
+            UpdateAnnotHint();
 
             // 后台预先把常驻检测进程（含模型与 GPU 预热）拉起来，
             // 这样第一次点「开始检测缺陷」不用再等 8~10 秒的冷启动
@@ -114,8 +146,10 @@ namespace yolotest
             var tip = new ToolTip(components) { AutoPopDelay = 20000, InitialDelay = 220, ReshowDelay = 120 };
             tip.SetToolTip(btnPickImage, "打开待检图片：支持单选，也可按住 Ctrl 或 Shift 多选多张图片（png / jpg / jpeg / bmp）。");
             tip.SetToolTip(btnPickFolder, "选择一个文件夹，自动导入该文件夹顶层全部图片（不扫描子文件夹，按文件名自然排序）。");
-            tip.SetToolTip(btnPrev, "切换到上一张图片（也可按键盘 ← 左方向键）。");
-            tip.SetToolTip(btnNext, "切换到下一张图片（也可按键盘 → 右方向键）。");
+            tip.SetToolTip(txtLabelDir, "标注 .txt 的保存目录：默认在图片目录同级自动建「标注-检测修正」，不会写进原图目录污染样品图片。");
+            tip.SetToolTip(btnPickLabelDir, "选择标注 .txt 与 classes.txt 的保存目录（会自动记住上次选择；切图时自动保存已改动标注）。");
+            tip.SetToolTip(btnPrev, "切换到上一张图片（也可按键盘 ← 左方向键；若当前图已改框会自动保存）。");
+            tip.SetToolTip(btnNext, "切换到下一张图片（也可按键盘 → 右方向键；若当前图已改框会自动保存）。");
             tip.SetToolTip(cboModel,
                 "模型权重（best.pt）= 在「3. 训练模型」页训出的缺陷识别模型。\n" +
                 "请选「默认模型」或你自己训练出的 best.pt；\n" +
@@ -123,14 +157,19 @@ namespace yolotest
             tip.SetToolTip(btnPickModel, "选择一个存放 best.pt 或 best.onnx 的文件夹，自动导入最新最优模型。");
             tip.SetToolTip(btnSetRoi, "可选提速：在左图上拉出一个绿色方框，以后只检测框内区域（自动记住，速度约快 3 倍）。");
             tip.SetToolTip(btnClearRoi, "清除已保存的绿色检测区域，恢复检查整张图片。");
-            tip.SetToolTip(btnDetect, "逐张检测待检图片并实时出结果；中途停止后可再次点击只补检未完成的图片。");
-            tip.SetToolTip(btnStop, "停止当前批量检测（等待当前这一张完成后停下，已完成的结果会保留）。");
-            tip.SetToolTip(btnRedetectAll, "清空当前批已有结果，从第 1 张起重新检测全部图片（换模型或改区域后常用）。");
-            tip.SetToolTip(lstImages, "显示每张图片的检测状态；点击任意一行可切换到该图查看原图或检测框。");
+            tip.SetToolTip(btnDetect, "逐张检测待检图片并实时出结果；已有标注或已编辑过的图片会自动受保护跳过，不会被覆盖。");
+            tip.SetToolTip(btnStop, "停止当前批量检测（等待当前这一张完成后停下，已完成的结果和你的标注修改会保留）。");
+            tip.SetToolTip(btnRedetectAll, "清空尚未人工标注的检测结果并从头重测（已标注或已改框的图片会自动跳过受保护）。");
+            tip.SetToolTip(lstImages, "显示每张图片的检测与标注状态；点击任意一行可切换查看（切走前会自动保存改动）。");
             tip.SetToolTip(lstDetections, "点击任意一条缺陷记录，左侧大图会自动放大并定位到该缺陷处。");
+            tip.SetToolTip(cboEditClass, "设置新画框的缺陷类别；若已选中某个框，切换后会同步修改该框类别（顺序与 classes.txt 一致）。");
+            tip.SetToolTip(btnDeleteBox, "删除当前选中的标注框（也可按键盘 Delete / Backspace）。");
+            tip.SetToolTip(btnMarkNormal, "清空当前图全部框并保存为空 .txt，标记为「正常·无缺陷」，后续检测不会再覆盖它。");
+            tip.SetToolTip(btnSaveAnnot, "立即把当前图的标注框保存为同名 YOLO .txt（切图、重导入或关闭窗口时也会自动保存改动；快捷键 Ctrl+S）。");
+            tip.SetToolTip(btnToggleMode, "切换左键交互：「编辑框:开」时左键画框/移框/缩角、右键平移；「仅拖看图」时左键直接拖动看图。");
         }
 
-        /// <summary>顶栏三行紧凑 8px 网格布局：图片双入口 / 模型+区域按钮 / 状态+停止+开始检测</summary>
+        /// <summary>顶栏四行紧凑 8px 网格布局：图片双入口 / 标注保存目录 / 模型+区域 / 状态+重检+停止+开始</summary>
         private void LayoutTop()
         {
             if (cardTop == null || btnPickImage == null) return;
@@ -139,8 +178,8 @@ namespace yolotest
             int right = W - padX;
             int fieldLeft = 84;
 
-            // 第一行：图片路径 + 选择待检图片（可多选） + 选择文件夹
-            int row1 = 18;
+            // 第一行：待检图片 + 选择待检图片（可多选） + 选择文件夹
+            int row1 = 14;
             btnPickFolder.Top = row1;
             btnPickFolder.Left = right - btnPickFolder.Width;
             btnPickImage.Top = row1;
@@ -151,30 +190,40 @@ namespace yolotest
             lblImage.Left = padX;
             lblImage.Top = row1 + (txtImagePath.Height - lblImage.Height) / 2;
 
-            // 第二行：模型下拉 + 导入模型目录 / 框选检测区域 / 恢复全图检测（右对齐，8px 间距）
-            int row2 = 58;
+            // 第二行：标注保存目录 + 选择保存目录
+            int row2 = 50;
+            btnPickLabelDir.Top = row2;
+            btnPickLabelDir.Left = right - btnPickLabelDir.Width;
+            txtLabelDir.Top = row2;
+            txtLabelDir.Left = fieldLeft;
+            txtLabelDir.Width = Math.Max(120, btnPickLabelDir.Left - Ui.SpaceSm - txtLabelDir.Left);
+            lblLabelDir.Left = padX;
+            lblLabelDir.Top = row2 + (txtLabelDir.Height - lblLabelDir.Height) / 2;
+
+            // 第三行：模型下拉 + 导入模型目录 / 框选检测区域 / 恢复全图检测
+            int row3 = 86;
             int x = right;
-            btnClearRoi.Top = row2;
+            btnClearRoi.Top = row3;
             btnClearRoi.Left = x - btnClearRoi.Width; x = btnClearRoi.Left - Ui.SpaceSm;
-            btnSetRoi.Top = row2;
+            btnSetRoi.Top = row3;
             btnSetRoi.Left = x - btnSetRoi.Width; x = btnSetRoi.Left - Ui.SpaceSm;
-            btnPickModel.Top = row2;
+            btnPickModel.Top = row3;
             btnPickModel.Left = x - btnPickModel.Width; x = btnPickModel.Left - Ui.SpaceSm;
-            cboModel.Top = row2 + (btnPickModel.Height - cboModel.Height) / 2;
+            cboModel.Top = row3 + (btnPickModel.Height - cboModel.Height) / 2;
             cboModel.Left = fieldLeft;
             cboModel.Width = Math.Max(140, x - cboModel.Left);
             lblModel.Left = padX;
-            lblModel.Top = row2 + (btnPickModel.Height - lblModel.Height) / 2;
+            lblModel.Top = row3 + (btnPickModel.Height - lblModel.Height) / 2;
 
-            // 第三行：状态 + 重新检测全部 + 停止检测 + 开始检测缺陷
-            int row3 = 100;
-            btnDetect.Top = row3;
+            // 第四行：状态 + 重新检测全部 + 停止检测 + 开始检测缺陷
+            int row4 = 124;
+            btnDetect.Top = row4;
             btnDetect.Left = right - btnDetect.Width;
-            btnStop.Top = row3;
+            btnStop.Top = row4;
             btnStop.Left = btnDetect.Left - Ui.SpaceSm - btnStop.Width;
-            btnRedetectAll.Top = row3;
+            btnRedetectAll.Top = row4;
             btnRedetectAll.Left = btnStop.Left - Ui.SpaceSm - btnRedetectAll.Width;
-            lblDetectStatus.Top = row3;
+            lblDetectStatus.Top = row4;
             lblDetectStatus.Height = btnDetect.Height;
             lblDetectStatus.Left = padX;
             lblDetectStatus.Width = Math.Max(100, btnRedetectAll.Left - 12 - lblDetectStatus.Left);
@@ -189,6 +238,36 @@ namespace yolotest
             btnNext.SetBounds(194, 7, 86, 28);
             int fileLeft = 292;
             lblCurrentFile.SetBounds(fileLeft, 7, Math.Max(40, w - fileLeft - 12), 28);
+        }
+
+        private void LayoutAnnotBar()
+        {
+            if (pnlAnnotBar == null || lblAnnotHint == null) return;
+            int w = pnlAnnotBar.ClientSize.Width;
+            if (w <= 80) return;
+
+            int padX = 12;
+            int gap = 6;
+            int toggleW = 86;
+            int btnW = 76;
+            int rightX = w - padX;
+
+            btnToggleMode.SetBounds(rightX - toggleW, 7, toggleW, 28);
+
+            lblEditClass.Left = padX;
+            lblEditClass.Top = 13;
+
+            int clsLeft = lblEditClass.Right + 6;
+            int buttonsNeed = btnW * 3 + gap * 3 + toggleW + padX + 8;
+            int clsW = Math.Max(88, Math.Min(148, w - clsLeft - buttonsNeed));
+            cboEditClass.SetBounds(clsLeft, 8, clsW, 24);
+
+            int x = cboEditClass.Right + gap;
+            btnDeleteBox.SetBounds(x, 7, btnW, 28); x += btnW + gap;
+            btnMarkNormal.SetBounds(x, 7, btnW, 28); x += btnW + gap;
+            btnSaveAnnot.SetBounds(x, 7, btnW, 28);
+
+            lblAnnotHint.SetBounds(padX, 39, Math.Max(60, w - padX * 2), 22);
         }
 
         private void LayoutRightCard()
@@ -225,6 +304,339 @@ namespace yolotest
         {
             lblDetectStatus.Text = text;
             lblDetectStatus.ForeColor = error ? Ui.Danger : Ui.Muted;
+        }
+
+        // ---- 标注保存目录读写与默认解析 ----
+
+        private void LoadDetectSettings()
+        {
+            _labelSaveDir = null;
+            _userPickedLabelDir = false;
+            try
+            {
+                string p = DetectSettingsPath();
+                if (!File.Exists(p))
+                {
+                    UpdateLabelDirDisplay();
+                    return;
+                }
+                Dictionary<string, object> d = new JavaScriptSerializer()
+                    .Deserialize<Dictionary<string, object>>(File.ReadAllText(p, Encoding.UTF8));
+                if (d != null)
+                {
+                    object v;
+                    if (d.TryGetValue("userPickedLabelDir", out v) && v != null)
+                    {
+                        bool b;
+                        if (bool.TryParse(v.ToString(), out b)) _userPickedLabelDir = b;
+                    }
+                    if (d.TryGetValue("labelDir", out v) && v != null)
+                    {
+                        string dir = v.ToString().Trim();
+                        if (!string.IsNullOrEmpty(dir))
+                        {
+                            string root = null;
+                            try { root = Path.GetPathRoot(dir); } catch { }
+                            if (!string.IsNullOrEmpty(root) && Directory.Exists(root))
+                                _labelSaveDir = dir;
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                _labelSaveDir = null;
+                _userPickedLabelDir = false;
+            }
+            UpdateLabelDirDisplay();
+        }
+
+        private void SaveDetectSettings()
+        {
+            try
+            {
+                Dictionary<string, object> d = new Dictionary<string, object>
+                {
+                    { "labelDir", _labelSaveDir ?? "" },
+                    { "userPickedLabelDir", _userPickedLabelDir },
+                };
+                File.WriteAllText(DetectSettingsPath(), new JavaScriptSerializer().Serialize(d), new UTF8Encoding(false));
+            }
+            catch { }
+        }
+
+        private void UpdateLabelDirDisplay()
+        {
+            if (txtLabelDir == null) return;
+            txtLabelDir.Text = string.IsNullOrEmpty(_labelSaveDir)
+                ? "（导入图片后自动设为同级「标注-检测修正」，或点右侧选择）"
+                : _labelSaveDir;
+        }
+
+        /// <summary>默认保存到待检图片同级的「标注-检测修正」目录，绝不默认写入原图目录</summary>
+        private static string ResolveDefaultLabelDir(string firstImagePath)
+        {
+            try
+            {
+                if (!string.IsNullOrEmpty(firstImagePath))
+                {
+                    string imgDir = Path.GetDirectoryName(Path.GetFullPath(firstImagePath));
+                    if (!string.IsNullOrEmpty(imgDir))
+                    {
+                        DirectoryInfo parent = Directory.GetParent(imgDir);
+                        if (parent != null)
+                            return Path.Combine(parent.FullName, "标注-检测修正");
+                        return Path.Combine(imgDir, "标注-检测修正");
+                    }
+                }
+            }
+            catch { }
+            return Path.Combine(AppEnv.Root, "标注-检测修正");
+        }
+
+        private void EnsureLabelSaveDirReady(string firstImagePath)
+        {
+            if (!_userPickedLabelDir || string.IsNullOrWhiteSpace(_labelSaveDir))
+            {
+                if (!string.IsNullOrEmpty(firstImagePath))
+                {
+                    _labelSaveDir = ResolveDefaultLabelDir(firstImagePath);
+                    UpdateLabelDirDisplay();
+                    SaveDetectSettings();
+                }
+                else if (string.IsNullOrWhiteSpace(_labelSaveDir))
+                {
+                    _labelSaveDir = Path.Combine(AppEnv.Root, "标注-检测修正");
+                    UpdateLabelDirDisplay();
+                    SaveDetectSettings();
+                }
+            }
+        }
+
+        private void btnPickLabelDir_Click(object sender, EventArgs e)
+        {
+            if (_detecting) return;
+
+            // 切目录前先把当前未保存的修改落盘到原目录，避免丢失
+            AutoSaveIfModified(CurrentItem, _currentIndex);
+
+            using (FolderBrowserDialog dlg = new FolderBrowserDialog())
+            {
+                dlg.Description = "选择标注 .txt 保存目录（建议与原图目录分开；切图时会自动保存修改）";
+                dlg.ShowNewFolderButton = true;
+                if (!string.IsNullOrEmpty(_labelSaveDir))
+                {
+                    try
+                    {
+                        if (Directory.Exists(_labelSaveDir))
+                            dlg.SelectedPath = _labelSaveDir;
+                        else
+                        {
+                            string parent = Path.GetDirectoryName(_labelSaveDir);
+                            if (!string.IsNullOrEmpty(parent) && Directory.Exists(parent))
+                                dlg.SelectedPath = parent;
+                        }
+                    }
+                    catch { }
+                }
+                if (dlg.ShowDialog(this) != DialogResult.OK) return;
+
+                string chosen = dlg.SelectedPath;
+                if (string.IsNullOrWhiteSpace(chosen)) return;
+
+                _labelSaveDir = chosen;
+                _userPickedLabelDir = true;
+                UpdateLabelDirDisplay();
+                SaveDetectSettings();
+
+                ReloadClassNames();
+                int loadedCount = RescanLabelDirForItems();
+                lstImages.Invalidate();
+                UpdateSummaryBar();
+                UpdateActionButtons();
+
+                if (_currentIndex >= 0)
+                    ShowImageAt(_currentIndex, false);
+
+                string note = loadedCount > 0
+                    ? string.Format("（已从该目录载入 {0} 张已有标注 .txt，不会被检测覆盖）", loadedCount)
+                    : "";
+                SetStatus("✓ 已设置标注保存目录：" + _labelSaveDir + note);
+            }
+        }
+
+        // ---- 类别名称加载（classes.txt 优先，其次项目标注配置与模型元数据）----
+
+        private void AddCandidateLabelDirs(List<string> dirs, string jsonPath, params string[] keys)
+        {
+            try
+            {
+                if (!File.Exists(jsonPath)) return;
+                Dictionary<string, object> d = new JavaScriptSerializer()
+                    .Deserialize<Dictionary<string, object>>(File.ReadAllText(jsonPath, Encoding.UTF8));
+                if (d == null) return;
+                for (int i = 0; i < keys.Length; i++)
+                {
+                    object v;
+                    if (d.TryGetValue(keys[i], out v) && v != null)
+                    {
+                        string s = v.ToString().Trim();
+                        if (!string.IsNullOrEmpty(s)) dirs.Add(s);
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private void ReloadClassNames()
+        {
+            _hasSaveDirClassesFile = false;
+            List<string> resolved = new List<string>();
+
+            // 1. 优先读取保存目录内的 classes.txt（已有绝不覆盖，作为唯一权威顺序）
+            if (!string.IsNullOrEmpty(_labelSaveDir) && ClassNames.Exists(_labelSaveDir))
+            {
+                List<string> fromSave = ClassNames.Load(_labelSaveDir);
+                if (fromSave.Count > 0)
+                {
+                    _hasSaveDirClassesFile = true;
+                    resolved = fromSave;
+                }
+            }
+
+            // 2. 保存目录尚无 classes.txt 时，尝试从项目已有标注目录继承
+            if (!_hasSaveDirClassesFile)
+            {
+                List<string> candidates = new List<string>();
+                if (_items.Count > 0 && !string.IsNullOrEmpty(_items[0].FilePath))
+                {
+                    try
+                    {
+                        string imgDir = Path.GetDirectoryName(_items[0].FilePath);
+                        DirectoryInfo parent = string.IsNullOrEmpty(imgDir) ? null : Directory.GetParent(imgDir);
+                        if (parent != null)
+                        {
+                            candidates.Add(Path.Combine(parent.FullName, "标注-训练"));
+                            candidates.Add(Path.Combine(parent.FullName, "标注-人工"));
+                            candidates.Add(Path.Combine(parent.FullName, "标注"));
+                        }
+                    }
+                    catch { }
+                }
+
+                AddCandidateLabelDirs(candidates, Path.Combine(AppEnv.SettingsDir, "dataset.json"), "labels", "out");
+                AddCandidateLabelDirs(candidates, Path.Combine(AppEnv.SettingsDir, "settings.json"), "labels");
+                candidates.Add(AppEnv.Root);
+                candidates.Add(Path.Combine(AppEnv.Root, "标注-训练"));
+                candidates.Add(Path.Combine(AppEnv.Root, "标注-人工"));
+
+                for (int i = 0; i < candidates.Count; i++)
+                {
+                    string dir = candidates[i];
+                    if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) continue;
+                    List<string> loaded = ClassNames.Load(dir);
+                    if (loaded.Count > 0)
+                    {
+                        resolved = loaded;
+                        break;
+                    }
+                }
+            }
+
+            // 3. 计算所需最大类别索引，并用模型推理返回的类别名补齐空位
+            int maxCls = Math.Max(1, resolved.Count - 1);
+            foreach (KeyValuePair<int, string> kv in _modelClassNames)
+            {
+                if (kv.Key > maxCls) maxCls = kv.Key;
+            }
+            for (int i = 0; i < _items.Count; i++)
+            {
+                DetectImageItem it = _items[i];
+                if (it.Boxes != null)
+                {
+                    for (int j = 0; j < it.Boxes.Count; j++)
+                        if (it.Boxes[j].cls > maxCls) maxCls = it.Boxes[j].cls;
+                }
+                if (it.PendingNormBoxes != null)
+                {
+                    for (int j = 0; j < it.PendingNormBoxes.Count; j++)
+                        if (it.PendingNormBoxes[j].Cls > maxCls) maxCls = it.PendingNormBoxes[j].Cls;
+                }
+            }
+            for (int i = 0; i < viewer.AnnotBoxes.Count; i++)
+            {
+                if (viewer.AnnotBoxes[i].Cls > maxCls) maxCls = viewer.AnnotBoxes[i].Cls;
+            }
+
+            while (resolved.Count <= maxCls)
+                resolved.Add("");
+
+            foreach (KeyValuePair<int, string> kv in _modelClassNames)
+            {
+                if (kv.Key >= 0 && kv.Key < resolved.Count && string.IsNullOrEmpty(resolved[kv.Key]) && !string.IsNullOrEmpty(kv.Value))
+                    resolved[kv.Key] = kv.Value;
+            }
+
+            _classNames = resolved;
+            viewer.LabelNames = _classNames;
+            RefreshClassComboBox();
+        }
+
+        private void RefreshClassComboBox()
+        {
+            if (cboEditClass == null) return;
+            int prevSel = cboEditClass.SelectedIndex;
+            int count = Math.Max(2, _classNames.Count);
+
+            _suppressClassSelect = true;
+            try
+            {
+                cboEditClass.Items.Clear();
+                for (int i = 0; i < count; i++)
+                    cboEditClass.Items.Add(ClassNames.Display(_classNames, i));
+
+                int targetSel = (prevSel >= 0 && prevSel < count) ? prevSel : 0;
+                if (viewer.SelectedBoxIndex >= 0 && viewer.SelectedBoxIndex < viewer.AnnotBoxes.Count)
+                {
+                    int boxCls = viewer.AnnotBoxes[viewer.SelectedBoxIndex].Cls;
+                    if (boxCls >= 0 && boxCls < count) targetSel = boxCls;
+                }
+                cboEditClass.SelectedIndex = targetSel;
+                viewer.CurrentClass = Math.Max(0, targetSel);
+            }
+            finally
+            {
+                _suppressClassSelect = false;
+            }
+        }
+
+        private void LearnModelClasses(List<DetBox> boxes)
+        {
+            if (boxes == null || boxes.Count == 0) return;
+            bool changed = false;
+            for (int i = 0; i < boxes.Count; i++)
+            {
+                DetBox b = boxes[i];
+                if (b.cls < 0) continue;
+                if (!string.IsNullOrWhiteSpace(b.name))
+                {
+                    string existing;
+                    if (!_modelClassNames.TryGetValue(b.cls, out existing) || existing != b.name)
+                    {
+                        _modelClassNames[b.cls] = b.name.Trim();
+                        changed = true;
+                    }
+                }
+                else if (b.cls >= _classNames.Count)
+                {
+                    changed = true;
+                }
+            }
+            if (changed)
+            {
+                ReloadClassNames();
+                viewer.Invalidate();
+            }
         }
 
         private void LoadRoi()
@@ -281,7 +693,8 @@ namespace yolotest
             SaveRoi();
             btnClearRoi.Enabled = !_detecting;
             btnSetRoi.Text = "框选检测区域";
-            string extra = _items.Any(it => it.Status == DetectItemStatus.Done)
+            UpdateAnnotControls();
+            string extra = _items.Any(it => it.Status == DetectItemStatus.Done && !it.IsAnnotationProtected)
                 ? "（如需用新区域重测，点「重新检测全部」）"
                 : "";
             SetStatus("✓ 检测区域已保存：之后只检绿框内，速度约快 3 倍（点「恢复全图检测」可取消）" + extra);
@@ -627,7 +1040,7 @@ namespace yolotest
         {
             ModelItem it = cboModel.SelectedItem as ModelItem;
             if (it == null) return;
-            string extra = _items.Any(x => x.Status == DetectItemStatus.Done)
+            string extra = _items.Any(x => x.Status == DetectItemStatus.Done && !x.IsAnnotationProtected)
                 ? "（如需用新模型重测，点「重新检测全部」）"
                 : "";
             SetStatus((string.IsNullOrEmpty(it.Path)
@@ -644,6 +1057,7 @@ namespace yolotest
             }
             viewer.RoiMode = !viewer.RoiMode;
             btnSetRoi.Text = viewer.RoiMode ? "取消框选" : "框选检测区域";
+            UpdateAnnotControls();
             if (viewer.RoiMode)
                 SetStatus("框选模式：在左侧大图上按住左键拖出要检测的区域，松开鼠标即自动保存");
         }
@@ -655,7 +1069,7 @@ namespace yolotest
             viewer.Invalidate();
             SaveRoi();
             btnClearRoi.Enabled = false;
-            string extra = _items.Any(x => x.Status == DetectItemStatus.Done)
+            string extra = _items.Any(x => x.Status == DetectItemStatus.Done && !x.IsAnnotationProtected)
                 ? "（如需全图重测，点「重新检测全部」）"
                 : "";
             SetStatus("已清除检测区域，恢复全图检测" + extra);
@@ -770,6 +1184,8 @@ namespace yolotest
 
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
+            viewer.CancelActiveEdit();
+            AutoSaveIfModified(CurrentItem, _currentIndex);
             if (_batchCts != null)
             {
                 try { _batchCts.Cancel(); } catch { }
@@ -778,7 +1194,7 @@ namespace yolotest
             base.OnFormClosing(e);
         }
 
-        // ---- 批量导入、导航与切图 ----
+        // ---- 批量导入、已有标注扫描、导航与切图 ----
 
         private static bool IsSupportedImageFile(string path)
         {
@@ -853,6 +1269,61 @@ namespace yolotest
             }
         }
 
+        /// <summary>
+        /// 轻量扫描保存目录内的已有同名 .txt（只读几百字节文本，不解码 5120×5120 大图）。
+        /// 载入后标记 HasSavedLabel = true，避免被批量检测覆盖。
+        /// </summary>
+        private int RescanLabelDirForItems()
+        {
+            int loadedCount = 0;
+            if (_items.Count == 0) return 0;
+
+            for (int i = 0; i < _items.Count; i++)
+            {
+                DetectImageItem item = _items[i];
+                if (item.AnnotationsModified) continue;
+
+                string txtPath = YoloLabelIO.GetLabelPath(_labelSaveDir, item.FilePath);
+                if (!string.IsNullOrEmpty(txtPath) && File.Exists(txtPath))
+                {
+                    try
+                    {
+                        List<YoloNormBox> norm = YoloLabelIO.ReadNormalized(txtPath);
+                        if (item.ImageWidth > 0 && item.ImageHeight > 0)
+                        {
+                            item.Boxes = YoloLabelIO.ToDetBoxes(norm, item.ImageWidth, item.ImageHeight, _classNames);
+                            item.PendingNormBoxes = null;
+                        }
+                        else
+                        {
+                            item.Boxes.Clear();
+                            item.PendingNormBoxes = norm;
+                        }
+                        item.HasSavedLabel = true;
+                        item.SavedLabelPath = txtPath;
+                        item.MarkedAsNormal = (norm.Count == 0);
+                        item.Status = DetectItemStatus.Done;
+                        item.ErrorMessage = null;
+                        loadedCount++;
+                    }
+                    catch { }
+                }
+                else
+                {
+                    item.HasSavedLabel = false;
+                    item.SavedLabelPath = null;
+                    if (!item.DetectedByModel)
+                    {
+                        item.Boxes.Clear();
+                        item.PendingNormBoxes = null;
+                        item.MarkedAsNormal = false;
+                        item.Status = DetectItemStatus.Pending;
+                    }
+                }
+            }
+            return loadedCount;
+        }
+
         private void ImportImages(IEnumerable<string> rawPaths, bool fromFolder)
         {
             if (rawPaths == null) return;
@@ -890,6 +1361,10 @@ namespace yolotest
 
             clean.Sort(NaturalFileNameComparer.Instance);
 
+            // 切批清空前先保存当前正在编辑的图，防止丢失改动
+            viewer.CancelActiveEdit();
+            AutoSaveIfModified(CurrentItem, _currentIndex);
+
             if (viewer.RoiMode)
             {
                 viewer.RoiMode = false;
@@ -900,6 +1375,8 @@ namespace yolotest
             _items.Clear();
             _currentIndex = -1;
             _loadedViewerPath = null;
+
+            EnsureLabelSaveDirReady(clean[0]);
 
             _suppressImageListSelect = true;
             lstImages.BeginUpdate();
@@ -924,17 +1401,25 @@ namespace yolotest
                 _suppressImageListSelect = false;
             }
 
+            ReloadClassNames();
+            int preloaded = RescanLabelDirForItems();
+            ReloadClassNames();
+
             lblImagesEmpty.Visible = false;
             ShowImageAt(0, true);
             UpdateSummaryBar();
             UpdateActionButtons();
 
+            string preloadNote = preloaded > 0
+                ? string.Format("（其中 {0} 张在保存目录已有标注 .txt，已载入且不会被检测覆盖）", preloaded)
+                : "";
+
             if (_items.Count == 1)
-                SetStatus("✓ 已载入 1 张图片：滚轮缩放 / 拖动平移 / 双击复原。下一步：点击「开始检测缺陷」");
+                SetStatus("✓ 已载入 1 张图片：滚轮缩放 / 右键平移 / 左键画框改标注。点「开始检测缺陷」或直接标注保存" + preloadNote);
             else if (fromFolder)
-                SetStatus(string.Format("✓ 已从文件夹导入 {0} 张图片（顶层自然排序），当前第 1/{0} 张。点「开始检测缺陷」将逐张出结果", _items.Count));
+                SetStatus(string.Format("✓ 已从文件夹导入 {0} 张图片（顶层自然排序），当前第 1/{0} 张。点「开始检测缺陷」将逐张出结果{1}", _items.Count, preloadNote));
             else
-                SetStatus(string.Format("✓ 已导入 {0} 张图片，当前第 1/{0} 张。点「开始检测缺陷」将逐张出结果，检测中可随时切图查看", _items.Count));
+                SetStatus(string.Format("✓ 已导入 {0} 张图片，当前第 1/{0} 张。点「开始检测缺陷」将逐张出结果，检测中可随时切图看与改框{1}", _items.Count, preloadNote));
         }
 
         private void btnPrev_Click(object sender, EventArgs e)
@@ -989,11 +1474,22 @@ namespace yolotest
 
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
         {
-            if (Visible && Enabled && _items.Count > 1 && (keyData == Keys.Left || keyData == Keys.Right))
+            if (Visible && Enabled && !IsTextInputFocused())
             {
-                if (!IsTextInputFocused())
+                if (_items.Count > 1 && (keyData == Keys.Left || keyData == Keys.Right))
                 {
                     NavigateRelative(keyData == Keys.Left ? -1 : 1);
+                    return true;
+                }
+                if (keyData == (Keys.Control | Keys.S) && CurrentItem != null)
+                {
+                    btnSaveAnnot_Click(this, EventArgs.Empty);
+                    return true;
+                }
+                if ((keyData == Keys.Delete || keyData == Keys.Back) &&
+                    CurrentItem != null && viewer.EditMode && viewer.SelectedBoxIndex >= 0)
+                {
+                    DeleteSelectedBox();
                     return true;
                 }
             }
@@ -1003,6 +1499,13 @@ namespace yolotest
         private void ShowImageAt(int idx, bool reloadImage)
         {
             if (idx < 0 || idx >= _items.Count) return;
+
+            bool switchingImage = _currentIndex >= 0 && _currentIndex < _items.Count && _currentIndex != idx;
+            if (switchingImage)
+            {
+                viewer.CancelActiveEdit();
+                AutoSaveIfModified(_items[_currentIndex], _currentIndex);
+            }
 
             _currentIndex = idx;
             DetectImageItem item = _items[idx];
@@ -1028,6 +1531,11 @@ namespace yolotest
                 {
                     viewer.LoadFile(item.FilePath);
                     _loadedViewerPath = item.FilePath;
+                    if (viewer.ImageSize.Width > 0 && viewer.ImageSize.Height > 0)
+                    {
+                        item.ImageWidth = viewer.ImageSize.Width;
+                        item.ImageHeight = viewer.ImageSize.Height;
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -1039,29 +1547,355 @@ namespace yolotest
                 }
             }
 
-            viewer.Markers.Clear();
-            if (item.Status == DetectItemStatus.Done && item.Boxes != null)
+            // 若载入时保存目录已有 .txt（暂存归一化坐标），等首次拿到真实宽高后再物化为像素框
+            if (item.PendingNormBoxes != null && item.ImageWidth > 0 && item.ImageHeight > 0)
             {
-                for (int i = 0; i < item.Boxes.Count; i++)
+                item.Boxes = YoloLabelIO.ToDetBoxes(item.PendingNormBoxes, item.ImageWidth, item.ImageHeight, _classNames);
+                item.PendingNormBoxes = null;
+                RefreshImageListItem(idx);
+                UpdateSummaryBar();
+            }
+
+            if (switchingImage)
+                viewer.SelectedBoxIndex = -1;
+
+            viewer.Markers.Clear();
+            viewer.AnnotBoxes.Clear();
+            if (item.Status == DetectItemStatus.Done || item.IsAnnotationProtected || (item.Boxes != null && item.Boxes.Count > 0))
+            {
+                if (item.Boxes != null)
                 {
-                    DetBox b = item.Boxes[i];
-                    viewer.Markers.Add(new ImageViewer.Marker
+                    for (int i = 0; i < item.Boxes.Count; i++)
                     {
-                        Rect = new RectangleF((float)b.x1, (float)b.y1,
-                                              (float)(b.x2 - b.x1), (float)(b.y2 - b.y1)),
-                        Label = string.Format("#{0} {1} {2:F2}", i + 1, b.name, b.conf),
-                        Color = Color.FromArgb(255, 64, 64),
-                    });
+                        DetBox b = item.Boxes[i];
+                        viewer.AnnotBoxes.Add(new AnnotBox
+                        {
+                            X1 = (float)b.x1,
+                            Y1 = (float)b.y1,
+                            X2 = (float)b.x2,
+                            Y2 = (float)b.y2,
+                            Cls = Math.Max(0, b.cls),
+                            Conf = b.conf,
+                            FallbackName = b.name,
+                        });
+                    }
                 }
             }
+            if (viewer.SelectedBoxIndex >= viewer.AnnotBoxes.Count)
+                viewer.SelectedBoxIndex = -1;
+
             ApplyRoiToViewer();
             viewer.Invalidate();
 
             UpdateCurrentFileBanner(item);
-            RefreshCurrentDefectList(item);
+            RefreshCurrentDefectList(item, viewer.SelectedBoxIndex);
+            UpdateAnnotControls();
+            UpdateAnnotHint();
 
-            if (item.Status == DetectItemStatus.Failed && !_detecting && !string.IsNullOrEmpty(item.ErrorMessage))
+            if (item.Status == DetectItemStatus.Failed && !item.IsAnnotationProtected && !_detecting && !string.IsNullOrEmpty(item.ErrorMessage))
                 SetStatus("当前图检测失败（" + item.FileName + "）：" + item.ErrorMessage, true);
+        }
+
+        // ---- 画布标注联动、保存与自动保存 ----
+
+        private void SyncViewerToCurrentItem(DetectImageItem item)
+        {
+            if (item == null) return;
+            List<DetBox> list = new List<DetBox>(viewer.AnnotBoxes.Count);
+            for (int i = 0; i < viewer.AnnotBoxes.Count; i++)
+            {
+                AnnotBox b = viewer.AnnotBoxes[i];
+                b.Normalize();
+                list.Add(new DetBox
+                {
+                    x1 = b.X,
+                    y1 = b.Y,
+                    x2 = b.X + b.W,
+                    y2 = b.Y + b.H,
+                    cls = Math.Max(0, b.Cls),
+                    conf = b.Conf,
+                    name = AnnotGeometry.ResolveClassName(_classNames, b.Cls, b.FallbackName),
+                    crop = null,
+                });
+            }
+            item.Boxes = list;
+        }
+
+        private void Viewer_BoxSelected(int boxIdx)
+        {
+            if (boxIdx >= 0 && boxIdx < viewer.AnnotBoxes.Count)
+            {
+                int cls = viewer.AnnotBoxes[boxIdx].Cls;
+                if (cls >= 0 && cls < cboEditClass.Items.Count && cboEditClass.SelectedIndex != cls)
+                {
+                    _suppressClassSelect = true;
+                    try { cboEditClass.SelectedIndex = cls; }
+                    finally { _suppressClassSelect = false; }
+                    viewer.CurrentClass = cls;
+                }
+            }
+
+            if (boxIdx >= -1 && boxIdx < lstDetections.Items.Count && lstDetections.SelectedIndex != boxIdx)
+            {
+                _suppressDetListSelect = true;
+                try { lstDetections.SelectedIndex = boxIdx; }
+                finally { _suppressDetListSelect = false; }
+            }
+
+            UpdateAnnotControls();
+            UpdateAnnotHint();
+        }
+
+        private void Viewer_BoxesModified()
+        {
+            DetectImageItem item = CurrentItem;
+            if (item == null) return;
+
+            SyncViewerToCurrentItem(item);
+            item.PendingNormBoxes = null;
+            item.AnnotationsModified = true;
+            item.MarkedAsNormal = (item.Boxes.Count == 0);
+            item.ErrorMessage = null;
+
+            RefreshImageListItem(_currentIndex);
+            UpdateSummaryBar();
+            UpdateActionButtons();
+            UpdateCurrentFileBanner(item);
+            RefreshCurrentDefectList(item, viewer.SelectedBoxIndex);
+            UpdateAnnotControls();
+            UpdateAnnotHint();
+        }
+
+        private void cboEditClass_SelectedIndexChanged(object sender, EventArgs e)
+        {
+            if (_suppressClassSelect) return;
+            int cls = Math.Max(0, cboEditClass.SelectedIndex);
+            viewer.CurrentClass = cls;
+
+            if (CurrentItem != null && viewer.SelectedBoxIndex >= 0 && viewer.SelectedBoxIndex < viewer.AnnotBoxes.Count)
+            {
+                AnnotBox sel = viewer.AnnotBoxes[viewer.SelectedBoxIndex];
+                if (sel.Cls != cls)
+                {
+                    sel.Cls = cls;
+                    sel.Conf = -1.0;
+                    sel.FallbackName = ClassNames.Short(_classNames, cls);
+                    viewer.Invalidate();
+                    Viewer_BoxesModified();
+                }
+            }
+        }
+
+        private void btnDeleteBox_Click(object sender, EventArgs e)
+        {
+            DeleteSelectedBox();
+        }
+
+        private void DeleteSelectedBox()
+        {
+            if (CurrentItem == null) return;
+            int selIdx = viewer.SelectedBoxIndex;
+            if (selIdx < 0 || selIdx >= viewer.AnnotBoxes.Count) return;
+
+            viewer.AnnotBoxes.RemoveAt(selIdx);
+            viewer.SelectedBoxIndex = -1;
+            viewer.Invalidate();
+            Viewer_BoxesModified();
+        }
+
+        private void btnMarkNormal_Click(object sender, EventArgs e)
+        {
+            DetectImageItem item = CurrentItem;
+            if (item == null) return;
+
+            if (item.Boxes.Count > 0 || viewer.AnnotBoxes.Count > 0)
+            {
+                DialogResult ans = MessageBox.Show(
+                    this,
+                    "要把这张图的全部框清空，标为「正常（无缺陷）」吗？\n\n确认后会立即写入空 .txt 文件，之后的批量检测也不会再覆盖它。",
+                    "标为正常（无缺陷）",
+                    MessageBoxButtons.OKCancel,
+                    MessageBoxIcon.Question);
+                if (ans != DialogResult.OK) return;
+            }
+
+            viewer.CancelActiveEdit();
+            viewer.AnnotBoxes.Clear();
+            viewer.SelectedBoxIndex = -1;
+            viewer.Invalidate();
+
+            item.Boxes.Clear();
+            item.PendingNormBoxes = null;
+            item.MarkedAsNormal = true;
+            item.AnnotationsModified = true;
+            item.ErrorMessage = null;
+
+            SaveItemAnnotations(item, _currentIndex, true);
+        }
+
+        private void btnSaveAnnot_Click(object sender, EventArgs e)
+        {
+            DetectImageItem item = CurrentItem;
+            if (item == null) return;
+            viewer.CancelActiveEdit();
+            SaveItemAnnotations(item, _currentIndex, true);
+        }
+
+        private void btnToggleMode_Click(object sender, EventArgs e)
+        {
+            viewer.EditMode = !viewer.EditMode;
+            UpdateAnnotControls();
+            UpdateAnnotHint();
+            SetStatus(viewer.EditMode
+                ? "已开启「编辑框」模式：空白处左键拖新框，框内移动，四角缩放，右键拖平移"
+                : "已切回「仅拖看图」模式：左键可直接拖动平移大图");
+        }
+
+        private bool EnsureImageDimensions(DetectImageItem item)
+        {
+            if (item == null) return false;
+            if (item.ImageWidth > 0 && item.ImageHeight > 0) return true;
+            if (string.Equals(_loadedViewerPath, item.FilePath, StringComparison.OrdinalIgnoreCase) &&
+                viewer.ImageSize.Width > 0 && viewer.ImageSize.Height > 0)
+            {
+                item.ImageWidth = viewer.ImageSize.Width;
+                item.ImageHeight = viewer.ImageSize.Height;
+                return true;
+            }
+            try
+            {
+                if (!File.Exists(item.FilePath)) return false;
+                using (FileStream fs = new FileStream(item.FilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                using (Image img = Image.FromStream(fs, false, false))
+                {
+                    if (img.Width > 0 && img.Height > 0)
+                    {
+                        item.ImageWidth = img.Width;
+                        item.ImageHeight = img.Height;
+                        return true;
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private void AutoSaveIfModified(DetectImageItem item, int itemIdx)
+        {
+            if (item == null || !item.AnnotationsModified) return;
+            SaveItemAnnotations(item, itemIdx, false);
+        }
+
+        private bool SaveItemAnnotations(DetectImageItem item, int itemIdx, bool showFeedback)
+        {
+            if (item == null) return false;
+            EnsureLabelSaveDirReady(item.FilePath);
+
+            if (!EnsureImageDimensions(item))
+            {
+                if (showFeedback)
+                    SetStatus("保存标注失败：无法读取图片尺寸（" + item.FileName + "）", true);
+                return false;
+            }
+
+            if (item.PendingNormBoxes != null)
+            {
+                item.Boxes = YoloLabelIO.ToDetBoxes(item.PendingNormBoxes, item.ImageWidth, item.ImageHeight, _classNames);
+                item.PendingNormBoxes = null;
+            }
+
+            string txtPath = YoloLabelIO.GetLabelPath(_labelSaveDir, item.FilePath);
+            try
+            {
+                YoloLabelIO.SaveNormalized(txtPath, item.Boxes, item.ImageWidth, item.ImageHeight);
+                YoloLabelIO.EnsureClassesFile(_labelSaveDir, _classNames);
+
+                item.AnnotationsModified = false;
+                item.HasSavedLabel = true;
+                item.SavedLabelPath = txtPath;
+                item.MarkedAsNormal = (item.Boxes == null || item.Boxes.Count == 0);
+                if (item.Status != DetectItemStatus.Detecting)
+                    item.Status = DetectItemStatus.Done;
+
+                if (itemIdx >= 0 && itemIdx < _items.Count)
+                    RefreshImageListItem(itemIdx);
+                UpdateSummaryBar();
+                UpdateActionButtons();
+
+                if (itemIdx == _currentIndex)
+                {
+                    UpdateCurrentFileBanner(item);
+                    RefreshCurrentDefectList(item, viewer.SelectedBoxIndex);
+                    UpdateAnnotControls();
+                    UpdateAnnotHint();
+                }
+
+                if (showFeedback)
+                {
+                    string desc = item.MarkedAsNormal
+                        ? "已标为正常并保存空标签：" + txtPath
+                        : string.Format("✓ 已保存 {0} 个标注框：{1}", item.Boxes.Count, txtPath);
+                    SetStatus(desc);
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                if (showFeedback)
+                    SetStatus("保存标注失败（" + item.FileName + "）：" + ex.Message, true);
+                return false;
+            }
+        }
+
+        private void UpdateAnnotControls()
+        {
+            if (btnToggleMode == null) return;
+            DetectImageItem item = CurrentItem;
+            bool hasItem = item != null && viewer.HasImage;
+            bool hasSel = hasItem && viewer.EditMode &&
+                          viewer.SelectedBoxIndex >= 0 && viewer.SelectedBoxIndex < viewer.AnnotBoxes.Count;
+
+            btnToggleMode.Text = viewer.EditMode ? "编辑框:开" : "仅拖看图";
+            btnDeleteBox.Enabled = hasSel;
+            btnMarkNormal.Enabled = hasItem;
+            btnSaveAnnot.Enabled = hasItem;
+            cboEditClass.Enabled = true;
+        }
+
+        private void UpdateAnnotHint()
+        {
+            if (lblAnnotHint == null) return;
+            DetectImageItem item = CurrentItem;
+            if (item == null)
+            {
+                lblAnnotHint.Text = "空白处左键拖=画框 · 框内拖=移动 · 四角=缩放 · Delete=删框 · 右键拖=平移 · 滚轮=缩放 · 切图自动保存";
+                lblAnnotHint.ForeColor = Ui.Muted;
+                return;
+            }
+            if (viewer.SelectedBoxIndex >= 0 && viewer.SelectedBoxIndex < viewer.AnnotBoxes.Count)
+            {
+                AnnotBox b = viewer.AnnotBoxes[viewer.SelectedBoxIndex];
+                string clsName = AnnotGeometry.ResolveClassName(_classNames, b.Cls, b.FallbackName);
+                lblAnnotHint.Text = string.Format(CultureInfo.InvariantCulture,
+                    "选中框 #{0}：{1}（{2:0}×{3:0} px）· 拖四角缩放 · 切换左侧类别可改类 · Delete 删框 · Ctrl+S 保存",
+                    viewer.SelectedBoxIndex + 1, clsName, b.W, b.H);
+                lblAnnotHint.ForeColor = item.AnnotationsModified ? Ui.Warning : Ui.TextSecondary;
+                return;
+            }
+            if (!viewer.EditMode)
+            {
+                lblAnnotHint.Text = "当前为「仅拖看图」模式：左键拖动平移 · 滚轮缩放 · 双击复原全图 · 点「仅拖看图」切回画框编辑";
+                lblAnnotHint.ForeColor = Ui.Muted;
+                return;
+            }
+            if (item.AnnotationsModified)
+            {
+                lblAnnotHint.Text = "已修改未保存：点「保存标注」或直接切到上一张/下一张时会自动保存 YOLO .txt";
+                lblAnnotHint.ForeColor = Ui.Warning;
+                return;
+            }
+            lblAnnotHint.Text = "空白处左键拖=画新框 · 框内拖=移动 · 四角=缩放 · 右键拖=平移 · 滚轮=缩放 · 切图自动保存";
+            lblAnnotHint.ForeColor = Ui.Muted;
         }
 
         private void UpdateCurrentFileBanner(DetectImageItem item)
@@ -1072,64 +1906,93 @@ namespace yolotest
                 lblCurrentFile.ForeColor = Ui.Muted;
                 return;
             }
+
             string statusText;
             Color color;
-            switch (item.Status)
+            int cnt = item.EffectiveBoxCount;
+
+            if (item.AnnotationsModified)
             {
-                case DetectItemStatus.Detecting:
-                    statusText = "检测中…";
-                    color = Ui.Warning;
-                    break;
-                case DetectItemStatus.Done:
-                    if (item.Boxes != null && item.Boxes.Count > 0)
-                    {
-                        statusText = string.Format("检出 {0} 处缺陷", item.Boxes.Count);
+                statusText = cnt > 0
+                    ? string.Format("已改未保存（{0} 处框）", cnt)
+                    : "已改未保存（标为正常）";
+                color = Ui.Warning;
+            }
+            else if (item.HasSavedLabel)
+            {
+                statusText = cnt > 0
+                    ? string.Format("✓ 已标注（{0} 处缺陷）", cnt)
+                    : "✓ 已标注（正常·无缺陷）";
+                color = Ui.Accent;
+            }
+            else
+            {
+                switch (item.Status)
+                {
+                    case DetectItemStatus.Detecting:
+                        statusText = "检测中…";
+                        color = Ui.Warning;
+                        break;
+                    case DetectItemStatus.Done:
+                        if (cnt > 0)
+                        {
+                            statusText = string.Format("检出 {0} 处缺陷", cnt);
+                            color = Ui.Danger;
+                        }
+                        else
+                        {
+                            statusText = "正常·无缺陷";
+                            color = Ui.Accent;
+                        }
+                        break;
+                    case DetectItemStatus.Failed:
+                        statusText = "失败";
                         color = Ui.Danger;
-                    }
-                    else
-                    {
-                        statusText = "正常·无缺陷";
-                        color = Ui.Accent;
-                    }
-                    break;
-                case DetectItemStatus.Failed:
-                    statusText = "失败";
-                    color = Ui.Danger;
-                    break;
-                case DetectItemStatus.Stopped:
-                    statusText = "已停止";
-                    color = Ui.Warning;
-                    break;
-                default:
-                    statusText = "待检测";
-                    color = Ui.Muted;
-                    break;
+                        break;
+                    case DetectItemStatus.Stopped:
+                        statusText = "已停止";
+                        color = Ui.Warning;
+                        break;
+                    default:
+                        statusText = "待检测";
+                        color = Ui.Muted;
+                        break;
+                }
             }
             lblCurrentFile.Text = item.FileName + " · " + statusText;
             lblCurrentFile.ForeColor = color;
         }
 
-        private void RefreshCurrentDefectList(DetectImageItem item)
+        private void RefreshCurrentDefectList(DetectImageItem item, int preserveSelection = -1)
         {
+            _suppressDetListSelect = true;
             lstDetections.BeginUpdate();
             try
             {
                 lstDetections.Items.Clear();
-                if (item != null && item.Status == DetectItemStatus.Done && item.Boxes != null && item.Boxes.Count > 0)
+                if (item != null &&
+                    (item.Status == DetectItemStatus.Done || item.IsAnnotationProtected || (item.Boxes != null && item.Boxes.Count > 0)) &&
+                    item.Boxes != null && item.Boxes.Count > 0)
                 {
                     for (int i = 0; i < item.Boxes.Count; i++)
                     {
                         DetBox b = item.Boxes[i];
                         RectangleF rect = new RectangleF((float)b.x1, (float)b.y1,
                                                          (float)(b.x2 - b.x1), (float)(b.y2 - b.y1));
-                        lstDetections.Items.Add(new DetListItem(
-                            string.Format("#{0}  {1}  置信度 {2:F2}", i + 1, b.name, b.conf), b.crop, rect));
+                        string cname = AnnotGeometry.ResolveClassName(_classNames, b.cls, b.name);
+                        string labelText = b.conf > 0.0
+                            ? string.Format(CultureInfo.InvariantCulture, "#{0}  {1}  置信度 {2:F2}", i + 1, cname, b.conf)
+                            : string.Format(CultureInfo.InvariantCulture, "#{0}  {1}  已标注", i + 1, cname);
+                        lstDetections.Items.Add(new DetListItem(labelText, b.crop, rect));
                     }
+                    if (preserveSelection >= 0 && preserveSelection < lstDetections.Items.Count)
+                        lstDetections.SelectedIndex = preserveSelection;
                 }
             }
             finally
             {
                 lstDetections.EndUpdate();
+                _suppressDetListSelect = false;
             }
 
             if (item == null)
@@ -1140,7 +2003,8 @@ namespace yolotest
                 return;
             }
 
-            if (item.Status == DetectItemStatus.Done && item.Boxes != null && item.Boxes.Count > 0)
+            if ((item.Status == DetectItemStatus.Done || item.IsAnnotationProtected || (item.Boxes != null && item.Boxes.Count > 0)) &&
+                item.Boxes != null && item.Boxes.Count > 0)
             {
                 lblListTitle.Text = string.Format("当前图缺陷明细（{0} 处 · 点击定位）", item.Boxes.Count);
                 lblListEmpty.Visible = false;
@@ -1149,25 +2013,34 @@ namespace yolotest
 
             lblListTitle.Text = "当前图缺陷明细（点击定位）";
             lblListEmpty.Visible = true;
+
+            if (item.IsAnnotationProtected && item.EffectiveBoxCount == 0)
+            {
+                lblListEmpty.Text = item.AnnotationsModified
+                    ? "已清空全部框（标为正常，待保存）\r\n\r\n点下方「保存标注」或直接切图会自动生成空 .txt。"
+                    : "已标为正常（无缺陷，已存空 .txt）\r\n\r\n后续检测不会覆盖这张图；如发现漏标，可在左图空白处拖出新框。";
+                return;
+            }
+
             switch (item.Status)
             {
                 case DetectItemStatus.Pending:
                     lblListEmpty.Text = _items.Count == 1
-                        ? "图片已载入\r\n\r\n下一步：确认上方「模型权重」已选 best.pt，然后点击「开始检测缺陷」。"
-                        : "当前图片待检测\r\n\r\n点「开始检测缺陷」后会逐张出结果；检测中可随时切图先看已完成的图片。";
+                        ? "图片已载入\r\n\r\n你可以点击「开始检测缺陷」让模型自动检框，或直接在左图空白处左键拖框手动标注。"
+                        : "当前图片待检测\r\n\r\n点「开始检测缺陷」后会逐张出结果；也可以直接先在左图手动标注（已编辑的图不会被检测覆盖）。";
                     break;
                 case DetectItemStatus.Detecting:
-                    lblListEmpty.Text = "正在检测当前图片，请稍候…\r\n\r\n你也可以点「上一张 / 下一张」或上方清单先查看其他图片。";
+                    lblListEmpty.Text = "正在检测当前图片，请稍候…\r\n\r\n你也可以点「上一张 / 下一张」或上方清单先查看或修改其他已完成图片。";
                     break;
                 case DetectItemStatus.Stopped:
-                    lblListEmpty.Text = "该图片尚未完成检测（已停止）\r\n\r\n点击右上角「补检未完成」可继续检测剩余图片，已检完的不会重复运行。";
+                    lblListEmpty.Text = "该图片尚未完成检测（已停止）\r\n\r\n点击右上角「补检未完成」可继续检测剩余图片，已检完与已标注的不会重复运行。";
                     break;
                 case DetectItemStatus.Failed:
                     lblListEmpty.Text = "当前图片检测失败\r\n\r\n原因：" + (item.ErrorMessage ?? "未知错误") +
-                                        "\r\n\r\n可点击「补检未完成」重试，或切到左侧「0. 运行环境」检查环境与模型权重。";
+                                        "\r\n\r\n可点击「补检未完成」重试，或直接在左图手动画框标注。";
                     break;
                 case DetectItemStatus.Done:
-                    lblListEmpty.Text = "本次未检出缺陷（图片正常）\r\n\r\n如果肉眼看到缺陷却未检出：\r\n· 确认上方「模型权重」选了自己训练的 best.pt\r\n· 不要选底部「预训练起点权重」\r\n· 或回「3. 训练模型」增加标注样本后重训";
+                    lblListEmpty.Text = "本次未检出缺陷（图片正常）\r\n\r\n· 确认正常可点下方「标为正常」写入空 .txt\r\n· 若肉眼看到漏检缺陷，直接在左图空白处左键拖出新框即可保存";
                     break;
             }
         }
@@ -1200,40 +2073,46 @@ namespace yolotest
                 return;
             }
 
-            int done = 0, normal = 0, defects = 0, failed = 0, stopped = 0, detecting = 0;
+            int completed = 0, normal = 0, defects = 0, failed = 0, stopped = 0, detecting = 0;
+            int labeled = 0, dirty = 0;
             for (int i = 0; i < total; i++)
             {
                 DetectImageItem it = _items[i];
-                switch (it.Status)
+                if (it.AnnotationsModified) dirty++;
+                else if (it.HasSavedLabel) labeled++;
+
+                if (it.Status == DetectItemStatus.Done || it.IsAnnotationProtected)
                 {
-                    case DetectItemStatus.Done:
-                        done++;
-                        if (it.Boxes == null || it.Boxes.Count == 0) normal++;
-                        else defects += it.Boxes.Count;
-                        break;
-                    case DetectItemStatus.Failed:
-                        failed++;
-                        break;
-                    case DetectItemStatus.Stopped:
-                        stopped++;
-                        break;
-                    case DetectItemStatus.Detecting:
-                        detecting++;
-                        break;
+                    completed++;
+                    int cnt = it.EffectiveBoxCount;
+                    if (cnt == 0) normal++;
+                    else defects += cnt;
+                }
+                else if (it.Status == DetectItemStatus.Failed)
+                {
+                    failed++;
+                }
+                else if (it.Status == DetectItemStatus.Stopped)
+                {
+                    stopped++;
+                }
+                else if (it.Status == DetectItemStatus.Detecting)
+                {
+                    detecting++;
                 }
             }
 
             lblImagesTitle.Text = string.Format("图片结果清单（共 {0} 张）", total);
-            string summary = string.Format("已完成 {0}/{1} · 缺陷 {2} 处 · 正常 {3} 张 · 失败 {4} 张",
-                done, total, defects, normal, failed);
-            if (!_detecting && stopped > 0)
-                summary += string.Format(" · 已停 {0}", stopped);
-            else if (_detecting && detecting > 0)
-                summary += " · 检测中";
+            string summary = string.Format("完成 {0}/{1} · 框 {2} · 正常 {3} · 已标 {4}",
+                completed, total, defects, normal, labeled);
+            if (dirty > 0) summary += string.Format(" · 待存 {0}", dirty);
+            if (failed > 0) summary += string.Format(" · 失败 {0}", failed);
+            if (!_detecting && stopped > 0) summary += string.Format(" · 已停 {0}", stopped);
+            else if (_detecting && detecting > 0) summary += " · 检测中";
             lblBatchSummary.Text = summary;
 
             pbBatch.Maximum = Math.Max(1, total);
-            pbBatch.Value = Math.Min(total, done + failed);
+            pbBatch.Value = Math.Min(total, completed + failed);
         }
 
         private void UpdateActionButtons()
@@ -1242,6 +2121,7 @@ namespace yolotest
             {
                 btnPickImage.Enabled = false;
                 btnPickFolder.Enabled = false;
+                btnPickLabelDir.Enabled = false;
                 btnPickModel.Enabled = false;
                 cboModel.Enabled = false;
                 btnSetRoi.Enabled = false;
@@ -1255,6 +2135,7 @@ namespace yolotest
 
             btnPickImage.Enabled = true;
             btnPickFolder.Enabled = true;
+            btnPickLabelDir.Enabled = true;
             btnPickModel.Enabled = true;
             cboModel.Enabled = true;
             btnSetRoi.Enabled = true;
@@ -1271,22 +2152,22 @@ namespace yolotest
                 return;
             }
 
-            int done = 0, unfinished = 0;
+            int needsDetect = 0, doneOrProtected = 0;
             for (int i = 0; i < total; i++)
             {
-                if (_items[i].Status == DetectItemStatus.Done) done++;
-                else unfinished++;
+                if (_items[i].NeedsDetect) needsDetect++;
+                else doneOrProtected++;
             }
 
-            if (done == 0)
+            if (doneOrProtected == 0)
             {
                 btnDetect.Text = "开始检测缺陷";
                 btnDetect.Enabled = true;
-                btnRedetectAll.Enabled = unfinished > 0 && _items.Any(x => x.Status != DetectItemStatus.Pending);
+                btnRedetectAll.Enabled = _items.Any(x => x.Status != DetectItemStatus.Pending);
             }
-            else if (unfinished > 0)
+            else if (needsDetect > 0)
             {
-                btnDetect.Text = string.Format("补检未完成 ({0})", unfinished);
+                btnDetect.Text = string.Format("补检未完成 ({0})", needsDetect);
                 btnDetect.Enabled = true;
                 btnRedetectAll.Enabled = true;
             }
@@ -1294,11 +2175,11 @@ namespace yolotest
             {
                 btnDetect.Text = "全部已检完";
                 btnDetect.Enabled = false;
-                btnRedetectAll.Enabled = true;
+                btnRedetectAll.Enabled = _items.Any(x => !x.IsAnnotationProtected);
             }
         }
 
-        // ---- 批量流式检测 ----
+        // ---- 批量流式检测（含完整标注竞态保护）----
 
         private void btnDetect_Click(object sender, EventArgs e)
         {
@@ -1316,7 +2197,7 @@ namespace yolotest
             _batchCts.Cancel();
             btnStop.Text = "正在停止…";
             btnStop.Enabled = false;
-            SetStatus("正在停止检测，等待当前这一张完成…（已完成的结果会保留）");
+            SetStatus("正在停止检测，等待当前这一张完成…（已完成的结果和已编辑标注会保留）");
         }
 
         private async void StartBatchDetect(bool redetectAll)
@@ -1338,12 +2219,20 @@ namespace yolotest
             }
 
             List<int> targets = new List<int>();
+            int protectedSkipped = 0;
             if (redetectAll)
             {
                 for (int i = 0; i < _items.Count; i++)
                 {
+                    if (_items[i].IsAnnotationProtected)
+                    {
+                        protectedSkipped++;
+                        continue;
+                    }
                     _items[i].Status = DetectItemStatus.Pending;
                     _items[i].Boxes.Clear();
+                    _items[i].PendingNormBoxes = null;
+                    _items[i].DetectedByModel = false;
                     _items[i].ErrorMessage = null;
                     _items[i].Seconds = 0;
                     _items[i].Device = null;
@@ -1353,19 +2242,23 @@ namespace yolotest
                     targets.Add(i);
                 }
                 lstImages.Invalidate();
-                if (_currentIndex >= 0) ShowImageAt(_currentIndex, false);
+                if (_currentIndex >= 0 && !viewer.IsEditingBox && CurrentItem != null && !CurrentItem.IsAnnotationProtected)
+                    ShowImageAt(_currentIndex, false);
             }
             else
             {
                 for (int i = 0; i < _items.Count; i++)
                 {
                     if (_items[i].NeedsDetect) targets.Add(i);
+                    else if (_items[i].IsAnnotationProtected) protectedSkipped++;
                 }
             }
 
             if (targets.Count == 0)
             {
-                SetStatus("所有图片都已检测完成，如需重测请点「重新检测全部」");
+                SetStatus(protectedSkipped > 0
+                    ? string.Format("其余 {0} 张均已有人工标注或已修改，已受保护跳过，不会被检测覆盖", protectedSkipped)
+                    : "所有图片都已检测完成，如需重测请点「重新检测全部」");
                 UpdateActionButtons();
                 return;
             }
@@ -1400,32 +2293,45 @@ namespace yolotest
 
                 int idx = targets[tIdx];
                 DetectImageItem item = _items[idx];
+
+                // 竞态保护 1：排队期间用户已提前编辑、标为正常或保存过，绝不覆盖
+                if (item.IsAnnotationProtected)
+                {
+                    RefreshImageListItem(idx);
+                    UpdateSummaryBar();
+                    continue;
+                }
+
                 item.Status = DetectItemStatus.Detecting;
                 item.ErrorMessage = null;
                 RefreshImageListItem(idx);
                 UpdateSummaryBar();
 
-                if (idx == _currentIndex)
+                if (idx == _currentIndex && !viewer.IsEditingBox)
                 {
                     UpdateCurrentFileBanner(item);
-                    RefreshCurrentDefectList(item);
+                    RefreshCurrentDefectList(item, viewer.SelectedBoxIndex);
                 }
 
                 if (!token.IsCancellationRequested)
                 {
                     SetStatus(total == 1
                         ? "正在检测缺陷，请稍候…"
-                        : string.Format("正在检测第 {0}/{1} 张：{2}（检测中可随时切图查看已完成结果）",
+                        : string.Format("正在检测第 {0}/{1} 张：{2}（检测中可随时切图查看或标注已完成图，已改图受保护）",
                             idx + 1, total, item.FileName));
                 }
 
                 if (!File.Exists(item.FilePath))
                 {
-                    item.Status = DetectItemStatus.Failed;
-                    item.ErrorMessage = "图片文件不存在：" + item.FilePath;
+                    if (!item.IsAnnotationProtected)
+                    {
+                        item.Status = DetectItemStatus.Failed;
+                        item.ErrorMessage = "图片文件不存在：" + item.FilePath;
+                    }
                     RefreshImageListItem(idx);
                     UpdateSummaryBar();
-                    if (idx == _currentIndex) ShowImageAt(idx, false);
+                    if (idx == _currentIndex && !item.IsAnnotationProtected && !viewer.IsEditingBox)
+                        ShowImageAt(idx, false);
                     continue;
                 }
 
@@ -1474,46 +2380,99 @@ namespace yolotest
                 if (IsDisposed || batchGen != _batchGeneration)
                     return;
 
+                // 竞态保护 2：推理在途期间，若用户已编辑/已保存/标为正常，或正在当前画布拖框，绝不覆盖用户框
+                bool userTookOver = item.IsAnnotationProtected || (idx == _currentIndex && viewer.IsEditingBox);
+
                 if (cancelledDuringFallback)
                 {
-                    item.Status = DetectItemStatus.Stopped;
-                    item.ErrorMessage = null;
+                    if (!userTookOver)
+                    {
+                        item.Status = DetectItemStatus.Stopped;
+                        item.ErrorMessage = null;
+                    }
+                    else if (item.Status == DetectItemStatus.Detecting)
+                    {
+                        item.Status = DetectItemStatus.Done;
+                    }
                 }
                 else if (error != null)
                 {
-                    item.Status = DetectItemStatus.Failed;
-                    item.ErrorMessage = error;
+                    if (!userTookOver)
+                    {
+                        item.Status = DetectItemStatus.Failed;
+                        item.ErrorMessage = error;
+                    }
+                    else if (item.Status == DetectItemStatus.Detecting)
+                    {
+                        item.Status = DetectItemStatus.Done;
+                    }
                 }
                 else
                 {
                     List<DetImage> list = result == null ? null : result.Item1;
                     if (list == null || list.Count == 0)
                     {
-                        item.Status = DetectItemStatus.Failed;
-                        item.ErrorMessage = "本次检测未返回该图结果";
+                        if (!userTookOver)
+                        {
+                            item.Status = DetectItemStatus.Failed;
+                            item.ErrorMessage = "本次检测未返回该图结果";
+                        }
+                        else if (item.Status == DetectItemStatus.Detecting)
+                        {
+                            item.Status = DetectItemStatus.Done;
+                        }
                     }
                     else
                     {
                         DetImage det = list[0];
-                        item.Boxes = det.boxes ?? new List<DetBox>();
-                        item.ImageWidth = det.width;
-                        item.ImageHeight = det.height;
-                        item.OverviewPath = det.overview;
-                        item.Seconds = imgSeconds > 0 ? imgSeconds : det.seconds;
-                        item.Device = !string.IsNullOrEmpty(imgDevice) ? imgDevice : det.device;
-                        item.ErrorMessage = null;
-                        item.Status = DetectItemStatus.Done;
-                        lastSeconds = item.Seconds;
-                        lastDevice = item.Device;
+                        LearnModelClasses(det.boxes);
+
+                        if (userTookOver)
+                        {
+                            if (item.ImageWidth <= 0) item.ImageWidth = det.width;
+                            if (item.ImageHeight <= 0) item.ImageHeight = det.height;
+                            item.OverviewPath = det.overview;
+                            item.Seconds = imgSeconds > 0 ? imgSeconds : det.seconds;
+                            item.Device = !string.IsNullOrEmpty(imgDevice) ? imgDevice : det.device;
+                            item.ErrorMessage = null;
+                            item.Status = DetectItemStatus.Done;
+                            lastSeconds = item.Seconds;
+                            lastDevice = item.Device;
+                        }
+                        else
+                        {
+                            item.Boxes = det.boxes ?? new List<DetBox>();
+                            item.PendingNormBoxes = null;
+                            item.DetectedByModel = true;
+                            item.ImageWidth = det.width;
+                            item.ImageHeight = det.height;
+                            item.OverviewPath = det.overview;
+                            item.Seconds = imgSeconds > 0 ? imgSeconds : det.seconds;
+                            item.Device = !string.IsNullOrEmpty(imgDevice) ? imgDevice : det.device;
+                            item.ErrorMessage = null;
+                            item.Status = DetectItemStatus.Done;
+                            lastSeconds = item.Seconds;
+                            lastDevice = item.Device;
+                        }
                     }
                 }
 
                 RefreshImageListItem(idx);
                 UpdateSummaryBar();
 
-                // 只在用户当前正好停留在刚完成的那一张时就地刷新框和明细；绝不自动跳图打断看图
+                // 只在用户停留在当前图且未接管编辑时就地刷新框；绝不自动跳图，也绝不打断正在拖拽的框
                 if (idx == _currentIndex)
-                    ShowImageAt(_currentIndex, false);
+                {
+                    if (userTookOver)
+                    {
+                        UpdateCurrentFileBanner(item);
+                        UpdateAnnotControls();
+                    }
+                    else
+                    {
+                        ShowImageAt(_currentIndex, false);
+                    }
+                }
             }
 
             if (IsDisposed || batchGen != _batchGeneration)
@@ -1524,14 +2483,26 @@ namespace yolotest
             {
                 for (int i = 0; i < _items.Count; i++)
                 {
-                    if (_items[i].Status == DetectItemStatus.Pending ||
-                        _items[i].Status == DetectItemStatus.Detecting)
+                    if (!_items[i].IsAnnotationProtected &&
+                        (_items[i].Status == DetectItemStatus.Pending ||
+                         _items[i].Status == DetectItemStatus.Detecting))
                     {
                         _items[i].Status = DetectItemStatus.Stopped;
                     }
                 }
                 lstImages.Invalidate();
-                if (_currentIndex >= 0) ShowImageAt(_currentIndex, false);
+                if (_currentIndex >= 0 && CurrentItem != null)
+                {
+                    if (viewer.IsEditingBox || CurrentItem.IsAnnotationProtected)
+                    {
+                        UpdateCurrentFileBanner(CurrentItem);
+                        UpdateAnnotControls();
+                    }
+                    else
+                    {
+                        ShowImageAt(_currentIndex, false);
+                    }
+                }
             }
 
             _detecting = false;
@@ -1543,37 +2514,41 @@ namespace yolotest
             for (int i = 0; i < _items.Count; i++)
             {
                 DetectImageItem it = _items[i];
-                if (it.Status == DetectItemStatus.Done)
+                if (it.Status == DetectItemStatus.Done || it.IsAnnotationProtected)
                 {
                     doneCount++;
-                    if (it.Boxes == null || it.Boxes.Count == 0) normalCount++;
-                    else totalDefects += it.Boxes.Count;
+                    int cnt = it.EffectiveBoxCount;
+                    if (cnt == 0) normalCount++;
+                    else totalDefects += cnt;
                 }
                 else if (it.Status == DetectItemStatus.Failed) failedCount++;
                 else if (it.Status == DetectItemStatus.Stopped) stoppedCount++;
             }
 
+            string skipNote = protectedSkipped > 0 ? string.Format(" · 已跳过保护图 {0} 张", protectedSkipped) : "";
+
             if (stoppedByUser)
             {
                 SetStatus(string.Format(
-                    "检测已停止：已完成 {0}/{1}（检出 {2} 处缺陷，{3} 张正常，失败 {4} 张，剩余 {5} 张可点「补检未完成」）",
-                    doneCount, total, totalDefects, normalCount, failedCount, stoppedCount + failedCount));
+                    "检测已停止：完成 {0}/{1}（共 {2} 处框，{3} 张正常，失败 {4} 张，剩余 {5} 张可点「补检未完成」{6}）",
+                    doneCount, total, totalDefects, normalCount, failedCount, stoppedCount + failedCount, skipNote));
                 return;
             }
 
             if (total == 1)
             {
                 DetectImageItem single = _items[0];
-                if (single.Status == DetectItemStatus.Failed)
+                if (single.Status == DetectItemStatus.Failed && !single.IsAnnotationProtected)
                 {
                     SetStatus("检测失败：" + single.ErrorMessage, true);
                     return;
                 }
                 string tookTag = FormatCost(single.Seconds, single.Device);
                 string dirNote = string.IsNullOrEmpty(single.OverviewPath) ? "" : "    结果目录：" + Path.GetDirectoryName(single.OverviewPath);
-                SetStatus(single.Boxes.Count == 0
-                    ? string.Format("检测完成：未发现缺陷 · {0}{1}", tookTag, dirNote)
-                    : string.Format("检测完成：共发现 {0} 处缺陷 · {1}。点击右侧列表可自动放大定位{2}", single.Boxes.Count, tookTag, dirNote));
+                int cnt = single.EffectiveBoxCount;
+                SetStatus(cnt == 0
+                    ? string.Format("检测完成：未发现缺陷 · {0}（可直接在左图补框或点「标为正常」）{1}", tookTag, dirNote)
+                    : string.Format("检测完成：共 {0} 处缺陷 · {1}。可点击右侧定位，或直接拖改框并保存为 YOLO .txt{2}", cnt, tookTag, dirNote));
             }
             else
             {
@@ -1582,14 +2557,14 @@ namespace yolotest
                 if (failedCount > 0)
                 {
                     SetStatus(string.Format(
-                        "批量检测完成：成功 {0}/{1} 张 · 共检出 {2} 处缺陷 · {3} 张正常 · 失败 {4} 张（切到失败图可查原因，点「补检未完成」可重试）{5}",
-                        doneCount, total, totalDefects, normalCount, failedCount, costNote), true);
+                        "批量检测完成：完成 {0}/{1} 张 · 共 {2} 处框 · {3} 张正常 · 失败 {4} 张{5}{6}",
+                        doneCount, total, totalDefects, normalCount, failedCount, skipNote, costNote), true);
                 }
                 else
                 {
                     SetStatus(string.Format(
-                        "批量检测全部完成：共 {0} 张 · 检出 {1} 处缺陷 · {2} 张正常{3}。可点击「上一张 / 下一张」或右侧清单逐张核查",
-                        total, totalDefects, normalCount, costNote));
+                        "批量检测全部完成：共 {0} 张 · 共 {1} 处框 · {2} 张正常{3}{4}。可直接边看边改框，切图自动保存",
+                        total, totalDefects, normalCount, skipNote, costNote));
                 }
             }
         }
@@ -1692,42 +2667,59 @@ namespace yolotest
             string badge;
             Color badgeColor;
             bool boldBadge = false;
-            switch (item.Status)
+            int cnt = item.EffectiveBoxCount;
+
+            if (item.AnnotationsModified)
             {
-                case DetectItemStatus.Detecting:
-                    badge = "检测中…";
-                    badgeColor = Ui.Warning;
-                    boldBadge = true;
-                    break;
-                case DetectItemStatus.Done:
-                    if (item.Boxes != null && item.Boxes.Count > 0)
-                    {
-                        badge = string.Format("已完成·{0} 处缺陷", item.Boxes.Count);
+                badge = cnt > 0 ? string.Format("已改未保存·{0}框", cnt) : "已改未保存·正常";
+                badgeColor = Ui.Warning;
+                boldBadge = true;
+            }
+            else if (item.HasSavedLabel)
+            {
+                badge = cnt > 0 ? string.Format("✓ 已标注·{0}框", cnt) : "✓ 已标注·正常";
+                badgeColor = Ui.Accent;
+                boldBadge = true;
+            }
+            else
+            {
+                switch (item.Status)
+                {
+                    case DetectItemStatus.Detecting:
+                        badge = "检测中…";
+                        badgeColor = Ui.Warning;
+                        boldBadge = true;
+                        break;
+                    case DetectItemStatus.Done:
+                        if (cnt > 0)
+                        {
+                            badge = string.Format("已完成·{0} 处缺陷", cnt);
+                            badgeColor = Ui.Danger;
+                            boldBadge = true;
+                        }
+                        else
+                        {
+                            badge = "正常·无缺陷";
+                            badgeColor = Ui.Accent;
+                        }
+                        break;
+                    case DetectItemStatus.Failed:
+                        badge = "失败";
                         badgeColor = Ui.Danger;
                         boldBadge = true;
-                    }
-                    else
-                    {
-                        badge = "正常·无缺陷";
-                        badgeColor = Ui.Accent;
-                    }
-                    break;
-                case DetectItemStatus.Failed:
-                    badge = "失败";
-                    badgeColor = Ui.Danger;
-                    boldBadge = true;
-                    break;
-                case DetectItemStatus.Stopped:
-                    badge = "已停止";
-                    badgeColor = Ui.Warning;
-                    break;
-                default:
-                    badge = "待检测";
-                    badgeColor = Ui.Muted;
-                    break;
+                        break;
+                    case DetectItemStatus.Stopped:
+                        badge = "已停止";
+                        badgeColor = Ui.Warning;
+                        break;
+                    default:
+                        badge = "待检测";
+                        badgeColor = Ui.Muted;
+                        break;
+                }
             }
 
-            int badgeW = Math.Min(122, Math.Max(80, e.Bounds.Width / 2));
+            int badgeW = Math.Min(132, Math.Max(84, e.Bounds.Width / 2));
             Rectangle nameRect = new Rectangle(
                 e.Bounds.X + 10, e.Bounds.Y,
                 Math.Max(20, e.Bounds.Width - badgeW - 18), e.Bounds.Height);
@@ -1750,9 +2742,26 @@ namespace yolotest
 
         private void lstDetections_SelectedIndexChanged(object sender, EventArgs e)
         {
-            // 点列表项 = 大图放大跳转到该检出位置，比看小裁块直观
+            if (_suppressDetListSelect) return;
+            // 点列表项 = 同步画布选中框并放大跳转到该位置
             DetListItem item = lstDetections.SelectedItem as DetListItem;
             if (item == null) return;
+
+            int idx = lstDetections.SelectedIndex;
+            if (idx >= 0 && idx < viewer.AnnotBoxes.Count)
+            {
+                viewer.SelectedBoxIndex = idx;
+                int cls = viewer.AnnotBoxes[idx].Cls;
+                if (cls >= 0 && cls < cboEditClass.Items.Count && cboEditClass.SelectedIndex != cls)
+                {
+                    _suppressClassSelect = true;
+                    try { cboEditClass.SelectedIndex = cls; }
+                    finally { _suppressClassSelect = false; }
+                    viewer.CurrentClass = cls;
+                }
+                UpdateAnnotControls();
+                UpdateAnnotHint();
+            }
             viewer.ZoomToRect(item.Rect);
         }
 
@@ -1786,7 +2795,7 @@ namespace yolotest
         Stopped
     }
 
-    /// <summary>单张待检图片状态与结果（每张独立保存检测框与状态，为后续标注编辑预留位置）</summary>
+    /// <summary>单张待检图片状态、检测结果与标注编辑状态</summary>
     internal class DetectImageItem
     {
         public string FilePath { get; set; }
@@ -1800,11 +2809,32 @@ namespace yolotest
         public int ImageWidth { get; set; }
         public int ImageHeight { get; set; }
 
-        // 预留给下一阶段（检测页标注编辑），第 1 阶段不做保存逻辑
+        // 第 2 阶段标注编辑与竞态保护状态
         public bool AnnotationsModified { get; set; }
         public bool MarkedAsNormal { get; set; }
+        public bool HasSavedLabel { get; set; }
+        public string SavedLabelPath { get; set; }
+        public bool DetectedByModel { get; set; }
+        public List<YoloNormBox> PendingNormBoxes { get; set; }
 
-        public bool NeedsDetect { get { return Status != DetectItemStatus.Done; } }
+        public bool IsAnnotationProtected
+        {
+            get { return AnnotationsModified || HasSavedLabel || MarkedAsNormal; }
+        }
+
+        public int EffectiveBoxCount
+        {
+            get
+            {
+                if (PendingNormBoxes != null) return PendingNormBoxes.Count;
+                return Boxes != null ? Boxes.Count : 0;
+            }
+        }
+
+        public bool NeedsDetect
+        {
+            get { return Status != DetectItemStatus.Done && !IsAnnotationProtected; }
+        }
 
         public DetectImageItem()
         {
