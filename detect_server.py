@@ -112,6 +112,11 @@ def main():
     default_batch = max(1, _as_int(os.environ.get("YOLO_BATCH"), D.DEFAULT_BATCH))
     default_blank_filter = _as_bool(os.environ.get("YOLO_BLANK_FILTER"), False)
     default_vis = _as_bool(os.environ.get("YOLO_SERVER_VIS"), False)
+    prefetch_workers = max(1, _as_int(os.environ.get("YOLO_PREFETCH_WORKERS"), 2))
+    prefetch_cache = max(2, _as_int(os.environ.get("YOLO_PREFETCH_CACHE"), 4))
+    prefetcher = D.TP.DecodePrefetcher(
+        D.read_image_bgr, max_workers=prefetch_workers, cache_size=prefetch_cache
+    )
 
     using_default_model = True
     cur_weights = D.pick_weights()
@@ -125,6 +130,7 @@ def main():
         "device": "CPU" if D.is_cpu_device(cur_device) else "GPU",
         "fp16": not D.is_cpu_device(cur_device),
         "batch": default_batch,
+        "prefetch": True,
     }, ensure_ascii=False) + "\n")
     sys.stdout.flush()
 
@@ -135,11 +141,25 @@ def main():
                 continue
             try:
                 req = json.loads(line)
+                cmd = (req.get("cmd") or "").strip().lower()
+                if cmd == "prefetch":
+                    queued = prefetcher.prefetch(req.get("images") or req.get("prefetch") or [])
+                    sys.stdout.write(json.dumps({"ok": True, "cmd": "prefetch", "queued": queued}, ensure_ascii=False) + "\n")
+                    sys.stdout.flush()
+                    continue
+
+                # 随路预读：在当前图进入 GPU 推理之前，先把接下来 1~2 张待检图扔给后台线程解码
+                pf_list = req.get("prefetch")
+                if pf_list:
+                    prefetcher.prefetch(pf_list)
+
                 images = req.get("images") or []
+                preset = D.TP.resolve_speed_preset(req.get("preset"))
+                has_preset = bool(req.get("preset"))
                 conf = _as_float(req.get("conf"), 0.25)
-                batch_size = max(1, _as_int(req.get("batch"), default_batch))
+                batch_size = max(1, _as_int(req.get("batch"), preset["batch_size"] if has_preset else default_batch))
                 fp16 = _as_bool(req.get("fp16"), True)
-                blank_filter = _as_bool(req.get("blank_filter"), default_blank_filter)
+                blank_filter = _as_bool(req.get("blank_filter"), preset["blank_filter"] if has_preset else default_blank_filter)
                 blank_std = _as_float(req.get("blank_std"), D.DEFAULT_BLANK_STD)
                 blank_edge = _as_float(req.get("blank_edge"), D.DEFAULT_BLANK_EDGE)
                 vis = _as_bool(req.get("vis"), default_vis)
@@ -178,9 +198,9 @@ def main():
                 iou_thr = _as_float(req.get("iou"), D.NMS_IOU)
                 raw_ios = req.get("ios")
                 ios_thr = None if (raw_ios is not None and _as_float(raw_ios, -1.0) <= 0) else _as_float(raw_ios, D.TP.DEFAULT_IOS_THR)
-                merge_mode = (req.get("merge_mode") or "nms").strip().lower()
-                tta = req.get("tta")
-                consensus_boost = _as_bool(req.get("consensus_boost"), False)
+                merge_mode = (req.get("merge_mode") or preset["merge_mode"]).strip().lower()
+                tta = req.get("tta") if "tta" in req else preset["tta"]
+                consensus_boost = _as_bool(req.get("consensus_boost"), preset["consensus_boost"])
                 roi_strict = _as_bool(req.get("roi_strict"), True)
                 class_conf = req.get("class_conf")
                 tile_sz = _as_int(req.get("tile"), D.TILE)
@@ -197,6 +217,7 @@ def main():
                     tile=tile_sz, stride=stride_sz, iou_thr=iou_thr, ios_thr=ios_thr,
                     merge_mode=merge_mode, class_conf=class_conf,
                     tta=tta, consensus_boost=consensus_boost, roi_strict=roi_strict,
+                    prefetcher=prefetcher,
                 )
                 elapsed = time.perf_counter() - t0
 
@@ -214,6 +235,7 @@ def main():
                     "seconds": round(elapsed, 3),
                     "out": out_dir,
                     "weights": cur_weights,
+                    "preset": preset["name"],
                     "device": "CPU" if D.is_cpu_device(run_device) else "GPU",
                     "fp16": bool(fp16 and not D.is_cpu_device(run_device)),
                     "batch": batch_size,
@@ -227,6 +249,7 @@ def main():
             sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
             sys.stdout.flush()
     finally:
+        prefetcher.close()
         D.flush_vis_tasks()
 
 

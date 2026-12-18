@@ -182,7 +182,8 @@ namespace yolotest
             try
             {
                 fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-                _image = Image.FromStream(fs);
+                // 关闭冗余色彩管理与整图预校验扫描，显著降低 5120×5120 大图切换时的 UI 线程阻塞
+                _image = Image.FromStream(fs, false, false);
                 _stream = fs;
                 fs = null;
                 Fit();

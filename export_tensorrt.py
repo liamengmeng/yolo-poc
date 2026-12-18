@@ -36,12 +36,82 @@
 import argparse
 import os
 import shutil
+import subprocess
 import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-DEFAULT_WEIGHTS = os.path.join(HERE, "runs", "poc", "weights", "best.pt")
-PIP_MIRROR = "https://mirrors.aliyun.com/pypi/simple/"
+DEPLOY_WEIGHTS_DIR = os.path.join(HERE, "runs", "poc", "weights")
+DEFAULT_WEIGHTS = os.path.join(DEPLOY_WEIGHTS_DIR, "best.pt")
+FALLBACK_WEIGHTS = os.path.join(HERE, "weights", "best.pt")
+PIP_MIRRORS = (
+    ("阿里云镜像", "https://mirrors.aliyun.com/pypi/simple/"),
+    ("清华镜像", "https://pypi.tuna.tsinghua.edu.cn/simple/"),
+)
+NVIDIA_PYPI = "https://pypi.nvidia.com"
+
+
+def resolve_default_weights(raw_weights=None):
+    """默认权重优先 runs/poc/weights/best.pt，不存在时自动兜底仓库 weights/best.pt。"""
+    if raw_weights:
+        return raw_weights
+    if os.path.isfile(DEFAULT_WEIGHTS):
+        return DEFAULT_WEIGHTS
+    if os.path.isfile(FALLBACK_WEIGHTS):
+        return FALLBACK_WEIGHTS
+    return DEFAULT_WEIGHTS
+
+
+def _try_auto_install(missing_pkgs):
+    """按国内镜像优先、NVIDIA 官方源兜底顺序自动安装缺失依赖。"""
+    if not missing_pkgs:
+        return True
+    print("\n[自动安装] 尝试安装缺失依赖：" + " ".join(missing_pkgs))
+    other_pkgs = [p for p in missing_pkgs if p != "tensorrt"]
+    need_trt = "tensorrt" in missing_pkgs
+
+    def _run_pip(args, label):
+        cmd = [sys.executable, "-m", "pip", "install"] + args
+        print(f"  -> 使用 {label}: {' '.join(cmd)}")
+        r = subprocess.run(cmd)
+        return r.returncode == 0
+
+    ok = True
+    if other_pkgs:
+        installed = False
+        for name, url in PIP_MIRRORS:
+            if _run_pip(other_pkgs + ["-i", url], name):
+                installed = True
+                break
+        if not installed:
+            installed = _run_pip(other_pkgs, "官方 PyPI 兜底")
+        ok = ok and installed
+
+    if need_trt:
+        installed = False
+        # 国内镜像优先，再试国内镜像 + NVIDIA 官方 extra-index-url（Windows 常见需要 tensorrt-cu12 wheel）
+        for name, url in PIP_MIRRORS:
+            if _run_pip(["tensorrt", "-i", url], name):
+                installed = True
+                break
+        if not installed:
+            if _run_pip(["tensorrt", "-i", PIP_MIRRORS[0][1], "--extra-index-url", NVIDIA_PYPI],
+                        "阿里云主源 + NVIDIA PyPI 兜底"):
+                installed = True
+        ok = ok and installed
+    return ok
+
+
+def print_tensorrt_offline_guide(cuda_ver=None):
+    """Windows 下 pip 安装 TensorRT 失败时输出清晰中文离线 ZIP 指引。"""
+    cu_hint = f"CUDA {cuda_ver}" if cuda_ver else "CUDA 12.x"
+    print("\n[Windows 离线安装 TensorRT 指引]")
+    print("  Windows 上若 pip 直接安装 tensorrt 失败或缺少 nvinfer DLL，请按以下 4 步处理：")
+    print(f"  1) 打开 NVIDIA TensorRT 下载页，选择匹配本机 {cu_hint} 的 Windows ZIP 包（如 TensorRT 10.x for Windows）；")
+    print("  2) 解压到本地目录（例如 D:\\TensorRT-10.x），将其中 lib\\ 目录加入系统环境变量 PATH；")
+    print("  3) 安装包内对应本机 Python 版本的 wheel（例如 python\\tensorrt-*-cp311-none-win_amd64.whl）：")
+    print(f'       "{sys.executable}" -m pip install "D:\\TensorRT-10.x\\python\\tensorrt-*-win_amd64.whl"')
+    print("  4) 重开终端再次运行：一键导出TensorRT.bat（或 export_tensorrt.py --check-only）。")
 
 
 def _pkg_version(module_name, dist_name=None):
@@ -141,13 +211,17 @@ def check_environment(weights_path, device_str="0"):
     print("=" * 68)
     if missing_hints:
         pkgs = " ".join(missing_hints)
-        print("[安装提示] 缺少导出依赖，可在项目根目录执行：")
-        print(f'  "{sys.executable}" -m pip install {pkgs} -i {PIP_MIRROR}')
+        print("[安装提示] 缺少导出依赖（国内镜像优先，NVIDIA 源兜底）：")
+        print(f'  1) 阿里云镜像: "{sys.executable}" -m pip install {pkgs} -i {PIP_MIRRORS[0][1]}')
+        print(f'  2) 含 NVIDIA 源: "{sys.executable}" -m pip install {pkgs} -i {PIP_MIRRORS[0][1]} --extra-index-url {NVIDIA_PYPI}')
+        print(f'  3) 或加 --auto-install 自动尝试安装: "{sys.executable}" export_tensorrt.py --auto-install --verify')
+        if "tensorrt" in missing_hints:
+            print_tensorrt_offline_guide()
     if ok_all:
         print("[结论] 环境检查通过，可以开始导出 TensorRT .engine。")
     else:
         print("[结论] 环境未就绪，请先处理上方标记为 [缺失]/[错误]/[不存在] 的项。")
-    return ok_all
+    return ok_all, missing_hints
 
 
 def verify_engine(engine_path, imgsz, max_batch, device):
@@ -253,8 +327,8 @@ def build_parser():
     ap = argparse.ArgumentParser(
         description="将 YOLO best.pt 导出为 TensorRT FP16 动态 Batch 引擎（.engine）",
     )
-    ap.add_argument("--weights", default=DEFAULT_WEIGHTS,
-                    help=f"待导出的 .pt 权重路径（默认 {DEFAULT_WEIGHTS}）")
+    ap.add_argument("--weights", default=None,
+                    help="待导出的 .pt 权重路径（默认优先 runs/poc/weights/best.pt，不存在时兜底 weights/best.pt）")
     ap.add_argument("--imgsz", type=int, default=640,
                     help="输入尺寸（默认 640，需与切块 TILE=640 一致）")
     ap.add_argument("--batch", type=int, default=32,
@@ -271,6 +345,10 @@ def build_parser():
                     help="导出中间 ONNX 时关闭图简化（未安装 onnxslim 时可加此参数）")
     ap.add_argument("--out", default=None,
                     help="可选：自定义输出 .engine 路径（默认生成在输入权重同目录）")
+    ap.add_argument("--deploy", action="store_true",
+                    help="导出成功后自动原子部署到 runs/poc/weights/best.engine，供工作台与 detect.py 立即生效")
+    ap.add_argument("--auto-install", action="store_true",
+                    help="检测到缺少 tensorrt/onnx 时自动按国内镜像优先顺序尝试安装")
     ap.add_argument("--check-only", action="store_true",
                     help="仅检查 CUDA / TensorRT / 权重环境，不执行导出")
     ap.add_argument("--verify", action="store_true",
@@ -278,11 +356,30 @@ def build_parser():
     return ap
 
 
+def _atomic_copy(src, dst):
+    os.makedirs(os.path.dirname(os.path.abspath(dst)), exist_ok=True)
+    tmp = dst + f".tmp.{os.getpid()}"
+    try:
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dst)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
 def main():
     ap = build_parser()
     args = ap.parse_args()
+    weights = resolve_default_weights(args.weights)
 
-    ready = check_environment(args.weights, device_str=args.device)
+    ready, missing = check_environment(weights, device_str=args.device)
+    if not ready and args.auto_install and missing:
+        _try_auto_install(missing)
+        ready, _ = check_environment(weights, device_str=args.device)
+
     if args.check_only:
         sys.exit(0 if ready else 1)
     if not ready:
@@ -290,7 +387,7 @@ def main():
 
     dev = int(args.device) if str(args.device).isdigit() else args.device
     engine_path = export_engine(
-        weights=args.weights,
+        weights=weights,
         imgsz=args.imgsz,
         batch=args.batch,
         workspace=args.workspace,
@@ -300,6 +397,12 @@ def main():
         simplify=not args.no_simplify,
         out_path=args.out,
     )
+    if args.deploy:
+        dst_eng = os.path.join(DEPLOY_WEIGHTS_DIR, "best.engine")
+        if os.path.normcase(os.path.abspath(engine_path)) != os.path.normcase(os.path.abspath(dst_eng)):
+            _atomic_copy(engine_path, dst_eng)
+            print(f"[已部署] 原子复制到检测默认路径: {dst_eng}")
+            engine_path = dst_eng
     if args.verify:
         verify_engine(engine_path, imgsz=args.imgsz, max_batch=args.batch, device=dev)
 

@@ -20,7 +20,7 @@ namespace yolotest
     /// </summary>
     public partial class DetectForm : Form
     {
-        private static readonly string[] SupportedExts = new[] { ".png", ".jpg", ".jpeg", ".bmp" };
+        private static readonly string[] SupportedExts = new[] { ".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff" };
 
         private readonly List<DetectImageItem> _items = new List<DetectImageItem>();
         private int _currentIndex = -1;
@@ -35,6 +35,10 @@ namespace yolotest
         private NumericUpDown numConf;     // 置信度阈值控件（默认 0.40）
         private Label lblConf;
         private double _conf = 0.40;       // 置信度阈值：越高越严格（误报少），越低越宽松（检出多）
+        private ComboBox cboPreset;        // 推理速度/召回模式预设：均衡 / 极速 / 高召回
+        private Label lblPreset;
+        private string _preset = "balanced";
+        private bool _suppressPresetEvent;
 
         // 标注保存目录、类别与编辑联动（单数据集模式下默认绑定 数据集/标注）
         private string _labelSaveDir;
@@ -103,6 +107,29 @@ namespace yolotest
             cardTop.Controls.Add(lblConf);
             cardTop.Controls.Add(numConf);
 
+            // 推理模式预设控件（默认「均衡」保持精度零损失；可选「极速」跳过暗背景或「高召回」TTA+WBF）
+            lblPreset = new Label
+            {
+                Text = "模式",
+                AutoSize = true,
+                BackColor = Color.Transparent,
+                ForeColor = Ui.TextSecondary,
+                Font = Ui.Font(9f),
+            };
+            cboPreset = new ComboBox
+            {
+                DropDownStyle = ComboBoxStyle.DropDownList,
+                FlatStyle = FlatStyle.Flat,
+                Width = 74,
+                Font = Ui.Font(9f),
+                BackColor = Ui.InputBg,
+                ForeColor = Ui.Text,
+            };
+            cboPreset.Items.AddRange(new object[] { "均衡", "极速", "高召回" });
+            cboPreset.SelectedIndex = 0;
+            cardTop.Controls.Add(lblPreset);
+            cardTop.Controls.Add(cboPreset);
+
             // 确保顶部分页条与底部分标条先停靠、大图视口填充中间区域
             viewer.BringToFront();
             viewer.EditMode = true;
@@ -133,6 +160,7 @@ namespace yolotest
             LoadDetectSettings();
             ReloadClassNames();
             numConf.ValueChanged += NumConf_ValueChanged;
+            if (cboPreset != null) cboPreset.SelectedIndexChanged += CboPreset_SelectedIndexChanged;
 
             // 模型下拉框：扫描已有权重 + 读回上次导入/选择的模型
             cboModel.DropDown += cboModel_DropDown;
@@ -347,6 +375,12 @@ namespace yolotest
                 tip.SetToolTip(numConf,
                     "置信度阈值：越高越严格（误报少、可能漏检），越低越宽松（检出多、误报多）。\n" +
                     "建议 0.40：实测与 0.25 召回相同、误报少 40 多个；改完立即记住，下次检测生效。");
+            if (cboPreset != null)
+                tip.SetToolTip(cboPreset,
+                    "推理模式预设（记住上次选择）：\n" +
+                    "· 均衡（默认）：零精度损失，配合后台预读流水线提升批量速度；\n" +
+                    "· 极速：自动跳过纯黑背景切片 + batch=32，显著提速（极微弱暗缺陷有轻微漏检风险）；\n" +
+                    "· 高召回：WBF 融合 + 水平翻转 TTA + 跨块共识提权，检出更多但耗时约增加一倍。");
             tip.SetToolTip(btnSetRoi, "可选提速：在左图上拉出一个绿色方框，以后只检测框内区域（自动记住，速度约快 3 倍）。");
             tip.SetToolTip(btnClearRoi, "清除已保存的绿色检测区域，恢复检查整张图片。");
             tip.SetToolTip(btnDetect, "逐张检测待检图片并实时出结果；已有标注或已编辑过的图片会自动受保护跳过，不会被覆盖。");
@@ -405,19 +439,31 @@ namespace yolotest
             btnSetRoi.Left = x - btnSetRoi.Width; x = btnSetRoi.Left - Ui.SpaceSm;
             btnPickModel.Top = row3;
             btnPickModel.Left = x - btnPickModel.Width; x = btnPickModel.Left - Ui.SpaceSm;
-            // 模型下拉右侧按实际控件宽度留出「置信度 + 数字框」一块（适配 100%~150% DPI）
+            // 模型下拉右侧按实际控件宽度留出「置信度 + 模式预设」区域（适配 100%~150% DPI 与 1120×780）
             int confBlockW = (lblConf != null && numConf != null)
-                ? Math.Max(136, lblConf.Width + numConf.Width + 20)
+                ? Math.Max(124, lblConf.Width + numConf.Width + 16)
+                : 0;
+            int presetBlockW = (lblPreset != null && cboPreset != null)
+                ? Math.Max(114, lblPreset.Width + cboPreset.Width + 16)
                 : 0;
             cboModel.Top = row3 + (btnPickModel.Height - cboModel.Height) / 2;
             cboModel.Left = fieldLeft;
-            cboModel.Width = Math.Max(110, x - confBlockW - cboModel.Left);
+            cboModel.Width = Math.Max(110, x - confBlockW - presetBlockW - cboModel.Left);
+            int curRight = cboModel.Right;
             if (lblConf != null && numConf != null)
             {
-                lblConf.Left = cboModel.Right + 8;
+                lblConf.Left = curRight + 8;
                 lblConf.Top = row3 + (btnPickModel.Height - lblConf.Height) / 2;
                 numConf.Left = lblConf.Right + 4;
                 numConf.Top = row3 + (btnPickModel.Height - numConf.Height) / 2;
+                curRight = numConf.Right;
+            }
+            if (lblPreset != null && cboPreset != null)
+            {
+                lblPreset.Left = curRight + 8;
+                lblPreset.Top = row3 + (btnPickModel.Height - lblPreset.Height) / 2;
+                cboPreset.Left = lblPreset.Right + 4;
+                cboPreset.Top = row3 + (btnPickModel.Height - cboPreset.Height) / 2;
             }
             lblModel.Left = padX;
             lblModel.Top = row3 + (btnPickModel.Height - lblModel.Height) / 2;
@@ -526,6 +572,7 @@ namespace yolotest
             _legacyRememberedLabelDir = null;
             _hideAnnotated = false;
             _conf = 0.40;
+            _preset = "balanced";
 
             string oldRememberedDir = null;
             try
@@ -553,6 +600,10 @@ namespace yolotest
                             double c;
                             if (double.TryParse(v.ToString(), NumberStyles.Float, CultureInfo.InvariantCulture, out c))
                                 _conf = Math.Max(0.05, Math.Min(0.95, c));
+                        }
+                        if (d.TryGetValue("preset", out v) && v != null)
+                        {
+                            _preset = NormalizePresetKey(v.ToString());
                         }
                     }
                 }
@@ -590,7 +641,45 @@ namespace yolotest
 
             SyncFilterCheckBoxUi();
             if (numConf != null) numConf.Value = (decimal)_conf;
+            SyncPresetComboUi();
             UpdateLabelDirDisplay();
+        }
+
+        private static string NormalizePresetKey(string raw)
+        {
+            string s = (raw ?? "").Trim().ToLowerInvariant();
+            if (s == "fast" || s == "极速") return "fast";
+            if (s == "recall" || s == "高召回") return "recall";
+            return "balanced";
+        }
+
+        private void SyncPresetComboUi()
+        {
+            if (cboPreset == null) return;
+            _suppressPresetEvent = true;
+            try
+            {
+                int idx = _preset == "fast" ? 1 : (_preset == "recall" ? 2 : 0);
+                if (idx >= 0 && idx < cboPreset.Items.Count) cboPreset.SelectedIndex = idx;
+            }
+            finally { _suppressPresetEvent = false; }
+        }
+
+        private void CboPreset_SelectedIndexChanged(object sender, EventArgs e)
+        {
+            if (_suppressPresetEvent || cboPreset == null) return;
+            int idx = cboPreset.SelectedIndex;
+            _preset = idx == 1 ? "fast" : (idx == 2 ? "recall" : "balanced");
+            SaveDetectSettings();
+            if (!_detecting && _items.Count > 0)
+            {
+                string tipText = _preset == "fast"
+                    ? "已切换为「极速」模式（跳过纯黑背景切片 + batch=32），可点「重检当前图」或「重新检测全部」生效"
+                    : (_preset == "recall"
+                        ? "已切换为「高召回」模式（WBF + 水平翻转 TTA + 跨块共识），可点「重检当前图」或「重新检测全部」生效"
+                        : "已切换为「均衡」模式（默认零精度损失），可点「重检当前图」或「重新检测全部」生效");
+                SetStatus(tipText);
+            }
         }
 
         private void NumConf_ValueChanged(object sender, EventArgs e)
@@ -628,6 +717,7 @@ namespace yolotest
                     { "userPickedLabelDir", _userPickedLabelDir },
                     { "hideAnnotated", _hideAnnotated },
                     { "conf", _conf },
+                    { "preset", _preset },
                 };
                 File.WriteAllText(DetectSettingsPath(), new JavaScriptSerializer().Serialize(d), new UTF8Encoding(false));
             }
@@ -1419,8 +1509,53 @@ namespace yolotest
             }
         }
 
-        /// <summary>向常驻进程发一个检测请求，返回响应 JSON 行（model 为 null 表示使用默认模型）</summary>
-        private static string RequestDetect(string py, string scriptDir, string image, double conf, string outDir, float[] roi, string model)
+        /// <summary>向已就绪的常驻进程发送非阻塞预读指令（若服务未就绪或正在推理则直接跳过，绝不阻塞主流程）</summary>
+        private static void TryRequestPrefetch(List<string> paths)
+        {
+            if (paths == null || paths.Count == 0) return;
+            if (!Monitor.TryEnter(_workerLock, 0)) return;
+            try
+            {
+                if (_worker == null || _worker.HasExited || _workerIn == null || _workerOut == null)
+                    return;
+                Dictionary<string, object> req = new Dictionary<string, object>
+                {
+                    { "cmd", "prefetch" },
+                    { "images", paths },
+                };
+                _workerIn.WriteLine(new JavaScriptSerializer().Serialize(req));
+                _workerIn.Flush();
+
+                while (true)
+                {
+                    Task<string> read = _workerOut.ReadLineAsync();
+                    if (!read.Wait(3000)) return;
+                    if (read.Result == null) return;
+                    if (!read.Result.StartsWith("{")) continue;
+                    return;
+                }
+            }
+            catch { }
+            finally { Monitor.Exit(_workerLock); }
+        }
+
+        private void TriggerPrefetchPending()
+        {
+            if (_detecting || _items.Count == 0) return;
+            List<string> paths = new List<string>();
+            for (int i = 0; i < _items.Count && paths.Count < 2; i++)
+            {
+                if (_items[i].NeedsDetect && File.Exists(_items[i].FilePath))
+                    paths.Add(_items[i].FilePath);
+            }
+            if (paths.Count == 0 && _currentIndex >= 0 && _currentIndex < _items.Count && File.Exists(_items[_currentIndex].FilePath))
+                paths.Add(_items[_currentIndex].FilePath);
+            if (paths.Count == 0) return;
+            ThreadPool.QueueUserWorkItem(_ => TryRequestPrefetch(paths));
+        }
+
+        /// <summary>向常驻进程发一个检测请求（可附带接下来待检图路径供后台预读流水线并行解码）</summary>
+        private static string RequestDetect(string py, string scriptDir, string image, double conf, string outDir, float[] roi, string model, string preset, List<string> prefetchPaths)
         {
             EnsureWorker(py, scriptDir);
             lock (_workerLock)
@@ -1431,9 +1566,12 @@ namespace yolotest
                     { "conf", conf },
                     { "out", outDir },
                     { "model", string.IsNullOrEmpty(model) ? null : model },
+                    { "preset", string.IsNullOrEmpty(preset) ? "balanced" : preset },
                     { "roi", roi == null ? null : (object)new List<double>
                         { roi[0], roi[1], roi[2], roi[3] } },
                 };
+                if (prefetchPaths != null && prefetchPaths.Count > 0)
+                    req["prefetch"] = prefetchPaths;
                 _workerIn.WriteLine(new JavaScriptSerializer().Serialize(req));
                 _workerIn.Flush();
 
@@ -1525,7 +1663,7 @@ namespace yolotest
             if (_detecting) return;
             using (OpenFileDialog dlg = new OpenFileDialog())
             {
-                dlg.Filter = "图片|*.png;*.jpg;*.jpeg;*.bmp|所有文件|*.*";
+                dlg.Filter = "图片|*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff|所有文件|*.*";
                 dlg.Title = "选择待检测图片（可按 Ctrl / Shift 多选）";
                 dlg.Multiselect = true;
                 string initDir = GetPreferredBrowseDir();
@@ -1958,6 +2096,9 @@ namespace yolotest
                 SetStatus(string.Format("✓ 已导入 {0} 张图片（自然排序）。点「开始检测缺陷」将逐张出结果{1}", _items.Count, preloadNote));
             else
                 SetStatus(string.Format("✓ 已导入 {0} 张图片。点「开始检测缺陷」将逐张出结果，检测中可随时切图看与改框{1}", _items.Count, preloadNote));
+
+            // 后台提前预读前 2 张待检图，把首图 PNG 解码隐藏在用户点击前的思考间隙中
+            TriggerPrefetchPending();
         }
 
         private void btnPrev_Click(object sender, EventArgs e)
@@ -2754,6 +2895,7 @@ namespace yolotest
                 btnPickModel.Enabled = false;
                 cboModel.Enabled = false;
                 if (numConf != null) numConf.Enabled = false;
+                if (cboPreset != null) cboPreset.Enabled = false;
                 btnSetRoi.Enabled = false;
                 btnClearRoi.Enabled = false;
                 btnDetect.Enabled = false;
@@ -2771,6 +2913,7 @@ namespace yolotest
             btnPickModel.Enabled = true;
             cboModel.Enabled = true;
             if (numConf != null) numConf.Enabled = true;
+            if (cboPreset != null) cboPreset.Enabled = true;
             btnSetRoi.Enabled = true;
             btnClearRoi.Enabled = _roiNorm != null;
             btnStop.Enabled = false;
@@ -2971,8 +3114,11 @@ namespace yolotest
                 outDir = Path.Combine(scriptDir, "检测结果", "app_" + DateTime.Now.ToString("yyyyMMdd_HHmmss"));
             }
             float[] roi = _roiNorm == null ? null : (float[])_roiNorm.Clone();
-            // 批次开始前快照置信度阈值，避免同批次中途改动导致前后图阈值不一致
+            // 批次开始前快照置信度与推理预设，避免同批次中途改动导致前后图参数不一致
             double batchConf = _conf;
+            string batchPreset = _preset;
+            Stopwatch uiThrottleSw = Stopwatch.StartNew();
+            long lastSummaryUiMs = -1000;
 
             int total = _items.Count;
             double lastSeconds = 0;
@@ -2997,7 +3143,12 @@ namespace yolotest
                 item.Status = DetectItemStatus.Detecting;
                 item.ErrorMessage = null;
                 RefreshImageListItem(idx);
-                UpdateSummaryBar();
+                long nowUiMs = uiThrottleSw.ElapsedMilliseconds;
+                if (idx == _currentIndex || tIdx == targets.Count - 1 || nowUiMs - lastSummaryUiMs >= 80)
+                {
+                    UpdateSummaryBar();
+                    lastSummaryUiMs = nowUiMs;
+                }
 
                 if (idx == _currentIndex && !viewer.IsEditingBox)
                 {
@@ -3052,7 +3203,19 @@ namespace yolotest
                 try
                 {
                     string imagePath = item.FilePath;
-                    string line = await Task.Run(() => RequestDetect(py, scriptDir, imagePath, batchConf, outDir, roi, model));
+                    // 随路预推接下来的 2 张未受保护待检图：后台线程解码与当前 GPU 推理并行重叠
+                    List<string> nextPrefetch = null;
+                    if (!singleMode && tIdx + 1 < targets.Count)
+                    {
+                        nextPrefetch = new List<string>(2);
+                        for (int k = tIdx + 1; k < targets.Count && nextPrefetch.Count < 2; k++)
+                        {
+                            DetectImageItem nxt = _items[targets[k]];
+                            if (!nxt.IsAnnotationProtected && File.Exists(nxt.FilePath))
+                                nextPrefetch.Add(nxt.FilePath);
+                        }
+                    }
+                    string line = await Task.Run(() => RequestDetect(py, scriptDir, imagePath, batchConf, outDir, roi, model, batchPreset, nextPrefetch));
                     DetResponse resp = new JavaScriptSerializer().Deserialize<DetResponse>(line);
                     if (resp == null) throw new Exception("检测服务返回空响应");
                     if (!resp.ok) throw new Exception(resp.error);
@@ -3071,7 +3234,7 @@ namespace yolotest
                         try
                         {
                             string imagePath = item.FilePath;
-                            result = await Task.Run(() => RunDetectOnce(py, script, imagePath, model, batchConf, roi, outDir, token));
+                            result = await Task.Run(() => RunDetectOnce(py, script, imagePath, model, batchConf, roi, batchPreset, outDir, token));
                         }
                         catch (OperationCanceledException)
                         {
@@ -3210,7 +3373,12 @@ namespace yolotest
                 }
 
                 RefreshImageListItem(idx);
-                UpdateSummaryBar();
+                long nowUiMs = uiThrottleSw.ElapsedMilliseconds;
+                if (idx == _currentIndex || tIdx == targets.Count - 1 || nowUiMs - lastSummaryUiMs >= 80)
+                {
+                    UpdateSummaryBar();
+                    lastSummaryUiMs = nowUiMs;
+                }
 
                 if (idx == _currentIndex)
                 {
@@ -3413,7 +3581,7 @@ namespace yolotest
         }
 
         private static Tuple<List<DetImage>, string> RunDetectOnce(
-            string py, string script, string image, string model, double conf, float[] roi, string outDir, CancellationToken token)
+            string py, string script, string image, string model, double conf, float[] roi, string preset, string outDir, CancellationToken token)
         {
             string scriptDir = Path.GetDirectoryName(script);
             if (string.IsNullOrEmpty(outDir))
@@ -3422,6 +3590,7 @@ namespace yolotest
 
             string weightsArg = string.IsNullOrEmpty(model) ? "" : string.Format(" --weights \"{0}\"", model);
             string confArg = string.Format(CultureInfo.InvariantCulture, " --conf {0:0.###}", conf);
+            string presetArg = string.IsNullOrEmpty(preset) ? "" : string.Format(" --preset {0}", preset);
             string roiArg = (roi != null && roi.Length >= 4)
                 ? string.Format(CultureInfo.InvariantCulture, " --roi {0:0.####},{1:0.####},{2:0.####},{3:0.####}",
                     roi[0], roi[1], roi[2], roi[3])
@@ -3429,8 +3598,8 @@ namespace yolotest
             ProcessStartInfo psi = new ProcessStartInfo
             {
                 FileName = py,
-                Arguments = string.Format("-B \"{0}\" \"{1}\" --out \"{2}\" --json \"{3}\"{4}{5}{6}",
-                    script, image, outDir, json, weightsArg, confArg, roiArg),
+                Arguments = string.Format("-B \"{0}\" \"{1}\" --out \"{2}\" --json \"{3}\"{4}{5}{6}{7}",
+                    script, image, outDir, json, weightsArg, confArg, presetArg, roiArg),
                 WorkingDirectory = scriptDir,
                 UseShellExecute = false,
                 CreateNoWindow = true,

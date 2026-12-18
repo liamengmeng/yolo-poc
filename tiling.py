@@ -11,7 +11,7 @@ from PIL import Image
 
 import tile_postprocess as TP
 
-IMG_EXTS = (".png", ".jpg", ".jpeg", ".bmp")
+IMG_EXTS = (".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff")
 CLASS_FILE = "classes.txt"   # 类别名对照表：标注目录里每行一个名字，顺序对应 class 0、1…
 
 
