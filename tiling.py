@@ -6,7 +6,10 @@ import os
 import random
 import shutil
 
+import numpy as np
 from PIL import Image
+
+import tile_postprocess as TP
 
 IMG_EXTS = (".png", ".jpg", ".jpeg", ".bmp")
 CLASS_FILE = "classes.txt"   # 类别名对照表：标注目录里每行一个名字，顺序对应 class 0、1…
@@ -49,21 +52,24 @@ def find_image(src_img, base):
 
 
 def positions(size, tile, stride):
-    pos = list(range(0, size - tile + 1, stride))
-    if pos[-1] != size - tile:
-        pos.append(size - tile)
-    return pos
+    return TP.positions(size, tile=tile, stride=stride)
 
 
 def read_boxes(label_path, w, h):
     """YOLO txt -> 像素坐标 [(cls, x, y, bw, bh), ...]"""
     boxes = []
-    with open(label_path, encoding="utf-8") as f:
+    with open(label_path, encoding="utf-8-sig") as f:
         for line in f:
             p = line.split()
-            if not p:
+            if len(p) < 5:
                 continue
-            cls, cx, cy, bw, bh = int(p[0]), *map(float, p[1:5])
+            try:
+                cls = int(p[0])
+                cx, cy, bw, bh = map(float, p[1:5])
+            except ValueError:
+                continue
+            if bw <= 0 or bh <= 0:
+                continue
             boxes.append((cls, (cx - bw / 2) * w, (cy - bh / 2) * h, bw * w, bh * h))
     return boxes
 
@@ -163,9 +169,33 @@ def split_by_manual(src_lbl, src_img, manual_bases):
     return sorted(train), sorted(val)
 
 
+def _tile_is_blank_from_thumb(gray_small, tx, ty, tile, scale=4, std_thr=3.0, edge_thr=12.0):
+    """基于 1/4 缩放灰度图快速判定某切片是否为纯黑平坦背景（无需逐块重复裁剪/转数组）。"""
+    sh, sw = gray_small.shape[:2]
+    x1 = max(0, min(sw - 1, int(tx // scale)))
+    y1 = max(0, min(sh - 1, int(ty // scale)))
+    x2 = max(x1 + 1, min(sw, int((tx + tile) // scale)))
+    y2 = max(y1 + 1, min(sh, int((ty + tile) // scale)))
+    sub = gray_small[y1:y2, x1:x2]
+    if sub.size == 0:
+        return True
+    if float(sub.std()) >= float(std_thr):
+        return False
+    dx = float(np.abs(sub[:, 1:] - sub[:, :-1]).max()) if sub.shape[1] > 1 else 0.0
+    dy = float(np.abs(sub[1:, :] - sub[:-1, :]).max()) if sub.shape[0] > 1 else 0.0
+    return max(dx, dy) < float(edge_thr)
+
+
 def tile_dataset(src_img, src_lbl, out, names, tile=640, overlap=128,
-                 neg_keep=0.06, val_images=None, seed=42, on_progress=None):
-    """切块并写出 YOLO 目录结构 + data.yaml。返回统计 dict
+                 neg_keep=0.06, normal_neg_keep=0.25, hard_neg_boost=True,
+                 min_box_vis=0.35, val_images=None, seed=42, on_progress=None):
+    """切块并写出 YOLO 目录结构 + data.yaml。返回统计 dict。
+
+    相比旧版改进：
+    1. 修复左/上边界裁切偏移 Bug：使用精确 (x1,y1,x2,y2) 交集裁切而非平移整框；
+    2. 正常空图使用更高保留率 normal_neg_keep（默认 0.25），缓解正常图稀缺；
+    3. 开启 hard_neg_boost 时，对含光纤/端面/接口的非空白负块给予更高抽样概率，
+       降低纯黑背景块占比，针对性压制误报。
 
     on_progress: 可选回调，每处理完一张原图调用一次，入参为 dict
     {done, total, tiles, pos, neg, boxes, image}，供界面显示切片进度。
@@ -177,9 +207,10 @@ def tile_dataset(src_img, src_lbl, out, names, tile=640, overlap=128,
         os.makedirs(os.path.join(out, "images", split))
         os.makedirs(os.path.join(out, "labels", split))
 
-    stride = tile - overlap
+    stride = max(1, int(tile) - int(overlap))
     val_images = set(val_images or [])
-    stats = {"tiles": 0, "pos": 0, "neg": 0, "boxes": 0, "per_image": []}
+    stats = {"tiles": 0, "pos": 0, "neg": 0, "hard_neg": 0, "blank_neg": 0,
+             "boxes": 0, "per_image": []}
 
     label_files = []
     for lf in sorted(os.listdir(src_lbl)):
@@ -194,24 +225,47 @@ def tile_dataset(src_img, src_lbl, out, names, tile=640, overlap=128,
         img = Image.open(path)
         w, h = img.size
         boxes = read_boxes(os.path.join(src_lbl, lf), w, h)
+        is_normal_img = (len(boxes) == 0)
+
+        gray_small = None
+        if hard_neg_boost:
+            try:
+                tw_s = max(4, w // 4)
+                th_s = max(4, h // 4)
+                gray_small = np.asarray(
+                    img.convert("L").resize((tw_s, th_s), Image.BILINEAR),
+                    dtype=np.float32,
+                )
+            except Exception:
+                gray_small = None
 
         kept_pos = kept_neg = 0
         for ty in positions(h, tile, stride):
             for tx in positions(w, tile, stride):
                 tile_boxes = []
                 for cls, bx, by, bw, bh in boxes:
-                    cxp, cyp = bx + bw / 2, by + bh / 2
+                    cxp, cyp = bx + bw / 2.0, by + bh / 2.0
                     if tx <= cxp < tx + tile and ty <= cyp < ty + tile:
-                        nx = min(max((bx - tx) / tile, 0.0), 1.0)
-                        ny = min(max((by - ty) / tile, 0.0), 1.0)
-                        nw = min(max(bw / tile, 0.0), 1.0 - nx)
-                        nh = min(max(bh / tile, 0.0), 1.0 - ny)
-                        if nw > 0.002 and nh > 0.002:
-                            tile_boxes.append((cls, nx + nw / 2, ny + nh / 2, nw, nh))
+                        clipped = TP.clip_box_to_tile(bx, by, bw, bh, tx, ty, tile)
+                        if clipped is None:
+                            continue
+                        ncx, ncy, nw, nh, vis_ratio = clipped
+                        if nw > 0.002 and nh > 0.002 and vis_ratio >= min_box_vis:
+                            tile_boxes.append((cls, ncx, ncy, nw, nh))
+                is_blank = False
                 if tile_boxes:
                     keep, kept_pos = True, kept_pos + 1
                 else:
-                    keep = rnd.random() < neg_keep
+                    base_p = normal_neg_keep if is_normal_img else neg_keep
+                    if gray_small is not None:
+                        is_blank = _tile_is_blank_from_thumb(gray_small, tx, ty, tile, scale=4)
+                        if is_normal_img:
+                            p_keep = min(1.0, base_p * 0.20) if is_blank else min(1.0, base_p * 2.0)
+                        else:
+                            p_keep = min(1.0, base_p * 0.30) if is_blank else min(1.0, base_p * 2.5)
+                    else:
+                        p_keep = base_p
+                    keep = rnd.random() < p_keep
                     kept_neg += 1 if keep else 0
                 if not keep:
                     continue
@@ -224,7 +278,12 @@ def tile_dataset(src_img, src_lbl, out, names, tile=640, overlap=128,
                     for b in tile_boxes:
                         f.write("%d %.6f %.6f %.6f %.6f\n" % b)
                 stats["tiles"] += 1
-                stats["pos" if tile_boxes else "neg"] += 1
+                if tile_boxes:
+                    stats["pos"] += 1
+                else:
+                    stats["neg"] += 1
+                    if gray_small is not None:
+                        stats["blank_neg" if is_blank else "hard_neg"] += 1
                 stats["boxes"] += len(tile_boxes)
         stats["per_image"].append({"image": base, "split": split,
                                    "boxes": len(boxes), "pos": kept_pos, "neg": kept_neg})

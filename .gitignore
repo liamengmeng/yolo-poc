@@ -21,13 +21,26 @@ vis/
 *.engine
 *.openvino_model/
 
-# 运行时临时
+# 运行时临时与本地大文件/归档
 roi.json
 model.json
 data.yaml
 *.cache
 *.part
 *.tmp
+*.tmp.*
+*.log
+*.bak
+*.db
+*.sqlite
+*.sqlite3
+*.zip
+*.rar
+*.7z
+.pytest_cache/
+.workbuddy-ai/
+数据集/
+datasets/
 
 # yolotest 工作台编译产物：只放行可直接运行的 exe 与其配置
 yolotest/obj/

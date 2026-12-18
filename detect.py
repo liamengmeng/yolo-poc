@@ -29,13 +29,17 @@ import cv2
 import numpy as np
 import torch
 from PIL import Image
-from torchvision.ops import nms
 from ultralytics import YOLO
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+import tile_postprocess as TP
+
 WEIGHTS_DIR = os.path.join(HERE, "runs", "poc", "weights")
 ENGINE_WEIGHTS = os.path.join(WEIGHTS_DIR, "best.engine")
 WEIGHTS = os.path.join(WEIGHTS_DIR, "best.pt")
+FALLBACK_WEIGHTS = os.path.join(HERE, "weights", "best.pt")
 
 NAMES = ["defect0", "defect1"]   # 仅当模型自身没带类别名时兜底
 TILE = 640
@@ -118,19 +122,38 @@ def is_engine_model(model=None, weights=None):
 
 
 def pick_weights():
-    """有 NVIDIA 显卡时优先 TensorRT .engine，其次 PyTorch .pt；
-    没有显卡才退回 CPU 友好的 OpenVINO / ONNX。"""
+    """有 NVIDIA 显卡时优先 TensorRT .engine（仅当不旧于 best.pt 时），其次 PyTorch .pt；
+    没有显卡才退回 CPU 友好的 OpenVINO / ONNX；runs/poc/weights 缺失时兜底仓库自带 weights/best.pt。"""
     if cuda_ok():
-        if os.path.exists(ENGINE_WEIGHTS):
+        has_eng = os.path.exists(ENGINE_WEIGHTS)
+        has_pt = os.path.exists(WEIGHTS)
+        if has_eng and has_pt:
+            try:
+                if os.path.getmtime(WEIGHTS) > os.path.getmtime(ENGINE_WEIGHTS) + 1.0:
+                    sys.stderr.write(
+                        "[权重提示] 检测到 runs/poc/weights/best.pt 比 best.engine 更新，"
+                        "自动优先加载新 best.pt（避免误用过期 TensorRT 引擎）。\n"
+                    )
+                    return WEIGHTS
+            except OSError:
+                pass
             return ENGINE_WEIGHTS
-        if os.path.exists(WEIGHTS):
+        if has_eng:
+            return ENGINE_WEIGHTS
+        if has_pt:
             return WEIGHTS
+        if os.path.exists(FALLBACK_WEIGHTS):
+            return FALLBACK_WEIGHTS
     ov = os.path.join(WEIGHTS_DIR, "best_openvino_model")
     if os.path.isdir(ov):
         return ov
     onnx = os.path.join(WEIGHTS_DIR, "best.onnx")
     if os.path.exists(onnx):
         return onnx
+    if os.path.exists(WEIGHTS):
+        return WEIGHTS
+    if os.path.exists(FALLBACK_WEIGHTS):
+        return FALLBACK_WEIGHTS
     return WEIGHTS
 
 
@@ -204,12 +227,7 @@ def safe_file_name(s):
 
 
 def positions(size, tile=TILE, stride=STRIDE):
-    if size <= tile:
-        return [0]
-    pos = list(range(0, size - tile + 1, stride))
-    if pos[-1] != size - tile:
-        pos.append(size - tile)
-    return pos
+    return TP.positions(size, tile=tile, stride=stride)
 
 
 def read_image_bgr(path):
@@ -365,12 +383,72 @@ def collect(paths):
     return files
 
 
+def _parse_roi_arg(raw):
+    if not raw:
+        return None
+    if isinstance(raw, (list, tuple)) and len(raw) >= 4:
+        return [float(raw[i]) for i in range(4)]
+    parts = [s.strip() for s in str(raw).replace(";", ",").split(",") if s.strip()]
+    if len(parts) != 4:
+        raise ValueError(f"ROI 格式应为 x1,y1,x2,y2（归一化 0~1），当前为: {raw}")
+    vals = [float(p) for p in parts]
+    if vals[2] <= vals[0] or vals[3] <= vals[1]:
+        raise ValueError(f"ROI 范围无效: {vals}")
+    return vals
+
+
+def _raw_floor_conf(conf, class_conf, consensus_boost):
+    """计算送入 YOLO predict 的最低候选阈值（兼容数字、dict 与中文类别名阈值）。"""
+    vals = []
+    for src in (conf, class_conf):
+        if isinstance(src, (int, float)):
+            vals.append(float(src))
+        elif isinstance(src, dict):
+            for v in src.values():
+                try:
+                    vals.append(float(v))
+                except Exception:
+                    pass
+        elif isinstance(src, str) and src.strip():
+            s = src.strip()
+            if s.startswith("{"):
+                try:
+                    obj = json.loads(s)
+                    if isinstance(obj, dict):
+                        for v in obj.values():
+                            try:
+                                vals.append(float(v))
+                            except Exception:
+                                pass
+                except Exception:
+                    pass
+            else:
+                for item in s.split(","):
+                    part = item.split(":", 1)[1] if ":" in item else (
+                        item.split("=", 1)[1] if "=" in item else item)
+                    try:
+                        vals.append(float(part.strip()))
+                    except Exception:
+                        pass
+    vals = [min(max(v, 0.001), 0.999) for v in vals]
+    floor = min(vals) if vals else 0.25
+    if consensus_boost:
+        floor = max(0.05, floor * 0.75)
+    return round(floor, 4)
+
+
 def detect_one(model, path, conf, out_dir=None, roi=None, device="cpu",
                batch_size=DEFAULT_BATCH, fp16=True,
                blank_filter=False, blank_std=DEFAULT_BLANK_STD, blank_edge=DEFAULT_BLANK_EDGE,
-               vis=True, vis_async=True, weights=None):
+               vis=True, vis_async=True, weights=None,
+               tile=TILE, stride=None, iou_thr=NMS_IOU, ios_thr=TP.DEFAULT_IOS_THR,
+               edge_penalty=TP.DEFAULT_EDGE_PENALTY, stitch_edge=True, merge_mode="nms",
+               class_conf=None, tta=None, consensus_boost=False,
+               roi_strict=True, roi_mode="center"):
     t_total_0 = time.perf_counter()
     base = os.path.splitext(os.path.basename(path))[0]
+    tile_sz = max(64, int(tile or TILE))
+    stride_sz = int(stride) if stride is not None else (STRIDE if tile_sz == TILE else max(32, tile_sz - 128))
 
     # 1) 读盘与解码（OpenCV BGR，兼容 Windows 中文路径）
     t0 = time.perf_counter()
@@ -380,20 +458,23 @@ def detect_one(model, path, conf, out_dir=None, roi=None, device="cpu",
 
     # 2) 切块坐标生成与 ROI 过滤
     t0 = time.perf_counter()
-    xs, ys = positions(W), positions(H)
-    if roi:
-        # 只保留与 ROI 相交的块：区域外的黑背景/金属台不再浪费算力
-        rx1, ry1, rx2, ry2 = roi[0] * W, roi[1] * H, roi[2] * W, roi[3] * H
-        xs = [x for x in xs if x + TILE > rx1 and x < rx2]
-        ys = [y for y in ys if y + TILE > ry1 and y < ry2]
-        if not xs or not ys:      # 区域非法时退回全图，保证不出空结果
-            xs, ys = positions(W), positions(H)
+    xs, ys = positions(W, tile=tile_sz, stride=stride_sz), positions(H, tile=tile_sz, stride=stride_sz)
+    valid_roi = None
+    if roi and len(roi) >= 4:
+        rx1, ry1, rx2, ry2 = float(roi[0]) * W, float(roi[1]) * H, float(roi[2]) * W, float(roi[3]) * H
+        if rx2 > rx1 and ry2 > ry1:
+            valid_roi = [float(roi[0]), float(roi[1]), float(roi[2]), float(roi[3])]
+            # 只保留与 ROI 相交的块：区域外的黑背景/金属台不再浪费算力
+            xs_f = [x for x in xs if x + tile_sz > rx1 and x < rx2]
+            ys_f = [y for y in ys if y + tile_sz > ry1 and y < ry2]
+            if xs_f and ys_f:
+                xs, ys = xs_f, ys_f
 
     total_tiles = len(xs) * len(ys)
     raw_slices = []
     for ty in ys:
         for tx in xs:
-            raw_slices.append((arr_bgr[ty:ty + TILE, tx:tx + TILE], (tx, ty)))
+            raw_slices.append((arr_bgr[ty:ty + tile_sz, tx:tx + tile_sz], (tx, ty)))
     if not blank_filter:
         active_tiles = [np.ascontiguousarray(s) for s, _ in raw_slices]
         active_coords = [c for _, c in raw_slices]
@@ -410,44 +491,62 @@ def detect_one(model, path, conf, out_dir=None, roi=None, device="cpu",
                 active_coords.append(coord)
         filter_ms = (time.perf_counter() - t0) * 1000.0
 
-    # 4) 分批推理 + 批量拉回检测框（避免逐框 GPU->CPU 同步）
+    # 4) 分批推理 + 可选翻转 TTA + 批量拉回检测框（避免逐框 GPU->CPU 同步）
     bs = max(1, int(batch_size))
     pred_kwargs = fast_predict_kwargs(device, fp16=fp16, weights=weights, model=model)
+    raw_conf = _raw_floor_conf(conf, class_conf, consensus_boost)
+    views = TP.parse_tta_views(tta)
     preds = []
     cuda_sync(device)
     t0 = time.perf_counter()
-    for start in range(0, len(active_tiles), bs):
-        batch_imgs = active_tiles[start:start + bs]
-        batch_coords = active_coords[start:start + bs]
-        res = model.predict(batch_imgs, conf=conf, device=device, verbose=False,
-                            imgsz=TILE, batch=len(batch_imgs), **pred_kwargs)
-        for r, (tx, ty) in zip(res, batch_coords):
-            boxes_obj = r.boxes
-            if boxes_obj is None or len(boxes_obj) == 0:
-                continue
-            xyxy = boxes_obj.xyxy.detach().cpu().numpy()
-            confs = boxes_obj.conf.detach().cpu().numpy()
-            clss = boxes_obj.cls.detach().cpu().numpy()
-            for j in range(len(xyxy)):
-                x1, y1, x2, y2 = xyxy[j]
-                preds.append([float(x1) + tx, float(y1) + ty,
-                              float(x2) + tx, float(y2) + ty,
-                              float(confs[j]), int(clss[j])])
+    for view in views:
+        view_tiles = active_tiles if view == "orig" else [TP.flip_tile(im, view) for im in active_tiles]
+        for start in range(0, len(view_tiles), bs):
+            batch_imgs = view_tiles[start:start + bs]
+            batch_coords = active_coords[start:start + bs]
+            res = model.predict(batch_imgs, conf=raw_conf, device=device, verbose=False,
+                                imgsz=tile_sz, batch=len(batch_imgs), **pred_kwargs)
+            for r, im_arr, (tx, ty) in zip(res, batch_imgs, batch_coords):
+                boxes_obj = r.boxes
+                if boxes_obj is None or len(boxes_obj) == 0:
+                    continue
+                th, tw = im_arr.shape[:2]
+                xyxy = boxes_obj.xyxy.detach().cpu().numpy()
+                confs = boxes_obj.conf.detach().cpu().numpy()
+                clss = boxes_obj.cls.detach().cpu().numpy()
+                for j in range(len(xyxy)):
+                    x1, y1, x2, y2 = TP.unflip_box_in_tile(
+                        xyxy[j][0], xyxy[j][1], xyxy[j][2], xyxy[j][3], tw, th, view
+                    )
+                    preds.append((
+                        x1 + tx, y1 + ty, x2 + tx, y2 + ty,
+                        float(confs[j]), int(clss[j]),
+                        tx, ty, tw, th, view,
+                    ))
     cuda_sync(device)
     infer_ms = (time.perf_counter() - t0) * 1000.0
 
-    # 5) 全局 NMS 合并
+    # 5) 跨切片边界感知合并 / 去重 / 框级 ROI 过滤（predict 之后取 names，确保 .engine 首次调用也能拿到类名）
+    names = model_names(model)
     t0 = time.perf_counter()
-    merged = []
-    if preds:
-        t = torch.tensor([p[:4] for p in preds], dtype=torch.float32)
-        s = torch.tensor([p[4] for p in preds], dtype=torch.float32)
-        for i in nms(t, s, NMS_IOU).tolist():
-            merged.append(preds[i])
+    merged = TP.merge_tile_detections(
+        preds, W, H,
+        iou_thr=iou_thr,
+        ios_thr=ios_thr,
+        edge_penalty=edge_penalty,
+        stitch_edge=stitch_edge,
+        merge_mode=merge_mode,
+        conf=conf,
+        class_conf=class_conf,
+        names=names,
+        consensus_boost=consensus_boost,
+        roi=valid_roi,
+        roi_strict=roi_strict,
+        roi_mode=roi_mode,
+    )
     nms_ms = (time.perf_counter() - t0) * 1000.0
 
-    # 6) 结构化结果组装（在 predict 之后取 names，确保 .engine 首次调用也能拿到元数据类名；并修复多框复用末尾 label 的 Bug）
-    names = model_names(model)
+    # 6) 结构化结果组装
     do_vis = bool(vis and out_dir)
     overview_path = os.path.join(out_dir, base + "_总览.png") if do_vis else None
     boxes = []
@@ -505,7 +604,11 @@ def detect_one(model, path, conf, out_dir=None, roi=None, device="cpu",
 def detect_files(files, conf, out_dir, model=None, roi=None, weights=None, device=None,
                  batch_size=DEFAULT_BATCH, fp16=True,
                  blank_filter=False, blank_std=DEFAULT_BLANK_STD, blank_edge=DEFAULT_BLANK_EDGE,
-                 vis=True, vis_async=True):
+                 vis=True, vis_async=True,
+                 tile=TILE, stride=None, iou_thr=NMS_IOU, ios_thr=TP.DEFAULT_IOS_THR,
+                 edge_penalty=TP.DEFAULT_EDGE_PENALTY, stitch_edge=True, merge_mode="nms",
+                 class_conf=None, tta=None, consensus_boost=False,
+                 roi_strict=True, roi_mode="center"):
     """对一批图片跑切块检测，返回结构化结果列表（供命令行和常驻进程共用）。"""
     resolved_weights = weights or pick_weights()
     if model is None:
@@ -517,6 +620,10 @@ def detect_files(files, conf, out_dir, model=None, roi=None, weights=None, devic
             batch_size=batch_size, fp16=fp16,
             blank_filter=blank_filter, blank_std=blank_std, blank_edge=blank_edge,
             vis=vis, vis_async=vis_async, weights=resolved_weights,
+            tile=tile, stride=stride, iou_thr=iou_thr, ios_thr=ios_thr,
+            edge_penalty=edge_penalty, stitch_edge=stitch_edge, merge_mode=merge_mode,
+            class_conf=class_conf, tta=tta, consensus_boost=consensus_boost,
+            roi_strict=roi_strict, roi_mode=roi_mode,
         )
         for f in files
     ]
@@ -526,6 +633,16 @@ def main():
     ap = argparse.ArgumentParser(description="YOLO 5120×5120 切块检测与分段测速工具")
     ap.add_argument("paths", nargs="+", help="图片文件或文件夹")
     ap.add_argument("--conf", type=float, default=0.25, help="置信度阈值（默认 0.25）")
+    ap.add_argument("--class-conf", default=None, help="可选：按类别置信度阈值，如 '0:0.40,1:0.25' 或 JSON")
+    ap.add_argument("--roi", default=None, help="可选：归一化检测区域 x1,y1,x2,y2（0~1）")
+    ap.add_argument("--no-roi-strict", action="store_true", help="关闭框级 ROI 过滤（仅做切片级过滤）")
+    ap.add_argument("--tile", type=int, default=TILE, help="滑窗切块边长（默认 640）")
+    ap.add_argument("--stride", type=int, default=None, help="滑窗步长（默认 512）")
+    ap.add_argument("--iou", type=float, default=NMS_IOU, help="跨切片 NMS IoU 阈值（默认 0.50）")
+    ap.add_argument("--ios", type=float, default=TP.DEFAULT_IOS_THR, help="包含嵌套去重 IoS 阈值（默认 0.75，<=0 关闭）")
+    ap.add_argument("--merge-mode", choices=("nms", "wbf"), default="nms", help="跨切片合并模式：nms（默认）或 wbf")
+    ap.add_argument("--tta", choices=("none", "h", "v", "hv"), default="none", help="可选翻转 TTA：none/h/v/hv（默认关）")
+    ap.add_argument("--consensus", action="store_true", help="开启跨切片/多视角共识提权召回（拯救弱缺陷）")
     ap.add_argument("--out", default=None, help="结果输出目录（开启可视化时有效）")
     ap.add_argument("--open", action="store_true", help="完成后打开结果文件夹")
     ap.add_argument("--json", default=None, help="把结构化结果写到该 JSON 文件（供上位机读取）")
@@ -552,6 +669,9 @@ def main():
     fp16 = not args.no_fp16
     batch_size = max(1, int(args.batch))
     repeat = max(1, int(args.repeat))
+    roi = _parse_roi_arg(args.roi) if args.roi else None
+    ios_thr = None if args.ios <= 0 else float(args.ios)
+    roi_strict = not args.no_roi_strict
 
     out_dir = args.out or os.path.join(HERE, "检测结果", time.strftime("%Y%m%d_%H%M%S"))
     if vis or args.open:
@@ -566,11 +686,18 @@ def main():
 
     print(f"模型: {weights}")
     print(f"设备: {dev_label}  精度: {prec_label}  batch: {batch_size}  "
-          f"空白预筛: {'开' if args.blank_filter else '关'}  可视化: {vis_label}")
+          f"合并: {args.merge_mode}  TTA: {args.tta}  空白预筛: {'开' if args.blank_filter else '关'}  可视化: {vis_label}")
     print(f"图片数: {len(files)}  置信度阈值: {args.conf}")
     if vis:
         print(f"结果目录: {out_dir}")
     print("")
+
+    extra_kw = dict(
+        roi=roi, tile=args.tile, stride=args.stride, iou_thr=args.iou, ios_thr=ios_thr,
+        merge_mode=args.merge_mode, class_conf=args.class_conf,
+        tta=None if args.tta == "none" else args.tta,
+        consensus_boost=args.consensus, roi_strict=roi_strict,
+    )
 
     if args.warmup > 0:
         for _ in range(args.warmup):
@@ -578,7 +705,7 @@ def main():
                 model, files[0], args.conf, out_dir=None, device=dev,
                 batch_size=batch_size, fp16=fp16,
                 blank_filter=args.blank_filter, blank_std=args.blank_std, blank_edge=args.blank_edge,
-                vis=False, vis_async=False, weights=weights,
+                vis=False, vis_async=False, weights=weights, **extra_kw,
             )
         print(f"[预热] 完成 {args.warmup} 轮预热（batch={batch_size}）")
 
@@ -592,7 +719,7 @@ def main():
             model=model, weights=weights, device=dev,
             batch_size=batch_size, fp16=fp16,
             blank_filter=args.blank_filter, blank_std=args.blank_std, blank_edge=args.blank_edge,
-            vis=run_vis, vis_async=vis_async,
+            vis=run_vis, vis_async=vis_async, **extra_kw,
         )
         for r in results:
             all_timings.append(r["timings"])

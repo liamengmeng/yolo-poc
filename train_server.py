@@ -294,13 +294,30 @@ def _get_bool(req, key, default=False):
     return str(v).strip().lower() in ("1", "true", "yes", "y", "on")
 
 
+# 暗场小缺陷（中位 24×27px，75.3% <32px）专用增强默认值：
+# - erasing=0.0：Ultralytics 默认 0.4 的随机擦除容易抹掉 20px 小缺陷却保留标签，教模型漏检；
+# - flipud=0.5：立式光纤上下翻转提供免费 2× 几何多样性；
+# - hsv_h/s/v & scale 收敛：暗场图色相/饱和度无意义，过度缩小会让极小缺陷消失。
+_DARKFIELD_AUG_DEFAULTS = {
+    "erasing": 0.0,
+    "flipud": 0.5,
+    "hsv_h": 0.0,
+    "hsv_s": 0.1,
+    "hsv_v": 0.25,
+    "scale": 0.3,
+}
+
+
 def resolve_hparams(req):
     """从请求中抽取所有超参，None 表示用 ultralytics 默认值。"""
     optimizer = req.get("optimizer")
     if optimizer is None or str(optimizer).strip().lower() in ("auto", ""):
         optimizer = None   # 交给 ultralytics 自动选
 
-    return {
+    preset = str(req.get("augment_preset") or "darkfield").strip().lower()
+    use_darkfield = preset not in ("ultralytics", "raw", "none", "off")
+
+    hp = {
         "lr0": _get_float(req, "lr0"),
         "lrf": _get_float(req, "lrf"),
         "weight_decay": _get_float(req, "weight_decay"),
@@ -310,6 +327,13 @@ def resolve_hparams(req):
         "rect": _get_bool(req, "rect"),
         "optimizer": optimizer,
     }
+    for k, default_val in _DARKFIELD_AUG_DEFAULTS.items():
+        v = _get_float(req, k)
+        if v is not None:
+            hp[k] = v
+        elif use_darkfield:
+            hp[k] = default_val
+    return hp
 
 
 # ======================================================================
@@ -443,10 +467,17 @@ def do_train(req, hw):
         q["stage"] = "tile_progress"
         emit(q)
 
+    neg_keep = _get_float(req, "neg_keep", 0.06)
+    normal_neg_keep = _get_float(req, "normal_neg_keep", 0.25)
+    hard_neg_boost = _get_bool(req, "hard_neg_boost", True)
+
     stats = T.tile_dataset(req["images"], req["labels"], tiled, names,
+                           neg_keep=neg_keep, normal_neg_keep=normal_neg_keep,
+                           hard_neg_boost=hard_neg_boost,
                            val_images=val_imgs, on_progress=tile_progress)
     emit({"stage": "tile", "tiles": stats["tiles"], "pos": stats["pos"],
-          "neg": stats["neg"], "boxes": stats["boxes"]})
+          "neg": stats["neg"], "hard_neg": stats.get("hard_neg", 0),
+          "blank_neg": stats.get("blank_neg", 0), "boxes": stats["boxes"]})
 
     state = {"last": None, "best_map": None, "best_epoch": None, "last_epoch": 0,
              "last_epochs_run": 0}

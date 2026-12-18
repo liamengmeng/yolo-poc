@@ -538,7 +538,7 @@ namespace yolotest
             this.cardEpochs.Controls.Add(this.lvEpochs);
             this.cardEpochs.Location = new System.Drawing.Point(24, 428);
             this.cardEpochs.Name = "cardEpochs";
-            this.cardEpochs.Size = new System.Drawing.Size(510, 304);
+            this.cardEpochs.Size = new System.Drawing.Size(510, 284);
             this.cardEpochs.TabIndex = 3;
             //
             this.lblListTitle.AutoSize = true;
@@ -630,12 +630,12 @@ namespace yolotest
             this.txtLog.TabIndex = 0;
             this.txtLog.WordWrap = false;
             //
-            // 底部操作条（全员统一 36px 高度与 8px 间距同基线对齐）
+            // 底部操作条（状态/自动部署独立成行 + 按钮行统一 36px 高度与 8px 间距，1120×780 与 1260×840 零重叠）
             //
             this.btnOpenWork.Anchor = ((System.Windows.Forms.AnchorStyles)((System.Windows.Forms.AnchorStyles.Bottom | System.Windows.Forms.AnchorStyles.Left)));
             this.btnOpenWork.Enabled = false;
             this.btnOpenWork.Kind = yolotest.UiButtonKind.Secondary;
-            this.btnOpenWork.Location = new System.Drawing.Point(330, 744);
+            this.btnOpenWork.Location = new System.Drawing.Point(330, 748);
             this.btnOpenWork.Name = "btnOpenWork";
             this.btnOpenWork.Size = new System.Drawing.Size(118, 36);
             this.btnOpenWork.TabIndex = 18;
@@ -645,7 +645,7 @@ namespace yolotest
             this.btnExport.Anchor = ((System.Windows.Forms.AnchorStyles)((System.Windows.Forms.AnchorStyles.Bottom | System.Windows.Forms.AnchorStyles.Left)));
             this.btnExport.Enabled = false;
             this.btnExport.Kind = yolotest.UiButtonKind.Secondary;
-            this.btnExport.Location = new System.Drawing.Point(162, 744);
+            this.btnExport.Location = new System.Drawing.Point(162, 748);
             this.btnExport.Name = "btnExport";
             this.btnExport.Size = new System.Drawing.Size(160, 36);
             this.btnExport.TabIndex = 17;
@@ -655,7 +655,7 @@ namespace yolotest
             this.btnDeploy.Anchor = ((System.Windows.Forms.AnchorStyles)((System.Windows.Forms.AnchorStyles.Bottom | System.Windows.Forms.AnchorStyles.Left)));
             this.btnDeploy.Enabled = false;
             this.btnDeploy.Kind = yolotest.UiButtonKind.Secondary;
-            this.btnDeploy.Location = new System.Drawing.Point(24, 744);
+            this.btnDeploy.Location = new System.Drawing.Point(24, 748);
             this.btnDeploy.Name = "btnDeploy";
             this.btnDeploy.Size = new System.Drawing.Size(130, 36);
             this.btnDeploy.TabIndex = 16;
@@ -667,15 +667,15 @@ namespace yolotest
             this.lblResult.AutoEllipsis = true;
             this.lblResult.BackColor = System.Drawing.Color.Transparent;
             this.lblResult.ForeColor = yolotest.Ui.Muted;
-            this.lblResult.Location = new System.Drawing.Point(460, 752);
+            this.lblResult.Location = new System.Drawing.Point(232, 721);
             this.lblResult.Name = "lblResult";
-            this.lblResult.Size = new System.Drawing.Size(376, 20);
-            this.lblResult.Text = "训练完成后自动保存最佳权重 best.pt，点左侧「部署到检测页」即可检测新图";
+            this.lblResult.Size = new System.Drawing.Size(864, 20);
+            this.lblResult.Text = "训练完成后自动保存最佳权重 best.pt，勾选左侧即可自动部署（带旧权重备份与防退化保护）";
             //
             this.btnStart.Anchor = ((System.Windows.Forms.AnchorStyles)((System.Windows.Forms.AnchorStyles.Bottom | System.Windows.Forms.AnchorStyles.Right)));
             this.btnStart.Font = yolotest.Ui.Font(9F, System.Drawing.FontStyle.Bold);
             this.btnStart.Kind = yolotest.UiButtonKind.Primary;
-            this.btnStart.Location = new System.Drawing.Point(958, 744);
+            this.btnStart.Location = new System.Drawing.Point(958, 748);
             this.btnStart.Name = "btnStart";
             this.btnStart.Size = new System.Drawing.Size(138, 36);
             this.btnStart.TabIndex = 19;
@@ -685,7 +685,7 @@ namespace yolotest
             this.btnCancel.Anchor = ((System.Windows.Forms.AnchorStyles)((System.Windows.Forms.AnchorStyles.Bottom | System.Windows.Forms.AnchorStyles.Right)));
             this.btnCancel.Enabled = false;
             this.btnCancel.Kind = yolotest.UiButtonKind.Danger;
-            this.btnCancel.Location = new System.Drawing.Point(846, 744);
+            this.btnCancel.Location = new System.Drawing.Point(846, 748);
             this.btnCancel.Name = "btnCancel";
             this.btnCancel.Size = new System.Drawing.Size(104, 36);
             this.btnCancel.TabIndex = 21;

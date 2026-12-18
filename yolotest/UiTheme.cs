@@ -65,7 +65,7 @@ namespace yolotest
             return new Font("Consolas", size, style, GraphicsUnit.Point);
         }
 
-        /// <summary>统一设置原生输入控件（ComboBox / NumericUpDown / TextBox）的深色主题配色。</summary>
+        /// <summary>统一设置原生输入控件（ComboBox / NumericUpDown / TextBox）的浅色主题配色。</summary>
         public static void StyleInput(Control control)
         {
             if (control == null) return;
@@ -102,7 +102,7 @@ namespace yolotest
         }
     }
 
-    /// <summary>深色几何面板：4px 轻圆角 + 1px 发丝边框 + Fluent 1px 顶部微光 + 左上角 2px NVIDIA 绿锚点线。</summary>
+    /// <summary>浅色几何面板：4px 轻圆角 + 1px 发丝边框 + Fluent 1px 顶部高光 + 左上角 2px NVIDIA 绿锚点线。</summary>
     internal class UiCard : Panel
     {
         public UiCard()
@@ -132,7 +132,7 @@ namespace yolotest
                 g.DrawPath(borderPen, path);
             }
 
-            // Fluent 顶部 1px 极淡微光，增强深色面板的层次感
+            // Fluent 顶部 1px 极淡高光，增强浅色卡片面板的层次感
             g.SmoothingMode = SmoothingMode.None;
             int inset = Ui.RadiusCard;
             if (Width - inset * 2 > 2)
@@ -226,7 +226,7 @@ namespace yolotest
         }
     }
 
-    /// <summary>凹陷深色输入框：3px 轻圆角 + 发丝边框，聚焦时底部呈现 Fluent 风格 2px NVIDIA 绿提示条。</summary>
+    /// <summary>简约几何输入框：3px 轻圆角 + 发丝边框，聚焦时底部呈现 Fluent 风格 2px NVIDIA 绿提示条。</summary>
     internal class UiTextBox : UserControl
     {
         private readonly TextBox _tb;
@@ -240,7 +240,7 @@ namespace yolotest
             set
             {
                 _tb.ReadOnly = value;
-                // WinForms 在 ReadOnly=true 后会重置为系统浅灰底，必须在之后重新写回深色底
+                // WinForms 在 ReadOnly=true 后会重置为系统浅灰底，必须在之后重新写回主题输入框底色
                 _tb.BackColor = Ui.InputBg;
                 _tb.ForeColor = value ? Ui.TextSecondary : Ui.Text;
                 Invalidate();
@@ -300,7 +300,7 @@ namespace yolotest
         }
     }
 
-    /// <summary>几何进度条：深色凹槽 + 3px 圆角 + NVIDIA 绿进度填充。</summary>
+    /// <summary>几何进度条：浅灰凹槽 + 3px 圆角 + NVIDIA 绿进度填充。</summary>
     internal class UiProgressBar : Control
     {
         private int _min = 0, _max = 100, _val = 0;
@@ -350,7 +350,7 @@ namespace yolotest
         }
     }
 
-    /// <summary>深色指标表格：缓存表头字体防止 GDI 泄漏，选中态采用暗绿底 + 左侧 3px NVIDIA 绿指示条。</summary>
+    /// <summary>浅色指标表格：缓存表头字体防止 GDI 泄漏，选中态采用柔绿底 + 左侧 3px NVIDIA 绿指示条。</summary>
     internal class UiListView : ListView
     {
         private readonly Font _headerFont = Ui.Font(8f, FontStyle.Bold);

@@ -58,12 +58,54 @@ def _as_float(val, default):
 
 
 def _weights_stamp(path):
-    """权重文件指纹 (修改时间, 大小)：同路径 best.pt 被重新部署后，常驻进程据此自动重载新模型。"""
+    """权重指纹：单文件取 (mtime_ns, size)；OpenVINO 等目录汇总内部主要权重文件，
+    避免目录重写后 inode 不变导致未触发热重载。"""
+    if not path:
+        return None
     try:
+        if os.path.isdir(path):
+            items = []
+            for fn in sorted(os.listdir(path)):
+                fp = os.path.join(path, fn)
+                if os.path.isfile(fp):
+                    st = os.stat(fp)
+                    items.append((fn, st.st_mtime_ns, st.st_size))
+            return tuple(items) if items else None
         st = os.stat(path)
+        if st.st_size <= 0:
+            return None
         return (st.st_mtime_ns, st.st_size)
     except OSError:
         return None
+
+
+def _load_and_warmup_stable(weights, req_device, batch_size, fp16, retries=3):
+    """带竞态防抖的模型加载与预热：若训练端正在替换权重文件，等待短退避后重试，
+    且校验加载前后文件指纹一致，避免读到半截权重。"""
+    last_err = None
+    for attempt in range(max(1, int(retries))):
+        st_before = _weights_stamp(weights)
+        if st_before is None:
+            last_err = FileNotFoundError(f"权重文件暂不可用或为空: {weights}")
+            if attempt + 1 < retries:
+                time.sleep(0.2)
+                continue
+            raise last_err
+        try:
+            new_model = D.load_model(weights)
+            new_device = D.pick_device(new_model, req_device, weights=weights)
+            D.warmup_model(new_model, new_device, batch_size=batch_size, fp16=fp16,
+                           rounds=1, weights=weights)
+            st_after = _weights_stamp(weights)
+            if st_after is not None and st_after == st_before:
+                return new_model, new_device, st_after
+            # 加载过程中文件刚好被再次替换，重试一次读最新稳定版本
+            last_err = RuntimeError("模型权重在加载过程中发生变更")
+        except Exception as ex:
+            last_err = ex
+        if attempt + 1 < retries:
+            time.sleep(0.25)
+    raise last_err
 
 
 def main():
@@ -71,13 +113,11 @@ def main():
     default_blank_filter = _as_bool(os.environ.get("YOLO_BLANK_FILTER"), False)
     default_vis = _as_bool(os.environ.get("YOLO_SERVER_VIS"), False)
 
+    using_default_model = True
     cur_weights = D.pick_weights()
-    cur_stamp = _weights_stamp(cur_weights)
-    model = D.load_model(cur_weights)
-    cur_device = D.pick_device(model, weights=cur_weights)
-    # 按实际推理 batch 预热：消掉首次加载/cuDNN workspace/TensorRT 分配与 stdout 杂散日志
-    D.warmup_model(model, cur_device, batch_size=default_batch, fp16=True,
-                   rounds=1, weights=cur_weights)
+    model, cur_device, cur_stamp = _load_and_warmup_stable(
+        cur_weights, None, batch_size=default_batch, fp16=True, retries=2
+    )
 
     sys.stdout.write(json.dumps({
         "ready": True,
@@ -112,19 +152,39 @@ def main():
                     os.makedirs(out_dir, exist_ok=True)
 
                 # 请求里带了 model 字段时按它切换模型：非空 = 指定路径，空/null = 回默认模型；
-                # 没带该字段则沿用当前模型。先加载并同 batch 预热成功再替换，失败不影响旧模型。
-                weights = (req.get("model") or D.pick_weights()) if "model" in req else cur_weights
+                # 没带该字段且当前使用默认模型时，重新解析 pick_weights()，保证新部署 best.pt 立即接管。
+                if "model" in req:
+                    req_model = req.get("model")
+                    if req_model:
+                        using_default_model = False
+                        weights = req_model
+                    else:
+                        using_default_model = True
+                        weights = D.pick_weights()
+                else:
+                    weights = D.pick_weights() if using_default_model else cur_weights
+
                 new_stamp = _weights_stamp(weights)
                 # 路径变了，或同一路径的 best.pt 被重新部署（修改时间/大小变了）→ 重载模型，
-                # 这样在训练页点「部署」后，检测页下一次识别直接生效，无需重启工作台
-                if weights != cur_weights or new_stamp != cur_stamp:
-                    new_model = D.load_model(weights)
-                    new_device = D.pick_device(new_model, req_device, weights=weights)
-                    D.warmup_model(new_model, new_device, batch_size=batch_size, fp16=fp16,
-                                   rounds=1, weights=weights)
-                    model, cur_weights, cur_device, cur_stamp = new_model, weights, new_device, new_stamp
+                # 先防抖加载并同 batch 预热成功再替换，失败不影响旧模型。
+                if weights != cur_weights or (new_stamp is not None and new_stamp != cur_stamp):
+                    new_model, new_device, stable_stamp = _load_and_warmup_stable(
+                        weights, req_device, batch_size=batch_size, fp16=fp16, retries=3
+                    )
+                    model, cur_weights, cur_device, cur_stamp = new_model, weights, new_device, stable_stamp
 
                 run_device = D.pick_device(model, req_device, weights=cur_weights) if req_device is not None else cur_device
+
+                iou_thr = _as_float(req.get("iou"), D.NMS_IOU)
+                raw_ios = req.get("ios")
+                ios_thr = None if (raw_ios is not None and _as_float(raw_ios, -1.0) <= 0) else _as_float(raw_ios, D.TP.DEFAULT_IOS_THR)
+                merge_mode = (req.get("merge_mode") or "nms").strip().lower()
+                tta = req.get("tta")
+                consensus_boost = _as_bool(req.get("consensus_boost"), False)
+                roi_strict = _as_bool(req.get("roi_strict"), True)
+                class_conf = req.get("class_conf")
+                tile_sz = _as_int(req.get("tile"), D.TILE)
+                stride_sz = _as_int(req.get("stride"), None) if req.get("stride") is not None else None
 
                 t0 = time.perf_counter()
                 results = D.detect_files(
@@ -134,6 +194,9 @@ def main():
                     batch_size=batch_size, fp16=fp16,
                     blank_filter=blank_filter, blank_std=blank_std, blank_edge=blank_edge,
                     vis=vis, vis_async=vis_async,
+                    tile=tile_sz, stride=stride_sz, iou_thr=iou_thr, ios_thr=ios_thr,
+                    merge_mode=merge_mode, class_conf=class_conf,
+                    tta=tta, consensus_boost=consensus_boost, roi_strict=roi_strict,
                 )
                 elapsed = time.perf_counter() - t0
 

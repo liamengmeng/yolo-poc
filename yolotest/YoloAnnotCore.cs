@@ -437,7 +437,7 @@ namespace yolotest
             catch { }
         }
 
-        /// <summary>按几何位置把旁路里的置信度回填到从 .txt 读出的框（同类且 IoU ≥ 0.6）</summary>
+        /// <summary>按几何位置把旁路里的置信度回填到从 .txt 读出的框（同类且 IoU ≥ 0.6，按全局最优 IoU 优先一对一匹配）</summary>
         public static void Attach(string labelTxtPath, IList<DetBox> boxes, int imgW, int imgH)
         {
             if (boxes == null || boxes.Count == 0 || imgW <= 0 || imgH <= 0) return;
@@ -447,18 +447,15 @@ namespace yolotest
             {
                 List<Entry> list = new JavaScriptSerializer().Deserialize<List<Entry>>(File.ReadAllText(p, Encoding.UTF8));
                 if (list == null || list.Count == 0) return;
-                bool[] used = new bool[list.Count];
+                List<Tuple<double, int, int>> pairs = new List<Tuple<double, int, int>>();
                 for (int i = 0; i < boxes.Count; i++)
                 {
                     DetBox b = boxes[i];
                     if (b == null || b.conf > 0.0) continue;
                     double x1 = Math.Min(b.x1, b.x2) / imgW, x2 = Math.Max(b.x1, b.x2) / imgW;
                     double y1 = Math.Min(b.y1, b.y2) / imgH, y2 = Math.Max(b.y1, b.y2) / imgH;
-                    int best = -1;
-                    double bestIou = 0.6;
                     for (int k = 0; k < list.Count; k++)
                     {
-                        if (used[k]) continue;
                         Entry e = list[k];
                         if (e == null || e.c != Math.Max(0, b.cls)) continue;
                         double ex1 = e.x - e.w / 2.0, ex2 = e.x + e.w / 2.0;
@@ -468,13 +465,21 @@ namespace yolotest
                         double inter = ix * iy;
                         double ua = (x2 - x1) * (y2 - y1) + e.w * e.h - inter;
                         double iou = ua > 0 ? inter / ua : 0;
-                        if (iou > bestIou) { bestIou = iou; best = k; }
+                        if (iou >= 0.6)
+                            pairs.Add(Tuple.Create(iou, i, k));
                     }
-                    if (best >= 0)
-                    {
-                        b.conf = list[best].s;
-                        used[best] = true;
-                    }
+                }
+                pairs.Sort((a, b) => b.Item1.CompareTo(a.Item1));
+                bool[] usedBox = new bool[boxes.Count];
+                bool[] usedEntry = new bool[list.Count];
+                for (int idx = 0; idx < pairs.Count; idx++)
+                {
+                    int bi = pairs[idx].Item2;
+                    int ei = pairs[idx].Item3;
+                    if (usedBox[bi] || usedEntry[ei]) continue;
+                    boxes[bi].conf = list[ei].s;
+                    usedBox[bi] = true;
+                    usedEntry[ei] = true;
                 }
             }
             catch { }

@@ -22,28 +22,26 @@ import sys
 import time
 
 import numpy as np
-import torch
 from PIL import Image, ImageDraw
-from torchvision.ops import nms
-from ultralytics import YOLO
-
-from detect import fast_predict_kwargs
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+import tile_postprocess as TP
+
 WS = os.path.dirname(HERE)
 
 TILE = 640
 STRIDE = 512
 NMS_IOU = 0.5
+DEFAULT_BATCH = 16
+DEFAULT_MAX_BOXES_WARN = 15
 NAMES = ["defect0", "defect1"]
 IMG_EXTS = (".png", ".jpg", ".jpeg", ".bmp")
 
 
 def positions(size, tile=TILE, stride=STRIDE):
-    pos = list(range(0, size - tile + 1, stride))
-    if pos[-1] != size - tile:
-        pos.append(size - tile)
-    return pos
+    return TP.positions(size, tile=tile, stride=stride)
 
 
 def list_images(d):
@@ -57,30 +55,91 @@ def labeled_bases(d):
             and f.lower() != "classes.txt"}
 
 
-def predict_boxes(model, arr, conf, device, tile, stride, nms_iou):
-    """滑窗推理 + NMS，返回原图坐标框 [(x1,y1,x2,y2,score,cls), ...]"""
-    H, W = arr.shape[:2]
+def predict_boxes(model, arr_bgr, conf, device, tile, stride, nms_iou,
+                  batch_size=DEFAULT_BATCH, roi=None, roi_strict=True,
+                  ios_thr=TP.DEFAULT_IOS_THR, merge_mode="nms",
+                  tta=None, consensus_boost=False, weights=None):
+    """分批滑窗推理 + 跨切片边界感知合并，返回原图坐标框 [[x1,y1,x2,y2,score,cls], ...]。
+
+    注意：arr_bgr 为 OpenCV/Ultralytics 标准 BGR 通道顺序（修复旧版直传 PIL RGB 的通道错乱）。
+    """
+    import detect as D
+
+    H, W = arr_bgr.shape[:2]
+    xs = positions(W, tile, stride)
+    ys = positions(H, tile, stride)
+    if roi and len(roi) >= 4:
+        rx1, ry1, rx2, ry2 = roi[0] * W, roi[1] * H, roi[2] * W, roi[3] * H
+        if rx2 > rx1 and ry2 > ry1:
+            xs_f = [x for x in xs if x + tile > rx1 and x < rx2]
+            ys_f = [y for y in ys if y + tile > ry1 and y < ry2]
+            if xs_f and ys_f:
+                xs, ys = xs_f, ys_f
+
     tiles, coords = [], []
-    for ty in positions(H, tile, stride):
-        for tx in positions(W, tile, stride):
-            tiles.append(arr[ty:ty + tile, tx:tx + tile])
+    for ty in ys:
+        for tx in xs:
+            tiles.append(np.ascontiguousarray(arr_bgr[ty:ty + tile, tx:tx + tile]))
             coords.append((tx, ty))
 
-    preds = []
-    res = model.predict(tiles, conf=conf, device=device, verbose=False, imgsz=tile,
-                        **fast_predict_kwargs(device))
-    for r, (tx, ty) in zip(res, coords):
-        for b in r.boxes:
-            x1, y1, x2, y2 = b.xyxy[0].tolist()
-            preds.append([x1 + tx, y1 + ty, x2 + tx, y2 + ty, float(b.conf), int(b.cls)])
+    bs = max(1, int(batch_size))
+    pred_kw = D.fast_predict_kwargs(device, weights=weights, model=model)
+    raw_conf = D._raw_floor_conf(conf, None, consensus_boost)
+    views = TP.parse_tta_views(tta)
 
-    merged = []
-    if preds:
-        t = torch.tensor([p[:4] for p in preds])
-        s = torch.tensor([p[4] for p in preds])
-        for i in nms(t, s, nms_iou).tolist():
-            merged.append(preds[i])
-    return merged
+    preds = []
+    for view in views:
+        view_tiles = tiles if view == "orig" else [TP.flip_tile(im, view) for im in tiles]
+        for start in range(0, len(view_tiles), bs):
+            batch_imgs = view_tiles[start:start + bs]
+            batch_coords = coords[start:start + bs]
+            res = model.predict(batch_imgs, conf=raw_conf, device=device, verbose=False,
+                                imgsz=tile, batch=len(batch_imgs), **pred_kw)
+            for r, im_arr, (tx, ty) in zip(res, batch_imgs, batch_coords):
+                boxes_obj = r.boxes
+                if boxes_obj is None or len(boxes_obj) == 0:
+                    continue
+                th, tw = im_arr.shape[:2]
+                xyxy = boxes_obj.xyxy.detach().cpu().numpy()
+                confs = boxes_obj.conf.detach().cpu().numpy()
+                clss = boxes_obj.cls.detach().cpu().numpy()
+                for j in range(len(xyxy)):
+                    x1, y1, x2, y2 = TP.unflip_box_in_tile(
+                        xyxy[j][0], xyxy[j][1], xyxy[j][2], xyxy[j][3], tw, th, view
+                    )
+                    preds.append((
+                        x1 + tx, y1 + ty, x2 + tx, y2 + ty,
+                        float(confs[j]), int(clss[j]),
+                        tx, ty, tw, th, view,
+                    ))
+
+    return TP.merge_tile_detections(
+        preds, W, H,
+        iou_thr=nms_iou,
+        ios_thr=ios_thr,
+        merge_mode=merge_mode,
+        conf=conf,
+        consensus_boost=consensus_boost,
+        roi=roi,
+        roi_strict=roi_strict,
+    )
+
+
+def classify_review_priority(boxes, max_boxes_warn=DEFAULT_MAX_BOXES_WARN, uncertain_hi=0.55):
+    """为主动学习核对清单打标签：标记最值得人工优先核对的难例/疑似误报图。"""
+    n = len(boxes)
+    if n == 0:
+        return "空标签-复核是否漏检"
+    scores = [float(b[4]) for b in boxes]
+    lo, hi = min(scores), max(scores)
+    flags = []
+    if max_boxes_warn > 0 and n >= max_boxes_warn:
+        flags.append(f"框数偏多({n})疑似误报")
+    if hi < uncertain_hi:
+        flags.append("全为低置信难例")
+    elif lo < uncertain_hi:
+        flags.append("含低置信边界框")
+    return "；".join(flags) if flags else "高置信"
 
 
 def to_yolo_lines(boxes, W, H):
@@ -201,12 +260,20 @@ def merge_for_training(labeled_dir, out_dir, merge_dir):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--weights", default=os.path.join(HERE, "runs", "poc", "weights", "best.pt"))
+    ap.add_argument("--weights", default=None, help="模型权重路径（留空自动选 runs/poc/weights/best.pt 或 weights/best.pt）")
     ap.add_argument("--img-dir", default=os.path.join(WS, "样品20261207"))
     ap.add_argument("--labeled-dir", default=os.path.join(WS, "标注-样品"))
     ap.add_argument("--out-dir", default=os.path.join(WS, "标注-伪标签"))
-    ap.add_argument("--conf", type=float, default=0.25, help="置信度阈值，伪标签宜偏低以保召回")
+    ap.add_argument("--conf", type=float, default=0.35, help="置信度阈值（默认 0.35，兼顾召回并减少低置信误报污染训练集）")
     ap.add_argument("--iou", type=float, default=NMS_IOU)
+    ap.add_argument("--ios", type=float, default=TP.DEFAULT_IOS_THR, help="嵌套重复框去重 IoS 阈值（默认 0.75，<=0 关闭）")
+    ap.add_argument("--merge-mode", choices=("nms", "wbf"), default="nms")
+    ap.add_argument("--roi", default=None, help="可选：归一化检测区域 x1,y1,x2,y2（过滤光纤端面/底座误报）")
+    ap.add_argument("--tta", choices=("none", "h", "v", "hv"), default="none", help="可选翻转 TTA")
+    ap.add_argument("--consensus", action="store_true", help="开启跨切片共识提权召回")
+    ap.add_argument("--batch", type=int, default=DEFAULT_BATCH, help="分批推理 batch 大小（默认 16，防止整图 OOM）")
+    ap.add_argument("--max-boxes-warn", type=int, default=DEFAULT_MAX_BOXES_WARN,
+                    help="单图伪标签框数达到该值时在核对清单中标红告警（默认 15）")
     ap.add_argument("--tile", type=int, default=TILE)
     ap.add_argument("--stride", type=int, default=STRIDE)
     ap.add_argument("--device", default=None, help="cpu 或 0（首块 GPU），不填时自动选：有显卡用显卡")
@@ -220,8 +287,6 @@ def main():
                          "（试跑几张并核对完后，只想把这几张并入训练集时用）")
     args = ap.parse_args()
 
-    if args.device is None:
-        args.device = "0" if torch.cuda.is_available() else "cpu"
     if args.merge_to:
         merge_dir = args.merge_to
     elif os.path.basename(os.path.abspath(args.labeled_dir)) == "标注-训练":
@@ -254,9 +319,18 @@ def main():
         print("下一步：去「模型训练」页，标注目录选 %s，点「开始训练」" % merge_dir)
         return
 
-    if not os.path.isfile(args.weights):
-        print("[中止] 找不到模型权重: %s" % args.weights)
-        print("        伪标签必须依赖初版模型。请先从旧电脑拷来 runs/poc/weights/best.pt，")
+    import detect as D
+    import torch
+
+    if args.device is None:
+        args.device = "0" if torch.cuda.is_available() else "cpu"
+    weights = args.weights or D.pick_weights()
+    roi = D._parse_roi_arg(args.roi) if args.roi else None
+    ios_thr = None if args.ios <= 0 else float(args.ios)
+
+    if not os.path.exists(weights):
+        print("[中止] 找不到模型权重: %s" % weights)
+        print("        伪标签必须依赖初版模型。请先部署 runs/poc/weights/best.pt 或放入 weights/best.pt，")
         print("        或用 --weights 指定其它权重路径。")
         return
 
@@ -271,31 +345,40 @@ def main():
     if args.limit:
         todo = todo[:args.limit]
 
-    print("模型:   %s" % args.weights)
+    print("模型:   %s" % weights)
     if incremental:
         print("模式:   增量（标注目录=标注-训练，已有标注全部保留，只标还没标注的新图）")
     print("图片:   %d 张（已有标注 %d，还没标注 %d，本次处理 %d 张）" %
           (len(images), len(labeled), pending, len(todo)))
     print("输出:   %s" % args.out_dir)
-    print("参数:   conf=%.2f iou=%.2f tile=%d stride=%d device=%s\n" %
-          (args.conf, args.iou, args.tile, args.stride, args.device))
+    print("参数:   conf=%.2f iou=%.2f ios=%s batch=%d tile=%d stride=%d tta=%s device=%s\n" %
+          (args.conf, args.iou, str(ios_thr), args.batch, args.tile, args.stride, args.tta, args.device))
 
-    model = YOLO(args.weights)
+    model = D.load_model(weights)
     vis_dir = os.path.join(args.out_dir, "_核对图")
     crop_dir = os.path.join(vis_dir, "_裁块")
     if args.vis:
         os.makedirs(crop_dir, exist_ok=True)
 
     rows = []
+    warn_high = 0
     t0 = time.time()
     for i, f in enumerate(todo, 1):
         path = os.path.join(args.img_dir, f)
         base = os.path.splitext(f)[0]
         with Image.open(path) as im:
             W, H = im.size
-            arr = np.asarray(im.convert("RGB"))
-            boxes = predict_boxes(model, arr, args.conf, args.device,
-                                  args.tile, args.stride, args.iou)
+            rgb = np.asarray(im.convert("RGB"))
+            # 转 BGR 与 Ultralytics/OpenCV 训练与推理通道保持一致
+            arr_bgr = np.ascontiguousarray(rgb[:, :, ::-1])
+            boxes = predict_boxes(
+                model, arr_bgr, args.conf, args.device,
+                args.tile, args.stride, args.iou,
+                batch_size=args.batch, roi=roi, ios_thr=ios_thr,
+                merge_mode=args.merge_mode,
+                tta=None if args.tta == "none" else args.tta,
+                consensus_boost=args.consensus, weights=weights,
+            )
             lines = to_yolo_lines(boxes, W, H)
             if args.vis:
                 save_vis(im, boxes, os.path.join(vis_dir, base + "_核对.png"), W, H,
@@ -306,9 +389,15 @@ def main():
                 fp.write(line + "\n")
 
         top = max((b[4] for b in boxes), default=0.0)
-        rows.append((base, len(lines), round(top, 3), "空" if not lines else ""))
-        print("[%3d/%d] %s  检出 %2d 框  最高置信 %.2f%s" %
-              (i, len(todo), base, len(lines), top, "  (空标签)" if not lines else ""))
+        low = min((b[4] for b in boxes), default=0.0)
+        priority = classify_review_priority(boxes, max_boxes_warn=args.max_boxes_warn)
+        if args.max_boxes_warn > 0 and len(lines) >= args.max_boxes_warn:
+            warn_high += 1
+        rows.append((base, len(lines), round(top, 3), round(low, 3), priority))
+        warn_tag = "  [警告:框数偏多]" if (args.max_boxes_warn > 0 and len(lines) >= args.max_boxes_warn) else ""
+        print("[%3d/%d] %s  检出 %2d 框  置信 %.2f~%.2f%s%s" %
+              (i, len(todo), base, len(lines), low, top,
+               "  (空标签)" if not lines else "", warn_tag))
 
     if not todo:
         print("提示：没有需要自动标注的图（全部图片都已有标注或伪标签）。")
@@ -323,12 +412,12 @@ def main():
     if todo:   # 没有处理任何图时不要覆盖上一次的核对清单
         with open(manifest, "w", newline="", encoding="utf-8-sig") as fp:
             w = csv.writer(fp)
-            w.writerow(["图片", "伪标签框数", "最高置信度", "备注"])
+            w.writerow(["图片", "伪标签框数", "最高置信度", "最低置信度", "优先核对建议"])
             w.writerows(rows)
 
     empty = sum(1 for r in rows if r[1] == 0)
-    print("\n本次自动标注: %d 张，共 %d 框，其中没有任何缺陷的图 %d 张，用时 %.1fs" %
-          (len(rows), sum(r[1] for r in rows), empty, time.time() - t0))
+    print("\n本次自动标注: %d 张，共 %d 框，其中空标签 %d 张，异常多框告警 %d 张，用时 %.1fs" %
+          (len(rows), sum(r[1] for r in rows), empty, warn_high, time.time() - t0))
     print("核对清单: %s" % manifest)
 
     if args.limit and pending > len(todo):

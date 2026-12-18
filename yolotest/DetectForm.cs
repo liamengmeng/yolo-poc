@@ -405,8 +405,10 @@ namespace yolotest
             btnSetRoi.Left = x - btnSetRoi.Width; x = btnSetRoi.Left - Ui.SpaceSm;
             btnPickModel.Top = row3;
             btnPickModel.Left = x - btnPickModel.Width; x = btnPickModel.Left - Ui.SpaceSm;
-            // 模型下拉右侧固定留出「置信度 + 数字框」一块，剩余宽度给模型下拉
-            const int confBlockW = 136;
+            // 模型下拉右侧按实际控件宽度留出「置信度 + 数字框」一块（适配 100%~150% DPI）
+            int confBlockW = (lblConf != null && numConf != null)
+                ? Math.Max(136, lblConf.Width + numConf.Width + 20)
+                : 0;
             cboModel.Top = row3 + (btnPickModel.Height - cboModel.Height) / 2;
             cboModel.Left = fieldLeft;
             cboModel.Width = Math.Max(110, x - confBlockW - cboModel.Left);
@@ -2751,6 +2753,7 @@ namespace yolotest
                 btnPickLabelDir.Enabled = false;
                 btnPickModel.Enabled = false;
                 cboModel.Enabled = false;
+                if (numConf != null) numConf.Enabled = false;
                 btnSetRoi.Enabled = false;
                 btnClearRoi.Enabled = false;
                 btnDetect.Enabled = false;
@@ -2767,6 +2770,7 @@ namespace yolotest
             btnPickLabelDir.Enabled = true;
             btnPickModel.Enabled = true;
             cboModel.Enabled = true;
+            if (numConf != null) numConf.Enabled = true;
             btnSetRoi.Enabled = true;
             btnClearRoi.Enabled = _roiNorm != null;
             btnStop.Enabled = false;
@@ -2967,6 +2971,8 @@ namespace yolotest
                 outDir = Path.Combine(scriptDir, "检测结果", "app_" + DateTime.Now.ToString("yyyyMMdd_HHmmss"));
             }
             float[] roi = _roiNorm == null ? null : (float[])_roiNorm.Clone();
+            // 批次开始前快照置信度阈值，避免同批次中途改动导致前后图阈值不一致
+            double batchConf = _conf;
 
             int total = _items.Count;
             double lastSeconds = 0;
@@ -3046,7 +3052,7 @@ namespace yolotest
                 try
                 {
                     string imagePath = item.FilePath;
-                    string line = await Task.Run(() => RequestDetect(py, scriptDir, imagePath, _conf, outDir, roi, model));
+                    string line = await Task.Run(() => RequestDetect(py, scriptDir, imagePath, batchConf, outDir, roi, model));
                     DetResponse resp = new JavaScriptSerializer().Deserialize<DetResponse>(line);
                     if (resp == null) throw new Exception("检测服务返回空响应");
                     if (!resp.ok) throw new Exception(resp.error);
@@ -3065,7 +3071,7 @@ namespace yolotest
                         try
                         {
                             string imagePath = item.FilePath;
-                            result = await Task.Run(() => RunDetectOnce(py, script, imagePath, model, outDir, token));
+                            result = await Task.Run(() => RunDetectOnce(py, script, imagePath, model, batchConf, roi, outDir, token));
                         }
                         catch (OperationCanceledException)
                         {
@@ -3181,7 +3187,9 @@ namespace yolotest
                         {
                             item.Boxes = det.boxes ?? new List<DetBox>();
                             item.PendingNormBoxes = null;
-                            SaveConfForItem(item, det.width, det.height);
+                            // 若本次是「重检当前图」覆盖原本已保存的人工标注，磁盘 .txt 尚未改写，先不覆写其旧旁路置信度（待用户保存时同步写）
+                            if (!(singleMode && singleSnapshot != null && singleSnapshot.HasSavedLabel))
+                                SaveConfForItem(item, det.width, det.height);
                             item.DetectedByModel = true;
                             item.AnnotationsModified = false;
                             item.MarkedAsNormal = false;
@@ -3405,7 +3413,7 @@ namespace yolotest
         }
 
         private static Tuple<List<DetImage>, string> RunDetectOnce(
-            string py, string script, string image, string model, string outDir, CancellationToken token)
+            string py, string script, string image, string model, double conf, float[] roi, string outDir, CancellationToken token)
         {
             string scriptDir = Path.GetDirectoryName(script);
             if (string.IsNullOrEmpty(outDir))
@@ -3413,11 +3421,16 @@ namespace yolotest
             string json = Path.Combine(Path.GetTempPath(), "yolo_detect_" + Guid.NewGuid().ToString("N") + ".json");
 
             string weightsArg = string.IsNullOrEmpty(model) ? "" : string.Format(" --weights \"{0}\"", model);
+            string confArg = string.Format(CultureInfo.InvariantCulture, " --conf {0:0.###}", conf);
+            string roiArg = (roi != null && roi.Length >= 4)
+                ? string.Format(CultureInfo.InvariantCulture, " --roi {0:0.####},{1:0.####},{2:0.####},{3:0.####}",
+                    roi[0], roi[1], roi[2], roi[3])
+                : "";
             ProcessStartInfo psi = new ProcessStartInfo
             {
                 FileName = py,
-                Arguments = string.Format("-B \"{0}\" \"{1}\" --out \"{2}\" --json \"{3}\"{4}",
-                    script, image, outDir, json, weightsArg),
+                Arguments = string.Format("-B \"{0}\" \"{1}\" --out \"{2}\" --json \"{3}\"{4}{5}{6}",
+                    script, image, outDir, json, weightsArg, confArg, roiArg),
                 WorkingDirectory = scriptDir,
                 UseShellExecute = false,
                 CreateNoWindow = true,

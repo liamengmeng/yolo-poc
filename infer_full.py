@@ -18,7 +18,6 @@ import time
 import cv2
 import numpy as np
 import torch
-from torchvision.ops import nms
 from ultralytics import YOLO
 
 # 路径相对脚本自身位置解析：工作区目录改名/搬迁后不用改代码
@@ -26,6 +25,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 import detect as D
+import tile_postprocess as TP
 
 WS = os.path.dirname(HERE)
 WEIGHTS = D.WEIGHTS
@@ -150,6 +150,12 @@ def build_parser():
     ap.add_argument("--device", default=None, help="推理设备：0/GPU 或 cpu，默认自动选 GPU")
     ap.add_argument("--conf", type=float, default=CONF, help="置信度阈值（默认 0.25）")
     ap.add_argument("--iou", type=float, default=NMS_IOU, help="全局 NMS IoU 阈值（默认 0.5）")
+    ap.add_argument("--ios", type=float, default=TP.DEFAULT_IOS_THR, help="包含嵌套去重 IoS 阈值（默认 0.75，<=0 关闭）")
+    ap.add_argument("--merge-mode", choices=("nms", "wbf"), default="nms", help="跨切片合并模式：nms（默认）或 wbf")
+    ap.add_argument("--tta", choices=("none", "h", "v", "hv"), default="none", help="可选翻转 TTA：none/h/v/hv")
+    ap.add_argument("--consensus", action="store_true", help="开启跨切片/多视角共识提权召回")
+    ap.add_argument("--roi", default=None, help="可选：归一化检测区域 x1,y1,x2,y2（0~1）")
+    ap.add_argument("--no-roi-strict", action="store_true", help="关闭框级 ROI 过滤")
     ap.add_argument("--match-iou", type=float, default=0.3, help="与 GT 匹配的 IoU 阈值（默认 0.3）")
     ap.add_argument("--batch", type=int, default=D.DEFAULT_BATCH, help="tile 分批推理 batch 大小（默认 16）")
     ap.add_argument("--no-fp16", action="store_true", help="关闭 GPU FP16 半精度，使用 FP32 推理（精度基线对照）")
@@ -206,6 +212,12 @@ def main(images=None, argv=None):
                        rounds=args.warmup, weights=weights)
     names = D.model_names(model)
 
+    roi = D._parse_roi_arg(args.roi) if args.roi else None
+    ios_thr = None if args.ios <= 0 else float(args.ios)
+    roi_strict = not args.no_roi_strict
+    tta_views = TP.parse_tta_views(None if args.tta == "none" else args.tta)
+    raw_conf = D._raw_floor_conf(args.conf, None, args.consensus)
+
     total_gt = total_pred = total_match = 0
     all_timings = []
 
@@ -223,9 +235,15 @@ def main(images=None, argv=None):
         H, W = arr_bgr.shape[:2]
         decode_ms = (time.perf_counter() - t0) * 1000.0
 
-        # 2) 切块 + 3) 空白预筛
+        # 2) 切块 + ROI + 3) 空白预筛
         t0 = time.perf_counter()
         xs, ys = positions(W), positions(H)
+        if roi:
+            rx1, ry1, rx2, ry2 = roi[0] * W, roi[1] * H, roi[2] * W, roi[3] * H
+            xs_f = [x for x in xs if x + TILE > rx1 and x < rx2]
+            ys_f = [y for y in ys if y + TILE > ry1 and y < ry2]
+            if xs_f and ys_f:
+                xs, ys = xs_f, ys_f
         total_tiles = len(xs) * len(ys)
         raw_slices = [(arr_bgr[ty:ty + TILE, tx:tx + TILE], (tx, ty))
                       for ty in ys for tx in xs]
@@ -244,38 +262,49 @@ def main(images=None, argv=None):
                     active_coords.append(coord)
             filter_ms = (time.perf_counter() - t0) * 1000.0
 
-        # 4) 分批推理
+        # 4) 分批推理（支持可选翻转 TTA）
         preds = []
         D.cuda_sync(device)
         t0 = time.perf_counter()
-        for start in range(0, len(active_tiles), batch_size):
-            batch_imgs = active_tiles[start:start + batch_size]
-            batch_coords = active_coords[start:start + batch_size]
-            res = model.predict(batch_imgs, conf=args.conf, device=device, verbose=False,
-                                imgsz=TILE, batch=len(batch_imgs), **pred_kwargs)
-            for r, (tx, ty) in zip(res, batch_coords):
-                boxes_obj = r.boxes
-                if boxes_obj is None or len(boxes_obj) == 0:
-                    continue
-                xyxy = boxes_obj.xyxy.detach().cpu().numpy()
-                confs = boxes_obj.conf.detach().cpu().numpy()
-                clss = boxes_obj.cls.detach().cpu().numpy()
-                for j in range(len(xyxy)):
-                    x1, y1, x2, y2 = xyxy[j]
-                    preds.append([float(x1) + tx, float(y1) + ty,
-                                  float(x2) + tx, float(y2) + ty,
-                                  float(confs[j]), int(clss[j])])
+        for view in tta_views:
+            view_tiles = active_tiles if view == "orig" else [TP.flip_tile(im, view) for im in active_tiles]
+            for start in range(0, len(view_tiles), batch_size):
+                batch_imgs = view_tiles[start:start + batch_size]
+                batch_coords = active_coords[start:start + batch_size]
+                res = model.predict(batch_imgs, conf=raw_conf, device=device, verbose=False,
+                                    imgsz=TILE, batch=len(batch_imgs), **pred_kwargs)
+                for r, im_arr, (tx, ty) in zip(res, batch_imgs, batch_coords):
+                    boxes_obj = r.boxes
+                    if boxes_obj is None or len(boxes_obj) == 0:
+                        continue
+                    th, tw = im_arr.shape[:2]
+                    xyxy = boxes_obj.xyxy.detach().cpu().numpy()
+                    confs = boxes_obj.conf.detach().cpu().numpy()
+                    clss = boxes_obj.cls.detach().cpu().numpy()
+                    for j in range(len(xyxy)):
+                        x1, y1, x2, y2 = TP.unflip_box_in_tile(
+                            xyxy[j][0], xyxy[j][1], xyxy[j][2], xyxy[j][3], tw, th, view
+                        )
+                        preds.append((
+                            x1 + tx, y1 + ty, x2 + tx, y2 + ty,
+                            float(confs[j]), int(clss[j]),
+                            tx, ty, tw, th, view,
+                        ))
         D.cuda_sync(device)
         infer_ms = (time.perf_counter() - t0) * 1000.0
 
-        # 5) 全局 NMS
+        # 5) 统一跨切片边界感知合并 / IoS 去重 / 框级 ROI
         t0 = time.perf_counter()
-        merged = []
-        if preds:
-            t = torch.tensor([[p[0], p[1], p[2], p[3]] for p in preds], dtype=torch.float32)
-            scores = torch.tensor([p[4] for p in preds], dtype=torch.float32)
-            for i in nms(t, scores, args.iou).tolist():
-                merged.append(preds[i])
+        merged = TP.merge_tile_detections(
+            preds, W, H,
+            iou_thr=args.iou, ios_thr=ios_thr,
+            merge_mode=args.merge_mode,
+            conf=args.conf,
+            names=names,
+            consensus_boost=args.consensus,
+            roi=roi,
+            roi_strict=roi_strict,
+        )
         nms_ms = (time.perf_counter() - t0) * 1000.0
 
         # 读取 GT 并匹配

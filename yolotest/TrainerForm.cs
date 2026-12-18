@@ -46,6 +46,8 @@ namespace yolotest
         private readonly System.Windows.Forms.Timer _presetTimer = new System.Windows.Forms.Timer { Interval = 350 };
         private ToolTip _tip;
         private CheckBox chkAutoDeploy;   // 训练完成后自动部署到检测页
+        private double? _lastMap50;       // 本次训练验证集 mAP50（用于自动部署防退化保护）
+        private double? _lastMap95;       // 本次训练验证集 mAP50-95
 
         /// <summary>是否正在训练（主窗口关闭前用来确认）</summary>
         public bool IsTraining { get { return _running; } }
@@ -77,7 +79,7 @@ namespace yolotest
             btnStart.Enabled = false;   // 等训练服务 ready 后才允许开始
             btnCancel.Enabled = false;
 
-            // 训练完成自动部署勾选框：省掉「训练完还要再点部署」这一步，默认勾选
+            // 训练完成自动部署勾选框：位于按钮行上方独立状态条最左侧，与 lblResult 并排不重叠
             chkAutoDeploy = new CheckBox
             {
                 Text = "训练完成后自动部署到检测页",
@@ -86,9 +88,10 @@ namespace yolotest
                 BackColor = Color.Transparent,
                 ForeColor = Ui.TextSecondary,
                 Font = Ui.Font(9f),
-                Location = new Point(468, 753),
+                Location = new Point(Ui.PagePad, ClientSize.Height - 80),
                 Anchor = AnchorStyles.Bottom | AnchorStyles.Left,
             };
+            chkAutoDeploy.CheckedChanged += (s, e) => { if (!_loading) SaveSettings(); };
             Controls.Add(chkAutoDeploy);
 
             // 下拉默认值（稍后可能被上次保存的设置覆盖）
@@ -231,7 +234,7 @@ namespace yolotest
             AppendLog("已恢复全局数据集目录：" + DatasetManager.ImagesDir + " / " + DatasetManager.LabelsDir);
         }
 
-        /// <summary>响应窗体缩放，按 48% / 52% 平衡分配「每轮指标」与「运行日志」卡片宽度。</summary>
+        /// <summary>响应窗体缩放，按 48% / 52% 平衡分配「每轮指标」与「运行日志」卡片宽度，并保持底栏零重叠。</summary>
         private void LayoutBottomCards()
         {
             if (cardEpochs == null || cardLog == null) return;
@@ -241,9 +244,19 @@ namespace yolotest
             int leftW = (int)(availW * 0.48);
             int rightW = availW - leftW;
             int top = cardEpochs.Top;
-            int h = Math.Max(140, ClientSize.Height - top - 68);
+            int h = Math.Max(120, ClientSize.Height - top - 88);
             cardEpochs.SetBounds(pad, top, leftW, h);
             cardLog.SetBounds(pad + leftW + gap, top, rightW, h);
+
+            // 动态避让不同 Windows DPI 下的 chkAutoDeploy 实际宽度，保证与 lblResult 永不重叠
+            if (chkAutoDeploy != null && lblResult != null)
+            {
+                int statusY = ClientSize.Height - 80;
+                chkAutoDeploy.Location = new Point(pad, statusY);
+                int resLeft = chkAutoDeploy.Right + 16;
+                int resW = Math.Max(120, ClientSize.Width - resLeft - pad);
+                lblResult.SetBounds(resLeft, statusY + 1, resW, 20);
+            }
         }
 
         /// <summary>
@@ -376,6 +389,7 @@ namespace yolotest
                     cboOptimizer.SelectedItem = S(v);
 
                 if (d.TryGetValue("cos", out v)) chkCosAnneal.Checked = D(v) > 0;
+                if (d.TryGetValue("autoDeploy", out v) && chkAutoDeploy != null) chkAutoDeploy.Checked = D(v) > 0;
                 if (d.TryGetValue("savedDeviceIdx", out v)) _savedDeviceIdx = I(v);
             }
             catch { }
@@ -403,6 +417,7 @@ namespace yolotest
                     { "patience", (int)numPatience.Value },
                     { "optimizer", S(cboOptimizer.SelectedItem) },
                     { "cos", chkCosAnneal.Checked ? 1 : 0 },
+                    { "autoDeploy", (chkAutoDeploy == null || chkAutoDeploy.Checked) ? 1 : 0 },
                     { "savedDeviceIdx", _savedDeviceIdx >= 0 ? _savedDeviceIdx : (cboDevice.SelectedIndex < 0 ? 0 : cboDevice.SelectedIndex) },
                 };
                 Directory.CreateDirectory(Path.GetDirectoryName(SettingsPath));
@@ -819,6 +834,8 @@ namespace yolotest
                     var met = m["metrics"] as Dictionary<string, object>;
                     double map50 = met != null && met.ContainsKey("map50") ? D(met["map50"]) : 0;
                     double map95 = met != null && met.ContainsKey("map50_95") ? D(met["map50_95"]) : 0;
+                    _lastMap50 = (met != null && met.ContainsKey("map50") && met["map50"] != null) ? (double?)map50 : null;
+                    _lastMap95 = (met != null && met.ContainsKey("map50_95") && met["map50_95"] != null) ? (double?)map95 : null;
 
                     AppendLog("════════ 训练结束 ════════");
                     if (epRun > 0)
@@ -842,20 +859,25 @@ namespace yolotest
                     }
                     AppendLog("最佳权重 best.pt（所有轮次中验证集成绩最好的那版模型）：" + _best);
                     AppendLog("输出目录：" + _workDir + "（runs\\train 下有 results.png、混淆矩阵、PR 曲线）");
+                    bool autoDeployed = false;
+                    bool autoBlocked = false;
                     if (chkAutoDeploy != null && chkAutoDeploy.Checked && !string.IsNullOrEmpty(_best))
                     {
-                        AppendLog("已勾选「训练完成后自动部署到检测页」，正在部署 best.pt …");
-                        DeployBest(false);
+                        AppendLog("已勾选「训练完成后自动部署到检测页」，正在执行安全部署检查 …");
+                        autoDeployed = DeployBest(false);
+                        autoBlocked = !autoDeployed;
                     }
                     else
                     {
                         AppendLog("下一步：点左下角「部署到检测页」，然后切到左侧「4. 缺陷检测」试试识别效果！");
                     }
-                    lblResult.Text = string.Format("✓ 完成 · mAP50 {0:F3}（最佳第 {1} 轮）· {2}", map50, bestEp,
-                        (chkAutoDeploy != null && chkAutoDeploy.Checked) ? "已自动部署，可去「4. 缺陷检测」试用" : "下一步点左侧「部署到检测页」");
-                    lblEta.Text = (chkAutoDeploy != null && chkAutoDeploy.Checked)
-                        ? "训练完成并已自动部署！可去「4. 缺陷检测」查新图"
-                        : "训练完成！下一步：点左下角「部署到检测页」→ 去「4. 缺陷检测」查新图";
+                    string deployHint = autoDeployed
+                        ? "已安全部署（旧权重已自动备份），可去「4. 缺陷检测」试用"
+                        : (autoBlocked ? "已拦截自动部署（见日志），如需覆盖请点「部署到检测页」" : "下一步点左下角「部署到检测页」");
+                    lblResult.Text = string.Format("✓ 完成 · mAP50 {0:F3}（最佳第 {1} 轮）· {2}", map50, bestEp, deployHint);
+                    lblEta.Text = autoDeployed
+                        ? "训练完成并已安全自动部署！可去「4. 缺陷检测」查新图"
+                        : (autoBlocked ? "训练完成（已拦截自动部署以保护原模型，详情见日志）" : "训练完成！下一步：点左下角「部署到检测页」→ 去「4. 缺陷检测」查新图");
                     if (_pendingDatasetSyncAfterRun)
                     {
                         _pendingDatasetSyncAfterRun = false;
@@ -1131,6 +1153,7 @@ namespace yolotest
             numLr0.Enabled = !busy;
             chkCosAnneal.Enabled = !busy;
             chkValManual.Enabled = !busy;
+            if (chkAutoDeploy != null) chkAutoDeploy.Enabled = !busy;
             cboOptimizer.Enabled = !busy;
             btnPreset.Enabled = !busy;
         }
@@ -1454,6 +1477,8 @@ namespace yolotest
             _logPath = Path.Combine(work, "train.log");
 
             _running = true;
+            _lastMap50 = null;
+            _lastMap95 = null;
             _t0 = DateTime.Now;
             SetBusy(true);
             btnExport.Enabled = false;
@@ -1537,26 +1562,149 @@ namespace yolotest
             DeployBest(true);
         }
 
-        /// <summary>把本次最佳权重复制到检测页默认权重目录；confirm=true 时先弹窗确认（手动点按钮），自动部署传 false。</summary>
-        private void DeployBest(bool confirm)
+        private double? ReadDeployedMap50(string weightsDir)
         {
-            if (string.IsNullOrEmpty(_best)) return;
+            try
+            {
+                string metaPath = Path.Combine(weightsDir, "best_meta.json");
+                if (!File.Exists(metaPath)) return null;
+                var d = _json.Deserialize<Dictionary<string, object>>(File.ReadAllText(metaPath, Encoding.UTF8));
+                object v;
+                if (d != null && d.TryGetValue("map50", out v) && v != null)
+                    return D(v);
+            }
+            catch { }
+            return null;
+        }
+
+        private void WriteDeployedMeta(string weightsDir)
+        {
+            try
+            {
+                var meta = new Dictionary<string, object>
+                {
+                    { "map50", _lastMap50.HasValue ? (object)Math.Round(_lastMap50.Value, 4) : null },
+                    { "map50_95", _lastMap95.HasValue ? (object)Math.Round(_lastMap95.Value, 4) : null },
+                    { "model", S(cboModel.SelectedItem) },
+                    { "deployed_at", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") },
+                    { "source_work", _workDir ?? "" },
+                };
+                string metaPath = Path.Combine(weightsDir, "best_meta.json");
+                File.WriteAllText(metaPath, _json.Serialize(meta), new UTF8Encoding(false));
+            }
+            catch { }
+        }
+
+        /// <summary>同目录临时文件 + 原子替换，防止 detect_server.py 热重载读到半截权重。</summary>
+        private static void AtomicCopyFile(string src, string dst)
+        {
+            string dir = Path.GetDirectoryName(dst);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            string tmp = dst + ".tmp." + Guid.NewGuid().ToString("N");
+            try
+            {
+                File.Copy(src, tmp, true);
+                if (File.Exists(dst))
+                    File.Replace(tmp, dst, null, true);
+                else
+                    File.Move(tmp, dst);
+            }
+            finally
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            }
+        }
+
+        /// <summary>覆盖前自动备份旧 best.pt 到同级 old_weights/ 目录（滚动保留最近 5 份，便于随时回滚）。</summary>
+        private string BackupExistingBest(string weightsDir)
+        {
+            string dstBest = Path.Combine(weightsDir, "best.pt");
+            if (!File.Exists(dstBest)) return null;
+            try
+            {
+                string parent = Directory.GetParent(weightsDir) != null
+                    ? Directory.GetParent(weightsDir).FullName
+                    : weightsDir;
+                string bakDir = Path.Combine(parent, "old_weights");
+                Directory.CreateDirectory(bakDir);
+                string bakPath = Path.Combine(bakDir, "best_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") + ".pt");
+                File.Copy(dstBest, bakPath, true);
+                // 仅保留最新 5 份备份，避免长期积累占用过多磁盘
+                var olds = Directory.GetFiles(bakDir, "best_*.pt")
+                    .OrderByDescending(f => f, StringComparer.OrdinalIgnoreCase)
+                    .Skip(5)
+                    .ToList();
+                foreach (var old in olds)
+                {
+                    try { File.Delete(old); } catch { }
+                }
+                return bakPath;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// 把本次最佳权重安全部署到检测页默认权重目录（旧权重自动备份 + 原子替换 + 自动部署精度退化拦截）。
+        /// confirm=true 时先弹窗确认（手动点按钮）；自动部署传 false，返回是否实际完成部署。
+        /// </summary>
+        private bool DeployBest(bool confirm)
+        {
+            if (string.IsNullOrEmpty(_best) || !File.Exists(_best)) return false;
             string weightsDir = Cfg("YoloWeightsDir", DefaultWeightsDir);
-            if (confirm && MessageBox.Show(this,
-                    "将把本次训练的权重复制到检测页使用的权重目录：\n" + weightsDir +
-                    "\n\n将覆盖：best.pt" + (_onnx != null && File.Exists(_onnx) ? "、best.onnx" : "") +
-                    "\n检测页下次识别即启用新模型。继续？",
-                    "部署到检测页", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK)
-                return;
+            double? prevMap50 = ReadDeployedMap50(weightsDir);
+
+            // 自动部署防退化保护：新模型 mAP50 为 0 或较当前线上模型大幅退化 ≥ 0.05 时，拒绝静默覆盖
+            if (!confirm && File.Exists(Path.Combine(weightsDir, "best.pt")))
+            {
+                if (_lastMap50.HasValue && _lastMap50.Value <= 0.001)
+                {
+                    AppendLog("⚠ 自动部署已拦截：本次验证 mAP50 = 0.000（疑似数据或训练异常），为保护线上 best.pt 未自动覆盖；如确认要替换请手动点击「部署到检测页」。");
+                    return false;
+                }
+                if (_lastMap50.HasValue && prevMap50.HasValue && prevMap50.Value >= 0.10
+                    && _lastMap50.Value < prevMap50.Value - 0.05)
+                {
+                    AppendLog(string.Format(
+                        "⚠ 自动部署已拦截：本次 mAP50 = {0:F3} 较当前线上模型（{1:F3}）下降超过 0.05，已保护旧 best.pt；如确需覆盖请手动点击「部署到检测页」。",
+                        _lastMap50.Value, prevMap50.Value));
+                    return false;
+                }
+            }
+
+            if (confirm)
+            {
+                string cmp = "";
+                if (_lastMap50.HasValue)
+                {
+                    cmp = prevMap50.HasValue
+                        ? string.Format("\n精度对比：当前线上 mAP50 = {0:F3} → 本次训练 mAP50 = {1:F3}", prevMap50.Value, _lastMap50.Value)
+                        : string.Format("\n本次训练验证 mAP50 = {0:F3}", _lastMap50.Value);
+                }
+                if (MessageBox.Show(this,
+                        "将把本次训练的权重安全部署到检测页使用的权重目录：\n" + weightsDir + cmp +
+                        "\n\n将原子替换：best.pt" + (_onnx != null && File.Exists(_onnx) ? "、best.onnx" : "") +
+                        "\n旧版 best.pt 会自动备份到 old_weights 目录（可随时回滚）。检测页下次识别即自动生效。继续？",
+                        "部署到检测页", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK)
+                    return false;
+            }
             try
             {
                 Directory.CreateDirectory(weightsDir);
-                File.Copy(_best, Path.Combine(weightsDir, "best.pt"), true);
-                AppendLog("已部署 best.pt → " + Path.Combine(weightsDir, "best.pt"));
+                string bakPath = BackupExistingBest(weightsDir);
+                if (!string.IsNullOrEmpty(bakPath))
+                    AppendLog("已自动备份旧权重 → " + bakPath);
+                string dstBest = Path.Combine(weightsDir, "best.pt");
+                AtomicCopyFile(_best, dstBest);
+                WriteDeployedMeta(weightsDir);
+                AppendLog("已原子部署 best.pt → " + dstBest);
                 if (_onnx != null && File.Exists(_onnx))
                 {
-                    File.Copy(_onnx, Path.Combine(weightsDir, "best.onnx"), true);
-                    AppendLog("已部署 best.onnx → " + Path.Combine(weightsDir, "best.onnx"));
+                    string dstOnnx = Path.Combine(weightsDir, "best.onnx");
+                    AtomicCopyFile(_onnx, dstOnnx);
+                    AppendLog("已原子部署 best.onnx → " + dstOnnx);
                 }
                 if (_ov != null && Directory.Exists(_ov))
                 {
@@ -1564,12 +1712,14 @@ namespace yolotest
                     CopyDir(_ov, dst);
                     AppendLog("已部署 OpenVINO 目录 → " + dst);
                 }
-                AppendLog("✓ 部署完成：请切到左侧「4. 缺陷检测」，点击「载入待检」即可用新权重 best.pt 检测！");
-                lblEta.Text = "✓ 已部署 best.pt，请切到左侧「4. 缺陷检测」试试新模型";
+                AppendLog("✓ 部署完成：请切到左侧「4. 缺陷检测」，检测服务将自动热重载新权重 best.pt！");
+                lblEta.Text = "✓ 已安全部署 best.pt（旧权重已备份），可去「4. 缺陷检测」试用";
+                return true;
             }
             catch (Exception ex)
             {
                 AppendLog("部署失败：" + ex.Message);
+                return false;
             }
         }
 
