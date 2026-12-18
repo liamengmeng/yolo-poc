@@ -6,44 +6,46 @@ using System.Windows.Forms;
 namespace yolotest
 {
     /// <summary>
-    /// 统一视觉设计 Token 与基础绘制控件：简约几何 + Microsoft Fluent + Apple HIG + NVIDIA 深色风格。
-    /// 四层深灰石墨表面层次 + 1px 发丝边框 + 高对比文字层级，仅用 NVIDIA 绿（#76B900）做克制焦点点缀。
+    /// 统一视觉设计 Token 与基础绘制控件：简约几何 + Microsoft Fluent + Apple HIG 白色浅色风格。
+    /// 白卡片 + 浅灰画布层次 + 1px 发丝边框 + 深色高对比文字层级，仅用 NVIDIA 绿（#76B900）做克制焦点点缀。
     /// </summary>
     internal static class Ui
     {
-        // ---- 四层深灰石墨表面 ----
-        public static readonly Color Bg = Color.FromArgb(15, 17, 21);             // #0F1115 画布底色
-        public static readonly Color Sidebar = Color.FromArgb(19, 22, 27);        // #13161B 左侧导航栏
-        public static readonly Color Card = Color.FromArgb(23, 26, 33);           // #171A21 卡片面板
-        public static readonly Color Surface = Color.FromArgb(30, 34, 43);        // #1E222B 次级抬升表面 / 表头 / 次按钮
-        public static readonly Color SurfaceHover = Color.FromArgb(38, 43, 54);   // #262B36 悬停态表面
-        public static readonly Color InputBg = Color.FromArgb(18, 20, 26);        // #12141A 凹陷输入框 / 下拉框 / 日志区
-        public static readonly Color ViewerBg = Color.FromArgb(10, 12, 15);       // #0A0C0F 暗场光学图像视口
+        // ---- 浅色四层表面 ----
+        public static readonly Color Bg = Color.FromArgb(244, 245, 247);          // #F4F5F7 画布底色
+        public static readonly Color Sidebar = Color.FromArgb(255, 255, 255);     // #FFFFFF 左侧导航栏
+        public static readonly Color Card = Color.FromArgb(255, 255, 255);        // #FFFFFF 卡片面板
+        public static readonly Color Surface = Color.FromArgb(241, 243, 246);     // #F1F3F6 次级表面 / 表头 / 次按钮
+        public static readonly Color SurfaceHover = Color.FromArgb(231, 234, 240); // #E7EAF0 悬停态表面
+        public static readonly Color InputBg = Color.FromArgb(255, 255, 255);     // #FFFFFF 输入框 / 下拉框
+        public static readonly Color ViewerBg = Color.FromArgb(233, 236, 241);    // #E9ECF1 图像视口浅灰底
 
         // ---- 发丝边框与分隔线 ----
-        public static readonly Color Border = Color.FromArgb(38, 43, 53);         // #262B35 1px 发丝边框
-        public static readonly Color BorderStrong = Color.FromArgb(55, 62, 76);   // #373E4C 悬停 / 聚焦边框
-        public static readonly Color Divider = Color.FromArgb(32, 36, 45);        // #20242D 内部细分隔线
-        public static readonly Color TopHighlight = Color.FromArgb(16, 255, 255, 255); // Fluent 顶部 1px 微光
+        public static readonly Color Border = Color.FromArgb(220, 225, 232);      // #DCE1E8 1px 发丝边框
+        public static readonly Color BorderStrong = Color.FromArgb(185, 194, 206); // #B9C2CE 悬停 / 聚焦边框
+        public static readonly Color Divider = Color.FromArgb(232, 235, 240);     // #E8EBF0 内部细分隔线
+        public static readonly Color TopHighlight = Color.FromArgb(0, 255, 255, 255); // 浅色卡片顶部微光（保持透明）
 
-        // ---- 文字层级（暗底高对比 HIG 规范）----
-        public static readonly Color Text = Color.FromArgb(242, 244, 247);        // #F2F4F7 主文字
-        public static readonly Color TextSecondary = Color.FromArgb(180, 188, 200); // #B4BCC8 次级正文
-        public static readonly Color Muted = Color.FromArgb(133, 142, 158);       // #858E9E 辅助说明 / 标签
-        public static readonly Color DisabledText = Color.FromArgb(85, 93, 107);  // #555D6B 禁用态文字
+        // ---- 文字层级（白底高对比规范）----
+        public static readonly Color Text = Color.FromArgb(27, 31, 39);           // #1B1F27 主文字
+        public static readonly Color TextSecondary = Color.FromArgb(74, 83, 97);  // #4A5361 次级正文
+        public static readonly Color Muted = Color.FromArgb(122, 132, 148);       // #7A8494 辅助说明 / 标签
+        public static readonly Color DisabledText = Color.FromArgb(169, 177, 189); // #A9B1BD 禁用态文字
         public static readonly Color OnAccent = Color.FromArgb(11, 13, 15);       // #0B0D0F 绿底深墨字（WCAG AAA 8.4:1）
 
         // ---- 克制点缀：NVIDIA 绿与语义色 ----
-        public static readonly Color Accent = Color.FromArgb(118, 185, 0);        // #76B900 NVIDIA 绿
+        public static readonly Color Accent = Color.FromArgb(118, 185, 0);        // #76B900 NVIDIA 绿（填充 / 指示条）
+        public static readonly Color AccentText = Color.FromArgb(76, 125, 0);     // #4C7D00 白底上的绿色文字（更高对比）
         public static readonly Color AccentHover = Color.FromArgb(134, 206, 8);   // #86CE08 主按钮悬停
         public static readonly Color AccentDown = Color.FromArgb(98, 156, 0);     // #629C00 主按钮按下
-        public static readonly Color AccentSoft = Color.FromArgb(28, 42, 16);     // #1C2A10 暗绿选中底色
-        public static readonly Color AccentBorder = Color.FromArgb(62, 98, 14);   // #3E620E 暗绿细边
-        public static readonly Color Danger = Color.FromArgb(232, 85, 78);        // #E8554E 暗底告警红
-        public static readonly Color DangerSoft = Color.FromArgb(48, 24, 26);     // #30181A 危险按钮悬停底
-        public static readonly Color DangerBorder = Color.FromArgb(118, 46, 44);  // #762E2C 危险按钮边框
-        public static readonly Color Warning = Color.FromArgb(235, 168, 52);      // #EBA834 琥珀警告色
-        public static readonly Color RowAlt = Color.FromArgb(26, 30, 38);         // #1A1E26 极轻表格隔行
+        public static readonly Color AccentSoft = Color.FromArgb(234, 245, 214);  // #EAF5D6 浅绿选中底色
+        public static readonly Color AccentBorder = Color.FromArgb(183, 217, 138); // #B7D98A 浅绿细边
+        public static readonly Color Danger = Color.FromArgb(208, 52, 44);        // #D0342C 白底告警红
+        public static readonly Color DangerSoft = Color.FromArgb(253, 236, 234);  // #FDECEA 危险按钮悬停底
+        public static readonly Color DangerDown = Color.FromArgb(250, 222, 220);  // #FADEDC 危险按钮按下底
+        public static readonly Color DangerBorder = Color.FromArgb(240, 180, 176); // #F0B4B0 危险按钮边框
+        public static readonly Color Warning = Color.FromArgb(178, 106, 0);       // #B26A00 白底琥珀警告色
+        public static readonly Color RowAlt = Color.FromArgb(248, 249, 251);      // #F8F9FB 极轻表格隔行
 
         // ---- 几何圆角与 8px 网格间距 Token ----
         public const int RadiusCard = 4;
@@ -200,7 +202,7 @@ namespace yolotest
             }
             else if (Kind == UiButtonKind.Danger)
             {
-                back = _down ? Color.FromArgb(62, 26, 28) : (_hover ? Ui.DangerSoft : Ui.Surface);
+                back = _down ? Ui.DangerDown : (_hover ? Ui.DangerSoft : Ui.Surface);
                 fore = Ui.Danger;
                 border = _hover ? Ui.Danger : Ui.DangerBorder;
             }

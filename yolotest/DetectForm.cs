@@ -32,6 +32,9 @@ namespace yolotest
         private int _batchGeneration;
         private float[] _roiNorm;          // 归一化检测区域 [x1,y1,x2,y2]，null = 全图
         private Font _listBoldFont;
+        private NumericUpDown numConf;     // 置信度阈值控件（默认 0.40）
+        private Label lblConf;
+        private double _conf = 0.40;       // 置信度阈值：越高越严格（误报少），越低越宽松（检出多）
 
         // 标注保存目录、类别与编辑联动（单数据集模式下默认绑定 数据集/标注）
         private string _labelSaveDir;
@@ -75,6 +78,31 @@ namespace yolotest
             InitializeComponent();
             _listBoldFont = Ui.Font(8.5F, FontStyle.Bold);
 
+            // 置信度阈值控件（可调，默认 0.40：实测与 0.25 召回相同但误报少 40 多个）
+            lblConf = new Label
+            {
+                Text = "置信度",
+                AutoSize = true,
+                BackColor = Color.Transparent,
+                ForeColor = Ui.TextSecondary,
+                Font = Ui.Font(9f),
+            };
+            numConf = new NumericUpDown
+            {
+                Minimum = 0.05m,
+                Maximum = 0.95m,
+                DecimalPlaces = 2,
+                Increment = 0.05m,
+                Width = 62,
+                Font = Ui.Font(9f),
+                BackColor = Ui.InputBg,
+                ForeColor = Ui.Text,
+                BorderStyle = BorderStyle.FixedSingle,
+                TextAlign = HorizontalAlignment.Center,
+            };
+            cardTop.Controls.Add(lblConf);
+            cardTop.Controls.Add(numConf);
+
             // 确保顶部分页条与底部分标条先停靠、大图视口填充中间区域
             viewer.BringToFront();
             viewer.EditMode = true;
@@ -104,6 +132,7 @@ namespace yolotest
             // 标注保存目录、过滤开关与类别名
             LoadDetectSettings();
             ReloadClassNames();
+            numConf.ValueChanged += NumConf_ValueChanged;
 
             // 模型下拉框：扫描已有权重 + 读回上次导入/选择的模型
             cboModel.DropDown += cboModel_DropDown;
@@ -311,9 +340,13 @@ namespace yolotest
             tip.SetToolTip(btnNext, "切换到下一张图片（也可按键盘 → 右方向键；若当前图已改框会自动保存）。");
             tip.SetToolTip(cboModel,
                 "模型权重（best.pt）= 在「3. 训练模型」页训出的缺陷识别模型。\n" +
-                "请选「默认模型」或你自己训练出的 best.pt；\n" +
-                "底部标注「预训练起点权重」的仅用于训练起点，不能直接识别你的自定义缺陷。");
+                "默认选「默认模型」即当前部署的 best.pt；下方按时间从新到旧列出最近 8 个训练结果（含 mAP50），\n" +
+                "已隐藏 last.pt、ONNX 和预训练起点权重（这些不能直接用来识别缺陷）。");
             tip.SetToolTip(btnPickModel, "选择一个存放 best.pt 或 best.onnx 的文件夹，自动导入最新最优模型。");
+            if (numConf != null)
+                tip.SetToolTip(numConf,
+                    "置信度阈值：越高越严格（误报少、可能漏检），越低越宽松（检出多、误报多）。\n" +
+                    "建议 0.40：实测与 0.25 召回相同、误报少 40 多个；改完立即记住，下次检测生效。");
             tip.SetToolTip(btnSetRoi, "可选提速：在左图上拉出一个绿色方框，以后只检测框内区域（自动记住，速度约快 3 倍）。");
             tip.SetToolTip(btnClearRoi, "清除已保存的绿色检测区域，恢复检查整张图片。");
             tip.SetToolTip(btnDetect, "逐张检测待检图片并实时出结果；已有标注或已编辑过的图片会自动受保护跳过，不会被覆盖。");
@@ -372,9 +405,18 @@ namespace yolotest
             btnSetRoi.Left = x - btnSetRoi.Width; x = btnSetRoi.Left - Ui.SpaceSm;
             btnPickModel.Top = row3;
             btnPickModel.Left = x - btnPickModel.Width; x = btnPickModel.Left - Ui.SpaceSm;
+            // 模型下拉右侧固定留出「置信度 + 数字框」一块，剩余宽度给模型下拉
+            const int confBlockW = 136;
             cboModel.Top = row3 + (btnPickModel.Height - cboModel.Height) / 2;
             cboModel.Left = fieldLeft;
-            cboModel.Width = Math.Max(140, x - cboModel.Left);
+            cboModel.Width = Math.Max(110, x - confBlockW - cboModel.Left);
+            if (lblConf != null && numConf != null)
+            {
+                lblConf.Left = cboModel.Right + 8;
+                lblConf.Top = row3 + (btnPickModel.Height - lblConf.Height) / 2;
+                numConf.Left = lblConf.Right + 4;
+                numConf.Top = row3 + (btnPickModel.Height - numConf.Height) / 2;
+            }
             lblModel.Left = padX;
             lblModel.Top = row3 + (btnPickModel.Height - lblModel.Height) / 2;
 
@@ -481,6 +523,7 @@ namespace yolotest
             _userPickedLabelDir = false;
             _legacyRememberedLabelDir = null;
             _hideAnnotated = false;
+            _conf = 0.40;
 
             string oldRememberedDir = null;
             try
@@ -502,6 +545,12 @@ namespace yolotest
                         {
                             bool h;
                             if (bool.TryParse(v.ToString(), out h)) _hideAnnotated = h;
+                        }
+                        if (d.TryGetValue("conf", out v) && v != null)
+                        {
+                            double c;
+                            if (double.TryParse(v.ToString(), NumberStyles.Float, CultureInfo.InvariantCulture, out c))
+                                _conf = Math.Max(0.05, Math.Min(0.95, c));
                         }
                     }
                 }
@@ -538,7 +587,15 @@ namespace yolotest
             }
 
             SyncFilterCheckBoxUi();
+            if (numConf != null) numConf.Value = (decimal)_conf;
             UpdateLabelDirDisplay();
+        }
+
+        private void NumConf_ValueChanged(object sender, EventArgs e)
+        {
+            if (numConf == null) return;
+            _conf = (double)numConf.Value;
+            SaveDetectSettings();
         }
 
         private void SyncFilterCheckBoxUi()
@@ -548,7 +605,7 @@ namespace yolotest
             try
             {
                 chkHideAnnotated.Checked = _hideAnnotated;
-                chkHideAnnotated.ForeColor = _hideAnnotated ? Ui.Accent : Ui.TextSecondary;
+                chkHideAnnotated.ForeColor = _hideAnnotated ? Ui.AccentText : Ui.TextSecondary;
             }
             finally
             {
@@ -568,6 +625,7 @@ namespace yolotest
                     { "labelDir", persistedDir },
                     { "userPickedLabelDir", _userPickedLabelDir },
                     { "hideAnnotated", _hideAnnotated },
+                    { "conf", _conf },
                 };
                 File.WriteAllText(DetectSettingsPath(), new JavaScriptSerializer().Serialize(d), new UTF8Encoding(false));
             }
@@ -1039,43 +1097,41 @@ namespace yolotest
                 {
                     int c = ModelRank(a, scriptDir).CompareTo(ModelRank(b, scriptDir));
                     if (c != 0) return c;
+                    // 同一组里：按修改时间从新到旧，避免旧轮次排在新模型前面
+                    c = File.GetLastWriteTime(b).CompareTo(File.GetLastWriteTime(a));
+                    if (c != 0) return c;
                     c = string.Compare(a, b, StringComparison.OrdinalIgnoreCase);
                     return c;
                 });
 
                 HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                List<ModelItem> pretrained = new List<ModelItem>();
+                const int maxHistoryModels = 8;   // 历史训练轮次最多列出 8 个，其余隐藏，避免下拉框刷屏
+                int historyAdded = 0;
                 for (int j = 0; j < files.Count; j++)
                 {
+                    string fileName = Path.GetFileName(files[j]);
+                    string lowName = fileName.ToLowerInvariant();
+                    // 简化列表：last.pt / .onnx / 预训练起点权重 对检测无用，直接隐藏，避免「到底选哪个」的困惑
+                    if (lowName.StartsWith("last")) continue;
+                    if (lowName.EndsWith(".onnx")) continue;
+                    if (IsPretrainedBase(files[j], scriptDir)) continue;
+
                     string md5 = FileMd5(files[j]);
                     if (!seen.Add(md5)) continue;
 
-                    string rel = files[j].Substring(scriptDir.Length).TrimStart('\\', '/');
-                    string note;
-                    if (IsPretrainedBase(files[j], scriptDir))
-                    {
-                        note = "预训练起点权重·未用于缺陷检测";
-                    }
-                    else if (rel.EndsWith(".onnx", StringComparison.OrdinalIgnoreCase))
-                    {
-                        note = "ONNX·仅 CPU，较慢";
-                    }
-                    else
-                    {
-                        string info = File.GetLastWriteTime(files[j]).ToString("MM-dd HH:mm");
-                        string map = ReadRunMap(files[j]);
-                        if (map != "") info += " · " + map;
-                        if (IsDeployedDir(files[j])) info += " · 默认部署";
-                        note = info;
-                    }
+                    bool deployed = IsDeployedDir(files[j]);
+                    if (!deployed && historyAdded >= maxHistoryModels) continue;
 
-                    string display = rel + "（" + note + "）";
-                    if (IsPretrainedBase(files[j], scriptDir))
-                        pretrained.Add(new ModelItem { Display = display, Path = files[j] });
-                    else
-                        cboModel.Items.Add(new ModelItem { Display = display, Path = files[j] });
+                    string rel = files[j].Substring(scriptDir.Length).TrimStart('\\', '/');
+                    string info = File.GetLastWriteTime(files[j]).ToString("MM-dd HH:mm");
+                    string map = ReadRunMap(files[j]);
+                    if (map != "") info += " · " + map;
+                    if (deployed) info += " · 默认部署";
+                    else historyAdded++;
+
+                    string display = rel + "（" + info + "）";
+                    cboModel.Items.Add(new ModelItem { Display = display, Path = files[j] });
                 }
-                for (int j = 0; j < pretrained.Count; j++) cboModel.Items.Add(pretrained[j]);
             }
 
             string saved = LoadSelectedModelPath();
@@ -1550,6 +1606,7 @@ namespace yolotest
                         {
                             item.Boxes = YoloLabelIO.ToDetBoxes(norm, item.ImageWidth, item.ImageHeight, _classNames);
                             item.PendingNormBoxes = null;
+                            DetConfStore.Attach(txtPath, item.Boxes, item.ImageWidth, item.ImageHeight);
                         }
                         else
                         {
@@ -1624,7 +1681,7 @@ namespace yolotest
         {
             if (_suppressFilterToggle) return;
             _hideAnnotated = chkHideAnnotated.Checked;
-            chkHideAnnotated.ForeColor = _hideAnnotated ? Ui.Accent : Ui.TextSecondary;
+            chkHideAnnotated.ForeColor = _hideAnnotated ? Ui.AccentText : Ui.TextSecondary;
             SaveDetectSettings();
 
             RebuildVisibleList(true, false);
@@ -1769,7 +1826,7 @@ namespace yolotest
             btnPrev.Enabled = false;
             btnNext.Enabled = false;
             lblCurrentFile.Text = "全部图片都已标注，关闭过滤可查看";
-            lblCurrentFile.ForeColor = Ui.Accent;
+            lblCurrentFile.ForeColor = Ui.AccentText;
 
             _suppressDetListSelect = true;
             try { lstDetections.Items.Clear(); }
@@ -2043,6 +2100,8 @@ namespace yolotest
             {
                 item.Boxes = YoloLabelIO.ToDetBoxes(item.PendingNormBoxes, item.ImageWidth, item.ImageHeight, _classNames);
                 item.PendingNormBoxes = null;
+                DetConfStore.Attach(string.IsNullOrEmpty(item.SavedLabelPath) ? ResolveLabelPathForItem(item.FilePath) : item.SavedLabelPath,
+                                    item.Boxes, item.ImageWidth, item.ImageHeight);
                 RefreshImageListItem(idx);
                 UpdateSummaryBar();
             }
@@ -2282,6 +2341,24 @@ namespace yolotest
             SaveItemAnnotations(item, itemIdx, false);
         }
 
+        /// <summary>检测完成后立即把置信度写入旁路存储（.txt 不含置信度），重新打开该图时角标仍能显示置信度</summary>
+        private void SaveConfForItem(DetectImageItem item, int imgW, int imgH)
+        {
+            if (item == null || item.Boxes == null || imgW <= 0 || imgH <= 0) return;
+            try
+            {
+                string txtPath = ResolveLabelPathForItem(item.FilePath);
+                if (string.IsNullOrEmpty(txtPath))
+                {
+                    DetectLabelResolution resolved = DatasetManager.ResolveDetectLabelPath(item.FilePath, _labelSaveDir);
+                    txtPath = resolved == null ? null : resolved.LabelPath;
+                }
+                if (!string.IsNullOrEmpty(txtPath))
+                    DetConfStore.Save(txtPath, item.Boxes, imgW, imgH);
+            }
+            catch { }
+        }
+
         private bool SaveItemAnnotations(DetectImageItem item, int itemIdx, bool showFeedback)
         {
             if (item == null) return false;
@@ -2313,6 +2390,7 @@ namespace yolotest
                     SetStatus("保存标注失败：无法解析目标 .txt 路径", true);
                 return false;
             }
+            DetConfStore.Attach(txtPath, item.Boxes, item.ImageWidth, item.ImageHeight);
 
             try
             {
@@ -2321,6 +2399,7 @@ namespace yolotest
                     DatasetManager.EnsureWorkspaceSubdir(DatasetManager.DetectStagingDir);
                 }
                 YoloLabelIO.SaveNormalized(txtPath, item.Boxes, item.ImageWidth, item.ImageHeight);
+                DetConfStore.Save(txtPath, item.Boxes, item.ImageWidth, item.ImageHeight);
                 if (!resolved.IsCollisionStaging)
                     YoloLabelIO.EnsureClassesFile(_labelSaveDir, _classNames);
 
@@ -2397,7 +2476,7 @@ namespace yolotest
                 if (_items.Count > 0 && _hideAnnotated && _visibleIndices.Count == 0)
                 {
                     lblAnnotHint.Text = "全部图片都已标注，关闭右侧「隐藏已标注图片」可查看；或点顶栏「合并到训练集」";
-                    lblAnnotHint.ForeColor = Ui.Accent;
+                    lblAnnotHint.ForeColor = Ui.AccentText;
                     return;
                 }
                 lblAnnotHint.Text = "空白处左键拖=画框 · 框内拖=移动 · 四角=缩放 · Delete=删框 · 右键拖=平移 · 滚轮=缩放 · 切图自动保存";
@@ -2455,7 +2534,7 @@ namespace yolotest
                 statusText = cnt > 0
                     ? string.Format("✓ 已标注（{0} 处缺陷）", cnt)
                     : "✓ 已标注（正常·无缺陷）";
-                color = Ui.Accent;
+                color = Ui.AccentText;
             }
             else
             {
@@ -2474,7 +2553,7 @@ namespace yolotest
                         else
                         {
                             statusText = "正常·无缺陷";
-                            color = Ui.Accent;
+                            color = Ui.AccentText;
                         }
                         break;
                     case DetectItemStatus.Failed:
@@ -2967,7 +3046,7 @@ namespace yolotest
                 try
                 {
                     string imagePath = item.FilePath;
-                    string line = await Task.Run(() => RequestDetect(py, scriptDir, imagePath, 0.25, outDir, roi, model));
+                    string line = await Task.Run(() => RequestDetect(py, scriptDir, imagePath, _conf, outDir, roi, model));
                     DetResponse resp = new JavaScriptSerializer().Deserialize<DetResponse>(line);
                     if (resp == null) throw new Exception("检测服务返回空响应");
                     if (!resp.ok) throw new Exception(resp.error);
@@ -3102,6 +3181,7 @@ namespace yolotest
                         {
                             item.Boxes = det.boxes ?? new List<DetBox>();
                             item.PendingNormBoxes = null;
+                            SaveConfForItem(item, det.width, det.height);
                             item.DetectedByModel = true;
                             item.AnnotationsModified = false;
                             item.MarkedAsNormal = false;
@@ -3424,7 +3504,7 @@ namespace yolotest
             else if (item.HasSavedLabel)
             {
                 badge = cnt > 0 ? string.Format("✓ 已标注·{0}框", cnt) : "✓ 已标注·正常";
-                badgeColor = Ui.Accent;
+                badgeColor = Ui.AccentText;
                 boldBadge = true;
             }
             else
@@ -3446,7 +3526,7 @@ namespace yolotest
                         else
                         {
                             badge = "正常·无缺陷";
-                            badgeColor = Ui.Accent;
+                            badgeColor = Ui.AccentText;
                         }
                         break;
                     case DetectItemStatus.Failed:

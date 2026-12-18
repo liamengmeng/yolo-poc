@@ -704,7 +704,7 @@ namespace yolotest
             {
                 _lblDataSummary.Text = string.Format("✓ 图片 {0} 张 · 已标缺陷 {1} 张({2} 框) · 正常图空标签 {3} 张 · 未标注 {4} 张 → 可去「3. 训练模型」",
                     imgs.Count, labeled, totalBoxes, empty, unlabeled);
-                _lblDataSummary.ForeColor = Ui.Accent;
+                _lblDataSummary.ForeColor = Ui.AccentText;
             }
 
             DatasetManager.NotifyCountsInvalidated();
@@ -906,7 +906,7 @@ namespace yolotest
                                     ? "✓ 已合并进数据集「" + mergeDisplayName + "」；直接去「3. 训练模型」即可训练"
                                     : "✓ 已生成并合并进数据集「" + mergeDisplayName + "」；可点「核对并修改标注框」或直接去训练";
                             }
-                            _lblPseudoStatus.ForeColor = Ui.Accent;
+                            _lblPseudoStatus.ForeColor = Ui.AccentText;
                             RunScan();
                         }
                         else

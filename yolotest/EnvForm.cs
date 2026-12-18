@@ -600,7 +600,7 @@ namespace yolotest
                 hasNv ? "CUDA 12.6" : "-",
                 gpuDesc,
             });
-            gpuItem.ForeColor = gpuBad ? Ui.Danger : (hasNv && cuda && archOk ? Ui.Accent : Ui.Muted);
+            gpuItem.ForeColor = gpuBad ? Ui.Danger : (hasNv && cuda && archOk ? Ui.AccentText : Ui.Muted);
             _list.Items.Add(gpuItem);
 
             SetBusy(false);
@@ -625,7 +625,7 @@ namespace yolotest
                 _lblStatus.Text = missingOptional == 0
                     ? "✓ 运行环境完整，可以直接开始标注、训练和检测！"
                     : "✓ 必需组件已全部就绪（可选加速组件 " + missingOptional + " 项未装，不影响正常训练与检测）。";
-                _lblStatus.ForeColor = Ui.Accent;
+                _lblStatus.ForeColor = Ui.AccentText;
             }
             else
             {
@@ -1783,7 +1783,7 @@ namespace yolotest
             string preview = string.Join("、", names.Take(2));
             if (names.Count > 2) preview += " 等共 " + names.Count + " 个";
             _lblDrop.Text = "已载入：" + preview + "（点下方「安装拖入文件」即可离线安装，不联网）";
-            _lblDrop.ForeColor = Ui.Accent;
+            _lblDrop.ForeColor = Ui.AccentText;
             _dropZone.Invalidate();
             _btnInstallDropped.Enabled = !_busy;
             AppendLog("已载入本地安装包 " + added + " 个（合计 " + _droppedWheels.Count + " 个），点「安装拖入文件」即可离线安装。");

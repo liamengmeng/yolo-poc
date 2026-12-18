@@ -377,7 +377,7 @@ namespace yolotest
                     "图片 {0} 张  ·  标注 {1} 个（人工 {2}）  ·  待检 {3} 张{4}",
                     c.ImageCount, c.LabelCount, c.ManualCount, c.PendingCount,
                     c.HasClassesFile ? "  ·  classes.txt ✓" : "");
-                _lblDsCounts.ForeColor = Ui.Accent;
+                _lblDsCounts.ForeColor = Ui.AccentText;
 
                 _btnDsPick.Text = "切换数据集";
                 _btnDsPick.Kind = UiButtonKind.Secondary;

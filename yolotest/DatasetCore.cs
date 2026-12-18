@@ -40,6 +40,7 @@ namespace yolotest
         public const string SubPseudo = "伪标签";
         public const string SubDetectOut = "检测结果";
         public const string SubDetectStaging = "检测暂存";
+        public const string SubDetectConf = "检测置信度";
         public const string SubMigrationLogs = "迁移报告";
         public const string ManualListFileName = "_人工标注.txt";
 
@@ -115,6 +116,7 @@ namespace yolotest
         public static string PseudoWorkDir { get { return HasRoot ? Path.Combine(WorkspaceDir, SubPseudo) : null; } }
         public static string DetectWorkDir { get { return HasRoot ? Path.Combine(WorkspaceDir, SubDetectOut) : null; } }
         public static string DetectStagingDir { get { return HasRoot ? Path.Combine(WorkspaceDir, SubDetectStaging) : null; } }
+        public static string DetectConfDir { get { return HasRoot ? Path.Combine(WorkspaceDir, SubDetectConf) : null; } }
         public static string MigrationLogDir { get { return HasRoot ? Path.Combine(WorkspaceDir, SubMigrationLogs) : null; } }
 
         public static void InitializeOnStartup()

@@ -1165,7 +1165,7 @@ namespace yolotest
             {
                 Text = "数据安全承诺：只复制不移动、不删除旧目录，同名不同内容文件自动改名保留绝不覆盖；点「取消」不做任何改动。",
                 Font = Ui.Font(8.5F),
-                ForeColor = Ui.Accent,
+                ForeColor = Ui.AccentText,
                 BackColor = Color.Transparent,
                 AutoEllipsis = true,
                 AutoSize = false,
@@ -1255,7 +1255,7 @@ namespace yolotest
             _lblHero = new Label
             {
                 Font = Ui.Font(9.5F, FontStyle.Bold),
-                ForeColor = Ui.Accent,
+                ForeColor = Ui.AccentText,
                 BackColor = Color.Transparent,
                 AutoEllipsis = true,
                 AutoSize = false,
@@ -1402,7 +1402,7 @@ namespace yolotest
                     "预计复制 {0} 个文件（图片 {1} · 标注 {2} · 待检 {3} · 伪标签 {4}）｜重复跳过 {5} · 冲突改名 {6} · 登记人工 {7}",
                     p.TotalCopyCount, p.CopyImages, p.CopyLabels, p.CopyPending, p.CopyPseudo,
                     p.SkipDuplicates, p.ConflictRenames, p.ManualStemsToRegister.Count);
-                _lblHero.ForeColor = p.ConflictRenames > 0 ? Ui.Warning : Ui.Accent;
+                _lblHero.ForeColor = p.ConflictRenames > 0 ? Ui.Warning : Ui.AccentText;
             }
 
             StringBuilder sb = new StringBuilder();
@@ -1477,7 +1477,7 @@ namespace yolotest
             {
                 Text = hasErr ? "迁移完成（存在告警或部分复制失败）" : "✓ 已迁移到单数据集文件夹（旧目录完好保留）",
                 Font = Ui.Font(12.5F, FontStyle.Bold),
-                ForeColor = hasErr ? Ui.Warning : Ui.Accent,
+                ForeColor = hasErr ? Ui.Warning : Ui.AccentText,
                 BackColor = Color.Transparent,
                 AutoSize = true,
                 Location = new Point(22, 16),

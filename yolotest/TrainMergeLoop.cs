@@ -1508,7 +1508,7 @@ namespace yolotest
             _lblSummaryHero = new Label
             {
                 Font = Ui.Font(9.5F, FontStyle.Bold),
-                ForeColor = Ui.Accent,
+                ForeColor = Ui.AccentText,
                 BackColor = Color.Transparent,
                 AutoEllipsis = true,
                 AutoSize = false,
@@ -1649,7 +1649,7 @@ namespace yolotest
                 _lblSummaryHero.Text = string.Format(
                     "已核对 {0} 张均无需新写入（已在训练集跳过 {1} 张 · 已有标注保护跳过 {2} 张 · 跳过未核对 {3} 张）",
                     p.VerifiedCount, p.SkipAlreadyInTrainCount, p.SkipProtectedLabelCount, p.SkipUnverifiedCount);
-                _lblSummaryHero.ForeColor = Ui.Accent;
+                _lblSummaryHero.ForeColor = Ui.AccentText;
             }
             else
             {
@@ -1657,7 +1657,7 @@ namespace yolotest
                     "拟合并 {0} 张（新增图 {1} · 新增标 {2} · 更新已有标注 {3} · 登记人工 {4} · 改名 {5}）｜跳过未核对 {6} 张",
                     p.ActionableMergeCount, p.NewImageCount, p.NewLabelCount, p.UpdateLabelCount,
                     p.RegisterManualCount, p.RenameCount, p.SkipUnverifiedCount);
-                _lblSummaryHero.ForeColor = Ui.Accent;
+                _lblSummaryHero.ForeColor = Ui.AccentText;
             }
 
             if (p.TargetHasClassesFile)
@@ -1727,7 +1727,7 @@ namespace yolotest
             {
                 Text = hasErrors ? "合并完成（部分项有告警或失败）" : "✓ 已合并到训练集",
                 Font = Ui.Font(13F, FontStyle.Bold),
-                ForeColor = hasErrors ? Ui.Warning : Ui.Accent,
+                ForeColor = hasErrors ? Ui.Warning : Ui.AccentText,
                 BackColor = Color.Transparent,
                 AutoSize = true,
                 Location = new Point(22, 16),

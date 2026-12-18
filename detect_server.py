@@ -57,12 +57,22 @@ def _as_float(val, default):
         return default
 
 
+def _weights_stamp(path):
+    """权重文件指纹 (修改时间, 大小)：同路径 best.pt 被重新部署后，常驻进程据此自动重载新模型。"""
+    try:
+        st = os.stat(path)
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
 def main():
     default_batch = max(1, _as_int(os.environ.get("YOLO_BATCH"), D.DEFAULT_BATCH))
     default_blank_filter = _as_bool(os.environ.get("YOLO_BLANK_FILTER"), False)
     default_vis = _as_bool(os.environ.get("YOLO_SERVER_VIS"), False)
 
     cur_weights = D.pick_weights()
+    cur_stamp = _weights_stamp(cur_weights)
     model = D.load_model(cur_weights)
     cur_device = D.pick_device(model, weights=cur_weights)
     # 按实际推理 batch 预热：消掉首次加载/cuDNN workspace/TensorRT 分配与 stdout 杂散日志
@@ -104,12 +114,15 @@ def main():
                 # 请求里带了 model 字段时按它切换模型：非空 = 指定路径，空/null = 回默认模型；
                 # 没带该字段则沿用当前模型。先加载并同 batch 预热成功再替换，失败不影响旧模型。
                 weights = (req.get("model") or D.pick_weights()) if "model" in req else cur_weights
-                if weights != cur_weights:
+                new_stamp = _weights_stamp(weights)
+                # 路径变了，或同一路径的 best.pt 被重新部署（修改时间/大小变了）→ 重载模型，
+                # 这样在训练页点「部署」后，检测页下一次识别直接生效，无需重启工作台
+                if weights != cur_weights or new_stamp != cur_stamp:
                     new_model = D.load_model(weights)
                     new_device = D.pick_device(new_model, req_device, weights=weights)
                     D.warmup_model(new_model, new_device, batch_size=batch_size, fp16=fp16,
                                    rounds=1, weights=weights)
-                    model, cur_weights, cur_device = new_model, weights, new_device
+                    model, cur_weights, cur_device, cur_stamp = new_model, weights, new_device, new_stamp
 
                 run_device = D.pick_device(model, req_device, weights=cur_weights) if req_device is not None else cur_device
 

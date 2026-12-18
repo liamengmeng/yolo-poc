@@ -148,7 +148,7 @@ namespace yolotest
                      ControlStyles.ResizeRedraw |
                      ControlStyles.Selectable, true);
             TabStop = true;
-            BackColor = Color.FromArgb(30, 30, 30);
+            BackColor = Ui.ViewerBg;
         }
 
         /// <summary>中止当前未完成的画框/拖拽操作，避免切图或切换模式留下半成品</summary>

@@ -45,6 +45,7 @@ namespace yolotest
         private bool _pendingDatasetSyncAfterRun;
         private readonly System.Windows.Forms.Timer _presetTimer = new System.Windows.Forms.Timer { Interval = 350 };
         private ToolTip _tip;
+        private CheckBox chkAutoDeploy;   // 训练完成后自动部署到检测页
 
         /// <summary>是否正在训练（主窗口关闭前用来确认）</summary>
         public bool IsTraining { get { return _running; } }
@@ -76,8 +77,22 @@ namespace yolotest
             btnStart.Enabled = false;   // 等训练服务 ready 后才允许开始
             btnCancel.Enabled = false;
 
+            // 训练完成自动部署勾选框：省掉「训练完还要再点部署」这一步，默认勾选
+            chkAutoDeploy = new CheckBox
+            {
+                Text = "训练完成后自动部署到检测页",
+                AutoSize = true,
+                Checked = true,
+                BackColor = Color.Transparent,
+                ForeColor = Ui.TextSecondary,
+                Font = Ui.Font(9f),
+                Location = new Point(468, 753),
+                Anchor = AnchorStyles.Bottom | AnchorStyles.Left,
+            };
+            Controls.Add(chkAutoDeploy);
+
             // 下拉默认值（稍后可能被上次保存的设置覆盖）
-            cboModel.SelectedItem = "yolo26l";
+            cboModel.SelectedItem = "yolo11n";
             cboImgsz.SelectedIndex = 0;
             cboDevice.SelectedIndex = 0;
             cboOptimizer.SelectedIndex = 0;
@@ -303,6 +318,8 @@ namespace yolotest
                 "· 查全 R：真实缺陷里找到了多少（越高漏检越少）\n" +
                 "· mAP50：综合准确度（0~1，越高越好），最高那一轮会自动保存成最佳权重 best.pt");
             _tip.SetToolTip(btnDeploy, "把本次训练出的最佳权重 best.pt 复制到检测页默认权重目录，点完即可去「4. 缺陷检测」使用");
+            if (chkAutoDeploy != null)
+                _tip.SetToolTip(chkAutoDeploy, "勾上后：训练一结束就把 best.pt 自动部署到检测页，不用再手动点「部署到检测页」；\n取消勾选则训练完只保存权重，由你手动决定是否部署。");
             _tip.SetToolTip(btnExport, "把 best.pt 导出为 ONNX / OpenVINO 格式，供无独显电脑或工控机加速推理（常规在本机检测无需导出）");
             _tip.SetToolTip(btnOpenWork, "打开本次训练结果文件夹（内含最佳权重 best.pt、曲线图 results.png 与日志）");
             _tip.SetToolTip(btnStart, "自动拆分训练集与验证集、切块并开始训练，完成后生成最优权重 best.pt");
@@ -656,7 +673,7 @@ namespace yolotest
                 {
                     _hw = m.ContainsKey("hw") ? m["hw"] as Dictionary<string, object> : null;
                     lblHw.Text = FormatHw(_hw);
-                    lblHw.ForeColor = Ui.Accent;
+                    lblHw.ForeColor = Ui.AccentText;
                     LogEnv(_hw, stage == "hw");
                     PopulateDeviceCombo(_hw);
                     if (!_serviceReady)
@@ -825,9 +842,20 @@ namespace yolotest
                     }
                     AppendLog("最佳权重 best.pt（所有轮次中验证集成绩最好的那版模型）：" + _best);
                     AppendLog("输出目录：" + _workDir + "（runs\\train 下有 results.png、混淆矩阵、PR 曲线）");
-                    AppendLog("下一步：点左下角「部署到检测页」，然后切到左侧「4. 缺陷检测」试试识别效果！");
-                    lblResult.Text = string.Format("✓ 完成 · mAP50 {0:F3}（最佳第 {1} 轮）· 下一步点左侧「部署到检测页」", map50, bestEp);
-                    lblEta.Text = "训练完成！下一步：点左下角「部署到检测页」→ 去「4. 缺陷检测」查新图";
+                    if (chkAutoDeploy != null && chkAutoDeploy.Checked && !string.IsNullOrEmpty(_best))
+                    {
+                        AppendLog("已勾选「训练完成后自动部署到检测页」，正在部署 best.pt …");
+                        DeployBest(false);
+                    }
+                    else
+                    {
+                        AppendLog("下一步：点左下角「部署到检测页」，然后切到左侧「4. 缺陷检测」试试识别效果！");
+                    }
+                    lblResult.Text = string.Format("✓ 完成 · mAP50 {0:F3}（最佳第 {1} 轮）· {2}", map50, bestEp,
+                        (chkAutoDeploy != null && chkAutoDeploy.Checked) ? "已自动部署，可去「4. 缺陷检测」试用" : "下一步点左侧「部署到检测页」");
+                    lblEta.Text = (chkAutoDeploy != null && chkAutoDeploy.Checked)
+                        ? "训练完成并已自动部署！可去「4. 缺陷检测」查新图"
+                        : "训练完成！下一步：点左下角「部署到检测页」→ 去「4. 缺陷检测」查新图";
                     if (_pendingDatasetSyncAfterRun)
                     {
                         _pendingDatasetSyncAfterRun = false;
@@ -1043,7 +1071,7 @@ namespace yolotest
                 {
                     int n = I(kv.Value);
                     totalBoxes += n;
-                    string warn = n < 5 ? "   ← 框数过少，该类几乎学不会" : "";
+                    string warn = n < 30 ? "   ← 框数偏少（建议 ≥50 个，否则该类学不好；可合并类别或补标图片）" : "";
                     AppendLog("  类别 " + ClassNames.Display(clsNames, I(kv.Key)) + "：" + n + " 个框" + warn);
                 }
                 if (!ClassNames.Exists(txtLabels.Text))
@@ -1068,7 +1096,7 @@ namespace yolotest
             {
                 lblStatus.Text = string.Format("✓ 图片 {0} 张 · 有标注 {1} 张({2} 框) · 正常图空标签 {3} 张 · 未标注 {4} 张",
                     dirImages, labeled, totalBoxes, emptyCnt, unlabeledCnt);
-                lblStatus.ForeColor = Ui.Accent;
+                lblStatus.ForeColor = Ui.AccentText;
                 lblEta.Text = "数据就绪！可直接点右下角「开始训练模型」（完成后产出权重 best.pt）";
             }
             else
@@ -1506,9 +1534,15 @@ namespace yolotest
 
         private void btnDeploy_Click(object sender, EventArgs e)
         {
+            DeployBest(true);
+        }
+
+        /// <summary>把本次最佳权重复制到检测页默认权重目录；confirm=true 时先弹窗确认（手动点按钮），自动部署传 false。</summary>
+        private void DeployBest(bool confirm)
+        {
             if (string.IsNullOrEmpty(_best)) return;
             string weightsDir = Cfg("YoloWeightsDir", DefaultWeightsDir);
-            if (MessageBox.Show(this,
+            if (confirm && MessageBox.Show(this,
                     "将把本次训练的权重复制到检测页使用的权重目录：\n" + weightsDir +
                     "\n\n将覆盖：best.pt" + (_onnx != null && File.Exists(_onnx) ? "、best.onnx" : "") +
                     "\n检测页下次识别即启用新模型。继续？",

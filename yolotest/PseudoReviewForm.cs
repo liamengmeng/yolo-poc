@@ -151,7 +151,7 @@ namespace yolotest
             };
             _lblEdit = new Label
             {
-                Text = "", Font = Ui.Font(9.5F), ForeColor = Ui.Accent,
+                Text = "", Font = Ui.Font(9.5F), ForeColor = Ui.AccentText,
                 BackColor = Color.Transparent, AutoSize = true, Location = new Point(660, 16),
             };
 

@@ -4,6 +4,7 @@ using System.Drawing;
 using System.Globalization;
 using System.IO;
 using System.Text;
+using System.Web.Script.Serialization;
 
 namespace yolotest
 {
@@ -348,6 +349,135 @@ namespace yolotest
             {
                 File.WriteAllText(p, string.Join("\n", lines) + "\n", Utf8NoBom);
             }
+        }
+    }
+
+    /// <summary>
+    /// 检测置信度旁路存储：YOLO 标注 .txt 只有 5 列（类别 + 归一化框），不含置信度。
+    /// 为了重新打开图片/重启软件后识别框角标仍显示置信度，把「框 + 置信度」写入
+    /// 数据集 .工作区/检测置信度/ 下的 json，读取 .txt 时按几何位置回填到 DetBox.conf。
+    /// </summary>
+    public static class DetConfStore
+    {
+        public class Entry
+        {
+            public int c { get; set; }      // 类别
+            public double x { get; set; }   // 归一化中心 x
+            public double y { get; set; }   // 归一化中心 y
+            public double w { get; set; }   // 归一化宽
+            public double h { get; set; }   // 归一化高
+            public double s { get; set; }   // 置信度
+        }
+
+        private static readonly UTF8Encoding Utf8NoBom = new UTF8Encoding(false);
+
+        /// <summary>旁路文件路径：.工作区/检测置信度/&lt;标注文件名&gt;_&lt;全路径哈希&gt;.json</summary>
+        public static string PathFor(string labelTxtPath)
+        {
+            if (string.IsNullOrEmpty(labelTxtPath)) return null;
+            string dir = DatasetManager.DetectConfDir;
+            if (string.IsNullOrEmpty(dir)) return null;
+            string full;
+            try { full = Path.GetFullPath(labelTxtPath); } catch { full = labelTxtPath; }
+            string stem = Path.GetFileNameWithoutExtension(full);
+            if (string.IsNullOrEmpty(stem)) return null;
+            return Path.Combine(dir, stem + "_" + ShortHash(full.ToLowerInvariant()) + ".json");
+        }
+
+        private static string ShortHash(string s)
+        {
+            unchecked
+            {
+                uint h = 2166136261u;
+                for (int i = 0; i < s.Length; i++)
+                {
+                    h ^= s[i];
+                    h *= 16777619u;
+                }
+                return h.ToString("x8", CultureInfo.InvariantCulture);
+            }
+        }
+
+        /// <summary>保存置信度（只存 conf &gt; 0 的框；一个都没有则删除旧旁路文件）</summary>
+        public static void Save(string labelTxtPath, IList<DetBox> boxes, int imgW, int imgH)
+        {
+            string p = PathFor(labelTxtPath);
+            if (string.IsNullOrEmpty(p)) return;
+            try
+            {
+                List<Entry> list = new List<Entry>();
+                if (boxes != null && imgW > 0 && imgH > 0)
+                {
+                    for (int i = 0; i < boxes.Count; i++)
+                    {
+                        DetBox b = boxes[i];
+                        if (b == null || b.conf <= 0.0) continue;
+                        double x1 = Math.Min(b.x1, b.x2), x2 = Math.Max(b.x1, b.x2);
+                        double y1 = Math.Min(b.y1, b.y2), y2 = Math.Max(b.y1, b.y2);
+                        list.Add(new Entry
+                        {
+                            c = Math.Max(0, b.cls),
+                            x = (x1 + x2) / 2.0 / imgW,
+                            y = (y1 + y2) / 2.0 / imgH,
+                            w = (x2 - x1) / imgW,
+                            h = (y2 - y1) / imgH,
+                            s = b.conf,
+                        });
+                    }
+                }
+                if (list.Count == 0)
+                {
+                    if (File.Exists(p)) File.Delete(p);
+                    return;
+                }
+                string dir = Path.GetDirectoryName(p);
+                if (!string.IsNullOrEmpty(dir)) DatasetManager.EnsureWorkspaceSubdir(dir);
+                File.WriteAllText(p, new JavaScriptSerializer().Serialize(list), Utf8NoBom);
+            }
+            catch { }
+        }
+
+        /// <summary>按几何位置把旁路里的置信度回填到从 .txt 读出的框（同类且 IoU ≥ 0.6）</summary>
+        public static void Attach(string labelTxtPath, IList<DetBox> boxes, int imgW, int imgH)
+        {
+            if (boxes == null || boxes.Count == 0 || imgW <= 0 || imgH <= 0) return;
+            string p = PathFor(labelTxtPath);
+            if (string.IsNullOrEmpty(p) || !File.Exists(p)) return;
+            try
+            {
+                List<Entry> list = new JavaScriptSerializer().Deserialize<List<Entry>>(File.ReadAllText(p, Encoding.UTF8));
+                if (list == null || list.Count == 0) return;
+                bool[] used = new bool[list.Count];
+                for (int i = 0; i < boxes.Count; i++)
+                {
+                    DetBox b = boxes[i];
+                    if (b == null || b.conf > 0.0) continue;
+                    double x1 = Math.Min(b.x1, b.x2) / imgW, x2 = Math.Max(b.x1, b.x2) / imgW;
+                    double y1 = Math.Min(b.y1, b.y2) / imgH, y2 = Math.Max(b.y1, b.y2) / imgH;
+                    int best = -1;
+                    double bestIou = 0.6;
+                    for (int k = 0; k < list.Count; k++)
+                    {
+                        if (used[k]) continue;
+                        Entry e = list[k];
+                        if (e == null || e.c != Math.Max(0, b.cls)) continue;
+                        double ex1 = e.x - e.w / 2.0, ex2 = e.x + e.w / 2.0;
+                        double ey1 = e.y - e.h / 2.0, ey2 = e.y + e.h / 2.0;
+                        double ix = Math.Max(0.0, Math.Min(x2, ex2) - Math.Max(x1, ex1));
+                        double iy = Math.Max(0.0, Math.Min(y2, ey2) - Math.Max(y1, ey1));
+                        double inter = ix * iy;
+                        double ua = (x2 - x1) * (y2 - y1) + e.w * e.h - inter;
+                        double iou = ua > 0 ? inter / ua : 0;
+                        if (iou > bestIou) { bestIou = iou; best = k; }
+                    }
+                    if (best >= 0)
+                    {
+                        b.conf = list[best].s;
+                        used[best] = true;
+                    }
+                }
+            }
+            catch { }
         }
     }
 }

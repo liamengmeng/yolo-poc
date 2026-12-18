@@ -191,9 +191,9 @@ def tile_dataset(src_img, src_lbl, out, names, tile=640, overlap=128,
         base = lf[:-4]
         path = find_image(src_img, base)
         split = "val" if base in val_images else "train"
-        with Image.open(path) as img:
-            w, h = img.size
-            boxes = read_boxes(os.path.join(src_lbl, lf), w, h)
+        img = Image.open(path)
+        w, h = img.size
+        boxes = read_boxes(os.path.join(src_lbl, lf), w, h)
 
         kept_pos = kept_neg = 0
         for ty in positions(h, tile, stride):
@@ -217,9 +217,9 @@ def tile_dataset(src_img, src_lbl, out, names, tile=640, overlap=128,
                     continue
 
                 name = f"{base}_x{tx}_y{ty}"
-                with Image.open(path) as im2:
-                    im2.crop((tx, ty, tx + tile, ty + tile)).save(
-                        os.path.join(out, "images", split, name + ".png"))
+                # 整图只解码一次：直接复用外层已打开的 img 裁剪，避免每个保留块重复 Image.open 解码 5120x5120 PNG
+                img.crop((tx, ty, tx + tile, ty + tile)).save(
+                    os.path.join(out, "images", split, name + ".png"))
                 with open(os.path.join(out, "labels", split, name + ".txt"), "w", encoding="utf-8") as f:
                     for b in tile_boxes:
                         f.write("%d %.6f %.6f %.6f %.6f\n" % b)
@@ -228,6 +228,7 @@ def tile_dataset(src_img, src_lbl, out, names, tile=640, overlap=128,
                 stats["boxes"] += len(tile_boxes)
         stats["per_image"].append({"image": base, "split": split,
                                    "boxes": len(boxes), "pos": kept_pos, "neg": kept_neg})
+        img.close()
         if on_progress is not None:
             try:
                 on_progress({"done": idx, "total": total_images, "image": base,

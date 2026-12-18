@@ -122,7 +122,7 @@ namespace yolotest
             this.lblHw.AutoEllipsis = true;
             this.lblHw.BackColor = System.Drawing.Color.Transparent;
             this.lblHw.Font = yolotest.Ui.Font(9F);
-            this.lblHw.ForeColor = yolotest.Ui.Accent;
+            this.lblHw.ForeColor = yolotest.Ui.AccentText;
             this.lblHw.Location = new System.Drawing.Point(500, 15);
             this.lblHw.Name = "lblHw";
             this.lblHw.Size = new System.Drawing.Size(474, 20);
