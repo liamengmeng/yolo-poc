@@ -1,0 +1,5 @@
+path: D:/01workspace/yolo-poc/train_runs/ui_opt_20261217_yolo11n\tiled
+train: images/train
+val: images/val
+nc: 1
+names: ['class0']
