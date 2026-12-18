@@ -28,7 +28,9 @@ Windows 桌面版（C# WinForms）+ Python/YOLO 推理训练管线，用于光�
 
 ## 未入库的大文件
 
+详见 `docs/未入库大文件说明.md`（含清单、大小与恢复方式）：
+
 - `数据集/图片` 118 张原图（约 3.3 GB）
 - `train_runs/` 各次训练的 tiled 切片（约 3.0 GB）
-- `.venv/` 虚拟环境、`yolo*.pt` 预训练权重、旧模型权重（`runs/poc/old_weights/`）
+- `.venv/` 虚拟环境（约 7.2 GB）、`yolo*.pt` 预训练权重、旧模型权重（`runs/poc/old_weights/`）、`检测结果/`（约 90 MB）
 - 受 Gitee 免费仓库 1 GB 容量与单文件 100 MB 限制，这些文件仅保留在本地。
