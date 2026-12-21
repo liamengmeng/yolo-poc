@@ -385,14 +385,14 @@ namespace yolotest
                 tip.SetToolTip(cboPreset,
                     "推理模式预设（记住上次选择）：\n" +
                     "· 均衡（默认）：零精度损失，配合后台预读流水线提升批量速度；\n" +
-                    "· 极速：自动跳过纯黑背景切片 + batch=32，显著提速（极微弱暗缺陷有轻微漏检风险）；\n" +
+                    "· 极速：自动跳过纯黑背景切片 + 定形 batch=16，显著提速（极微弱暗缺陷有轻微漏检风险）；\n" +
                     "· 高召回：WBF 融合 + 水平翻转 TTA + 跨块共识提权，检出更多但耗时约增加一倍。");
             tip.SetToolTip(btnSetRoi, "可选提速：在左图上拉出一个绿色方框，以后只检测框内区域（自动记住，速度约快 3 倍）。");
             tip.SetToolTip(btnClearRoi, "清除已保存的绿色检测区域，恢复检查整张图片。");
             tip.SetToolTip(btnDetect, "逐张检测待检图片并实时出结果；已有标注或已编辑过的图片会自动受保护跳过，不会被覆盖。");
             tip.SetToolTip(btnStop, "停止当前批量检测（等待当前这一张完成后停下，已完成的结果和你的标注修改会保留）。");
             tip.SetToolTip(btnRedetectCurrent, "只用当前模型与检测区域重新检测当前界面这一张图，其余图片保持不变；若当前图已有人工标注会先弹窗确认。");
-            tip.SetToolTip(btnRedetectAll, "清空尚未人工标注的检测结果并从头重测（已标注或已改框的图片会自动跳过受保护）。");
+            tip.SetToolTip(btnRedetectAll, "重新检测全部未受人工标注保护的图片（若全部图都已有人工标注，会弹窗询问是否仅替换界面框重检，不删磁盘 .txt）。");
             tip.SetToolTip(chkHideAnnotated, "开启后右侧清单和翻页只显示尚未在「数据集/标注」中标注的图片；批量检测和「合并到训练集」仍按全部图片处理。");
             tip.SetToolTip(lstImages, "显示每张图片的检测与标注状态；点击任意一行可切换查看（切走前会自动保存改动）。");
             tip.SetToolTip(lstDetections, "点击任意一条缺陷记录，左侧大图会自动放大定位到该缺陷处。");
@@ -680,7 +680,7 @@ namespace yolotest
             if (!_detecting && _items.Count > 0)
             {
                 string tipText = _preset == "fast"
-                    ? "已切换为「极速」模式（跳过纯黑背景切片 + batch=32），可点「重检当前图」或「重新检测全部」生效"
+                    ? "已切换为「极速」模式（跳过纯黑背景切片 + 定形 batch=16），可点「重检当前图」或「重新检测全部」生效"
                     : (_preset == "recall"
                         ? "已切换为「高召回」模式（WBF + 水平翻转 TTA + 跨块共识），可点「重检当前图」或「重新检测全部」生效"
                         : "已切换为「均衡」模式（默认零精度损失），可点「重检当前图」或「重新检测全部」生效");
@@ -1515,6 +1515,10 @@ namespace yolotest
                             if (read.Result.StartsWith("{") && read.Result.Contains("\"ready\""))
                             {
                                 _workerReady = true;
+                                AppendTimingLogLine(string.Format(CultureInfo.InvariantCulture,
+                                    "{0} | 服务就绪 | {1}{2}",
+                                    DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
+                                    read.Result.Trim(), Environment.NewLine));
                                 return;
                             }
                         }
@@ -2980,13 +2984,14 @@ namespace yolotest
             btnStop.Enabled = false;
             btnStop.Text = "停止检测";
             btnRedetectCurrent.Enabled = CurrentItem != null;
+            // 空闲态始终允许点击「重新检测全部」：有图且可重检直接跑，无图或全受保护时点击必给明确状态提示/确认，绝不静默失效
+            btnRedetectAll.Enabled = true;
 
             int total = _items.Count;
             if (total == 0)
             {
                 btnDetect.Text = "开始检测缺陷";
                 btnDetect.Enabled = true;
-                btnRedetectAll.Enabled = false;
                 return;
             }
 
@@ -3001,20 +3006,16 @@ namespace yolotest
             {
                 btnDetect.Text = "开始检测缺陷";
                 btnDetect.Enabled = true;
-                btnRedetectAll.Enabled = _items.Any(x => x.Status != DetectItemStatus.Pending);
             }
             else if (needsDetect > 0)
             {
                 btnDetect.Text = string.Format("补检未完成 ({0})", needsDetect);
                 btnDetect.Enabled = true;
-                btnRedetectAll.Enabled = true;
             }
             else
             {
-                bool anyRedetectable = _items.Any(x => !x.IsAnnotationProtected);
                 btnDetect.Text = "重新检测";
-                btnDetect.Enabled = anyRedetectable;
-                btnRedetectAll.Enabled = anyRedetectable;
+                btnDetect.Enabled = true;
             }
         }
 
@@ -3022,13 +3023,81 @@ namespace yolotest
 
         private void btnDetect_Click(object sender, EventArgs e)
         {
+            if (_detecting)
+            {
+                SetStatus("正在检测中，请等待当前批次完成或先点「停止检测」");
+                return;
+            }
+            if (_items.Count == 0)
+            {
+                SetStatus("请先点「载入待检」或选择待检图片/文件夹", true);
+                return;
+            }
             bool anyNeedsDetect = _items.Any(x => x.NeedsDetect);
-            StartBatchDetect(!anyNeedsDetect && _items.Count > 0);
+            if (!anyNeedsDetect)
+            {
+                TriggerRedetectAll();
+                return;
+            }
+            viewer.CancelActiveEdit();
+            StartBatchDetect(false);
         }
 
         private void btnRedetectAll_Click(object sender, EventArgs e)
         {
-            StartBatchDetect(true);
+            TriggerRedetectAll();
+        }
+
+        private void TriggerRedetectAll()
+        {
+            if (_detecting)
+            {
+                SetStatus("正在检测中，请等待当前批次完成或先点「停止检测」");
+                return;
+            }
+            if (_items.Count == 0)
+            {
+                SetStatus("请先点「载入待检」或选择待检图片/文件夹，再点「重新检测全部」", true);
+                return;
+            }
+
+            int protectedCount = 0;
+            int unprotectedCount = 0;
+            for (int i = 0; i < _items.Count; i++)
+            {
+                if (_items[i].IsAnnotationProtected) protectedCount++;
+                else unprotectedCount++;
+            }
+
+            if (unprotectedCount > 0)
+            {
+                viewer.CancelActiveEdit();
+                StartBatchDetect(true, -1, false);
+                return;
+            }
+
+            SetStatus(string.Format("全部 {0} 张图片均已有人工标注或已修改（默认受保护），请确认是否仍要按当前模型重检全部…", protectedCount));
+            DialogResult ans = MessageBox.Show(
+                this,
+                string.Format(
+                    "当前列表中的全部 {0} 张图片均已有人工标注（或已编辑/标正常），默认受保护不会被自动覆盖。\n\n" +
+                    "是否仍要使用当前模型与参数重新检测全部 {0} 张？\n\n" +
+                    "说明：\n" +
+                    "· 点「确定」：用新检测结果替换界面上的框，便于对比新模型/新模式效果（不会删除磁盘上已有的标注 .txt 文件，除非你之后再次保存）；\n" +
+                    "· 点「取消」：不做任何改动，保留全部现有标注。",
+                    protectedCount),
+                "重新检测全部",
+                MessageBoxButtons.OKCancel,
+                MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2);
+            if (ans != DialogResult.OK)
+            {
+                SetStatus(string.Format("已取消重新检测全部：保留全部 {0} 张现有人工标注（如需只测一张可点「重检当前图」）", protectedCount));
+                return;
+            }
+
+            viewer.CancelActiveEdit();
+            StartBatchDetect(true, -1, true);
         }
 
         private void btnRedetectCurrent_Click(object sender, EventArgs e)
@@ -3065,9 +3134,23 @@ namespace yolotest
             SetStatus("正在停止检测，等待当前这一张完成…（已完成的结果和已编辑标注会保留）");
         }
 
-        private async void StartBatchDetect(bool redetectAll, int singleTargetIndex = -1)
+        private static bool TryRestoreProtectedSnapshot(
+            Dictionary<int, DetectItemSnapshot> snaps, int idx, DetectImageItem item)
         {
-            if (_detecting) return;
+            if (snaps == null || item == null) return false;
+            DetectItemSnapshot snap;
+            if (!snaps.TryGetValue(idx, out snap) || snap == null) return false;
+            RestoreItemSnapshot(item, snap);
+            return true;
+        }
+
+        private async void StartBatchDetect(bool redetectAll, int singleTargetIndex = -1, bool includeProtected = false)
+        {
+            if (_detecting)
+            {
+                SetStatus("正在检测中，请等待当前批次完成或先点「停止检测」");
+                return;
+            }
             if (_items.Count == 0)
             {
                 SetStatus("请先点「载入待检」或选择待检图片/文件夹", true);
@@ -3076,7 +3159,10 @@ namespace yolotest
 
             bool singleMode = singleTargetIndex >= 0;
             if (singleMode && singleTargetIndex >= _items.Count)
+            {
+                SetStatus("当前选中图片无效，请重新选择后再试", true);
                 return;
+            }
 
             string py = AppEnv.PythonExe;
             string script = AppEnv.DetectScript;
@@ -3090,10 +3176,7 @@ namespace yolotest
             List<int> targets = new List<int>();
             int protectedSkipped = 0;
             DetectItemSnapshot singleSnapshot = null;
-            string singleError = null;
-            bool singleCancelled = false;
-            bool singleSucceeded = false;
-            bool singleUserTookOver = false;
+            Dictionary<int, DetectItemSnapshot> protectedSnapshots = null;
 
             if (singleMode)
             {
@@ -3108,12 +3191,20 @@ namespace yolotest
             }
             else if (redetectAll)
             {
+                if (includeProtected)
+                    protectedSnapshots = new Dictionary<int, DetectItemSnapshot>();
                 for (int i = 0; i < _items.Count; i++)
                 {
                     if (_items[i].IsAnnotationProtected)
                     {
-                        protectedSkipped++;
-                        continue;
+                        if (!includeProtected)
+                        {
+                            protectedSkipped++;
+                            continue;
+                        }
+                        protectedSnapshots[i] = CaptureItemSnapshot(_items[i]);
+                        _items[i].HasSavedLabel = false;
+                        _items[i].SavedLabelPath = null;
                     }
                     _items[i].Status = DetectItemStatus.Pending;
                     _items[i].Boxes.Clear();
@@ -3143,7 +3234,7 @@ namespace yolotest
             if (targets.Count == 0)
             {
                 SetStatus(protectedSkipped > 0
-                    ? string.Format("全部 {0} 张均已有人工标注或已修改，已受保护跳过，不会被检测覆盖", protectedSkipped)
+                    ? string.Format("全部 {0} 张均已有人工标注或已修改，已受保护跳过，不会被检测覆盖（点「重新检测全部」可确认强制重检）", protectedSkipped)
                     : "所有图片都已检测完成，如需重测请点「重新检测全部」");
                 UpdateActionButtons();
                 return;
@@ -3157,9 +3248,80 @@ namespace yolotest
             CancellationToken token = _batchCts.Token;
             int batchGen = ++_batchGeneration;
 
+            bool runPendingDatasetRefresh = false;
             _detecting = true;
             UpdateActionButtons();
             UpdateSummaryBar();
+
+            if (!singleMode)
+            {
+                string skipPreview = protectedSkipped > 0 ? string.Format("，自动跳过已标注保护 {0} 张", protectedSkipped) : "";
+                SetStatus(string.Format("已开始{0}：待检测 {1} 张{2}…",
+                    redetectAll ? "重新检测全部" : "检测", targets.Count, skipPreview));
+            }
+
+            try
+            {
+                runPendingDatasetRefresh = await RunBatchDetectCoreAsync(
+                    py, script, redetectAll, singleMode, singleTargetIndex,
+                    targets, protectedSkipped, singleSnapshot, protectedSnapshots,
+                    token, batchGen);
+            }
+            catch (Exception ex)
+            {
+                if (!IsDisposed && batchGen == _batchGeneration)
+                {
+                    if (singleMode && singleSnapshot != null &&
+                        singleTargetIndex >= 0 && singleTargetIndex < _items.Count &&
+                        !_items[singleTargetIndex].IsAnnotationProtected)
+                    {
+                        RestoreItemSnapshot(_items[singleTargetIndex], singleSnapshot);
+                        RefreshImageListItem(singleTargetIndex);
+                    }
+                    else if (protectedSnapshots != null)
+                    {
+                        foreach (KeyValuePair<int, DetectItemSnapshot> kv in protectedSnapshots)
+                        {
+                            if (kv.Key >= 0 && kv.Key < _items.Count && !_items[kv.Key].IsAnnotationProtected &&
+                                (_items[kv.Key].Status == DetectItemStatus.Pending ||
+                                 _items[kv.Key].Status == DetectItemStatus.Detecting))
+                            {
+                                RestoreItemSnapshot(_items[kv.Key], kv.Value);
+                            }
+                        }
+                        lstImages.Invalidate();
+                    }
+                    AppendTimingLogLine(string.Format(CultureInfo.InvariantCulture,
+                        "{0} | 检测异常 | {1}{2}",
+                        DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
+                        ex.ToString().Replace("\r", " ").Replace("\n", " "), Environment.NewLine));
+                    SetStatus("检测过程出现异常（已恢复按钮，可重试）：" + ex.Message, true);
+                }
+            }
+            finally
+            {
+                if (!IsDisposed && batchGen == _batchGeneration)
+                {
+                    _detecting = false;
+                    UpdateSummaryBar();
+                    UpdateActionButtons();
+                }
+            }
+
+            if (runPendingDatasetRefresh && !IsDisposed)
+                OnGlobalDatasetChanged(this, EventArgs.Empty);
+        }
+
+        private async Task<bool> RunBatchDetectCoreAsync(
+            string py, string script, bool redetectAll, bool singleMode, int singleTargetIndex,
+            List<int> targets, int protectedSkipped, DetectItemSnapshot singleSnapshot,
+            Dictionary<int, DetectItemSnapshot> protectedSnapshots,
+            CancellationToken token, int batchGen)
+        {
+            string singleError = null;
+            bool singleCancelled = false;
+            bool singleSucceeded = false;
+            bool singleUserTookOver = false;
 
             ModelItem modelItem = cboModel.SelectedItem as ModelItem;
             string model = modelItem == null ? null : modelItem.Path;
@@ -3249,8 +3411,11 @@ namespace yolotest
                     }
                     else if (!item.IsAnnotationProtected)
                     {
-                        item.Status = DetectItemStatus.Failed;
-                        item.ErrorMessage = missMsg;
+                        if (!TryRestoreProtectedSnapshot(protectedSnapshots, idx, item))
+                        {
+                            item.Status = DetectItemStatus.Failed;
+                            item.ErrorMessage = missMsg;
+                        }
                     }
                     RefreshImageListItem(idx);
                     UpdateSummaryBar();
@@ -3351,7 +3516,7 @@ namespace yolotest
                 }
 
                 if (IsDisposed || batchGen != _batchGeneration)
-                    return;
+                    return false;
 
                 // 竞态保护 2：推理在途期间，若用户已编辑/已保存/标为正常，或正在当前画布拖框，绝不覆盖用户框
                 bool userTookOver = item.IsAnnotationProtected || (idx == _currentIndex && viewer.IsEditingBox);
@@ -3372,8 +3537,11 @@ namespace yolotest
                     }
                     else if (!userTookOver)
                     {
-                        item.Status = DetectItemStatus.Stopped;
-                        item.ErrorMessage = null;
+                        if (!TryRestoreProtectedSnapshot(protectedSnapshots, idx, item))
+                        {
+                            item.Status = DetectItemStatus.Stopped;
+                            item.ErrorMessage = null;
+                        }
                     }
                     else if (item.Status == DetectItemStatus.Detecting)
                     {
@@ -3396,8 +3564,11 @@ namespace yolotest
                     }
                     else if (!userTookOver)
                     {
-                        item.Status = DetectItemStatus.Failed;
-                        item.ErrorMessage = error;
+                        if (!TryRestoreProtectedSnapshot(protectedSnapshots, idx, item))
+                        {
+                            item.Status = DetectItemStatus.Failed;
+                            item.ErrorMessage = error;
+                        }
                     }
                     else if (item.Status == DetectItemStatus.Detecting)
                     {
@@ -3423,8 +3594,11 @@ namespace yolotest
                         }
                         else if (!userTookOver)
                         {
-                            item.Status = DetectItemStatus.Failed;
-                            item.ErrorMessage = "本次检测未返回该图结果";
+                            if (!TryRestoreProtectedSnapshot(protectedSnapshots, idx, item))
+                            {
+                                item.Status = DetectItemStatus.Failed;
+                                item.ErrorMessage = "本次检测未返回该图结果";
+                            }
                         }
                         else if (item.Status == DetectItemStatus.Detecting)
                         {
@@ -3453,8 +3627,15 @@ namespace yolotest
                         {
                             item.Boxes = det.boxes ?? new List<DetBox>();
                             item.PendingNormBoxes = null;
-                            // 若本次是「重检当前图」覆盖原本已保存的人工标注，磁盘 .txt 尚未改写，先不覆写其旧旁路置信度（待用户保存时同步写）
-                            if (!(singleMode && singleSnapshot != null && singleSnapshot.HasSavedLabel))
+                            // 若本次覆盖原本已保存的人工标注，磁盘 .txt 尚未改写，先不覆写其旧旁路置信度（待用户保存时同步写）
+                            bool hadSavedLabel = (singleMode && singleSnapshot != null && singleSnapshot.HasSavedLabel);
+                            if (!hadSavedLabel && protectedSnapshots != null)
+                            {
+                                DetectItemSnapshot pSnap;
+                                if (protectedSnapshots.TryGetValue(idx, out pSnap) && pSnap != null && pSnap.HasSavedLabel)
+                                    hadSavedLabel = true;
+                            }
+                            if (!hadSavedLabel)
                                 SaveConfForItem(item, det.width, det.height);
                             item.DetectedByModel = true;
                             item.AnnotationsModified = false;
@@ -3510,7 +3691,7 @@ namespace yolotest
             }
 
             if (IsDisposed || batchGen != _batchGeneration)
-                return;
+                return false;
 
             bool stoppedByUser = token.IsCancellationRequested;
             if (stoppedByUser && !singleMode)
@@ -3521,7 +3702,8 @@ namespace yolotest
                         (_items[i].Status == DetectItemStatus.Pending ||
                          _items[i].Status == DetectItemStatus.Detecting))
                     {
-                        _items[i].Status = DetectItemStatus.Stopped;
+                        if (!TryRestoreProtectedSnapshot(protectedSnapshots, i, _items[i]))
+                            _items[i].Status = DetectItemStatus.Stopped;
                     }
                 }
                 lstImages.Invalidate();
@@ -3547,15 +3729,10 @@ namespace yolotest
                     ShowImageAt(_currentIndex, false);
             }
 
-            _detecting = false;
-            UpdateSummaryBar();
-            UpdateActionButtons();
-
             if (_pendingDatasetRefreshAfterDetect)
             {
                 _pendingDatasetRefreshAfterDetect = false;
-                OnGlobalDatasetChanged(this, EventArgs.Empty);
-                return;
+                return true;
             }
 
             if (singleMode)
@@ -3564,17 +3741,17 @@ namespace yolotest
                 if (singleError != null)
                 {
                     SetStatus(string.Format("重检当前图失败（已保留原框与原状态）：{0}", singleError), true);
-                    return;
+                    return false;
                 }
                 if (singleCancelled)
                 {
                     SetStatus("已停止重检当前图（已保留原框与原状态）");
-                    return;
+                    return false;
                 }
                 if (singleUserTookOver)
                 {
                     SetStatus(string.Format("重检当前图结束：检测期间你已手动编辑 {0}，已保留你的标注", sItem.FileName));
-                    return;
+                    return false;
                 }
                 string sTook = !string.IsNullOrEmpty(lastTimingSummary) ? lastTimingSummary : FormatCost(sItem.Seconds, sItem.Device);
                 string costPart = string.IsNullOrEmpty(sTook) ? "" : " · " + sTook;
@@ -3583,7 +3760,7 @@ namespace yolotest
                     ? string.Format("✓ 当前图重检完成（{0}）：未发现缺陷{1}", sItem.FileName, costPart)
                     : string.Format("✓ 当前图重检完成（{0}）：共 {1} 处缺陷{2}", sItem.FileName, sCnt, costPart),
                     fallbackCount > 0);
-                return;
+                return false;
             }
 
             int doneCount = 0, normalCount = 0, totalDefects = 0, failedCount = 0, stoppedCount = 0;
@@ -3613,9 +3790,9 @@ namespace yolotest
             if (stoppedByUser)
             {
                 SetStatus(string.Format(
-                    "检测已停止：完成 {0}/{1}（共 {2} 处框，{3} 张正常，失败 {4} 张，剩余 {5} 张可点「补检未完成」{6}）{7}",
+                    "检测已停止：完成 {0}/{1}（共 {2} 处框，{3} 张正常，失败 {4} 张，剩余 {5} 张可点「补检未完成」或「重新检测全部」{6}）{7}",
                     doneCount, total, totalDefects, normalCount, failedCount, stoppedCount + failedCount, skipNote, filterNote));
-                return;
+                return false;
             }
 
             if (total == 1)
@@ -3624,7 +3801,7 @@ namespace yolotest
                 if (single.Status == DetectItemStatus.Failed && !single.IsAnnotationProtected)
                 {
                     SetStatus("检测失败：" + single.ErrorMessage, true);
-                    return;
+                    return false;
                 }
                 string tookTag = !string.IsNullOrEmpty(lastTimingSummary) ? lastTimingSummary : FormatCost(single.Seconds, single.Device);
                 int cnt = single.EffectiveBoxCount;
@@ -3650,6 +3827,7 @@ namespace yolotest
                         total, totalDefects, normalCount, skipNote, costNote, fbNote, filterNote), fallbackCount > 0);
                 }
             }
+            return false;
         }
 
         private static DetectItemSnapshot CaptureItemSnapshot(DetectImageItem item)
@@ -3712,6 +3890,28 @@ namespace yolotest
             return t.cache_hit ? "[缓存]" : "";
         }
 
+        private static void AppendTimingLogLine(string line)
+        {
+            try
+            {
+                string path = TimingLogPath();
+                string dir = Path.GetDirectoryName(path);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                lock (_timingLogLock)
+                {
+                    FileInfo fi = new FileInfo(path);
+                    if (fi.Exists && fi.Length > 2 * 1024 * 1024)
+                    {
+                        string bak = path + ".old";
+                        if (File.Exists(bak)) File.Delete(bak);
+                        File.Move(path, bak);
+                    }
+                    File.AppendAllText(path, line, Encoding.UTF8);
+                }
+            }
+            catch { }
+        }
+
         private static string FormatTimingBreakdown(
             DetTimings t, double waitMs, double ipcMs, double uiMs,
             bool viaFallback, string fallbackReason, string device)
@@ -3729,22 +3929,74 @@ namespace yolotest
             string decTag = FormatDecodeTag(t);
             List<string> segs = new List<string>
             {
-                string.Format(CultureInfo.InvariantCulture, "解码{0:F0}ms{1}", t.decode_ms, decTag),
-                string.Format(CultureInfo.InvariantCulture, "切块{0:F0}ms", t.tile_ms + t.filter_ms),
-                string.Format(CultureInfo.InvariantCulture, "推理{0:F0}ms({1}块)", t.infer_ms, t.tiles_run),
+                string.Format(CultureInfo.InvariantCulture, "解码{0:F0}ms{1}", t.decode_ms, decTag)
             };
+
+            if (t.filter_ms >= 1.0)
+            {
+                segs.Add(string.Format(CultureInfo.InvariantCulture, "预筛{0:F0}ms", t.filter_ms));
+                segs.Add(string.Format(CultureInfo.InvariantCulture, "切块{0:F0}ms", t.tile_ms));
+            }
+            else
+            {
+                segs.Add(string.Format(CultureInfo.InvariantCulture, "切块{0:F0}ms", t.tile_ms + t.filter_ms));
+            }
+
+            bool hasSubInfer = (t.fwd_ms > 0.0 || t.prep_ms > 0.0 || t.post_ms > 0.0);
+            if (hasSubInfer)
+            {
+                segs.Add(string.Format(CultureInfo.InvariantCulture, "预处理{0:F0}ms", t.prep_ms));
+                segs.Add(string.Format(CultureInfo.InvariantCulture, "前向{0:F0}ms", t.fwd_ms));
+                segs.Add(string.Format(CultureInfo.InvariantCulture, "后处理{0:F0}ms", t.post_ms));
+                if (t.d2h_ms >= 5.0)
+                    segs.Add(string.Format(CultureInfo.InvariantCulture, "搬运{0:F0}ms", t.d2h_ms));
+                double overheadMs = t.infer_ms - (t.prep_ms + t.fwd_ms + t.post_ms + t.d2h_ms);
+                if (overheadMs >= 50.0)
+                    segs.Add(string.Format(CultureInfo.InvariantCulture, "调度{0:F0}ms", overheadMs));
+                if (t.nms_ms >= 5.0)
+                    segs.Add(string.Format(CultureInfo.InvariantCulture, "合并{0:F0}ms", t.nms_ms));
+                string tileTag = !string.IsNullOrEmpty(t.batches)
+                    ? string.Format(CultureInfo.InvariantCulture, "{0}块({1})", t.tiles_run, t.batches)
+                    : string.Format(CultureInfo.InvariantCulture, "{0}块", t.tiles_run);
+                segs.Add(tileTag);
+            }
+            else
+            {
+                segs.Add(string.Format(CultureInfo.InvariantCulture, "推理{0:F0}ms({1}块)", t.infer_ms, t.tiles_run));
+            }
+
             if (t.vis_ms >= 5.0)
                 segs.Add(string.Format(CultureInfo.InvariantCulture, "写图{0:F0}ms", t.vis_ms));
             if (t.reloaded || t.reload_ms >= 10.0)
-                segs.Add(string.Format(CultureInfo.InvariantCulture, "模型重载{0:F0}ms", t.reload_ms));
+                segs.Add(string.Format(CultureInfo.InvariantCulture, "重载{0:F0}ms", t.reload_ms));
             if (waitMs >= 100.0)
-                segs.Add(string.Format(CultureInfo.InvariantCulture, "等服务预热{0:F0}ms", waitMs));
+                segs.Add(string.Format(CultureInfo.InvariantCulture, "等预热{0:F0}ms", waitMs));
             if (uiMs >= 50.0)
                 segs.Add(string.Format(CultureInfo.InvariantCulture, "UI{0:F0}ms", uiMs));
 
+            bool hasRuntime = !string.IsNullOrEmpty(t.actual_device);
+            bool isCpuReq = string.Equals(dev, "CPU", StringComparison.OrdinalIgnoreCase);
+            bool isActualCpu = hasRuntime && t.actual_device.IndexOf("cpu", StringComparison.OrdinalIgnoreCase) >= 0;
+            bool isFp16 = hasRuntime ? t.actual_fp16 : t.fp16;
+
+            string devBadge;
+            if (!isCpuReq && isActualCpu)
+                devBadge = "⚠实际CPU";
+            else if (isCpuReq || isActualCpu)
+                devBadge = "CPU";
+            else if (!isFp16)
+                devBadge = "GPU/⚠FP32";
+            else
+                devBadge = "GPU/FP16";
+
+            if (t.vram_free_mb > 0 && t.vram_free_mb < 1024)
+                devBadge += string.Format(CultureInfo.InvariantCulture, " · ⚠显存余{0}MB", t.vram_free_mb);
+            if (string.Equals(t.infer_path, "ultralytics_fallback", StringComparison.OrdinalIgnoreCase))
+                devBadge += " · ⚠已回退标准路径";
+
             double totalSec = (waitMs + ipcMs + uiMs) / 1000.0;
             return string.Format(CultureInfo.InvariantCulture, "{0:F2}s（{1} · {2}）",
-                totalSec, string.Join(" · ", segs.ToArray()), dev);
+                totalSec, string.Join(" · ", segs.ToArray()), devBadge);
         }
 
         private static void WriteTimingLog(
@@ -3752,40 +4004,41 @@ namespace yolotest
             double wallMs, double waitMs, double ipcMs, double uiMs,
             bool viaFallback, string fallbackReason)
         {
-            try
+            string channel = viaFallback ? "单次兜底" : "常驻服务";
+            string detail;
+            if (t != null)
             {
-                string path = TimingLogPath();
-                string dir = Path.GetDirectoryName(path);
-                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-                string channel = viaFallback ? "单次兜底" : "常驻服务";
-                string detail = t != null
-                    ? string.Format(CultureInfo.InvariantCulture,
-                        "设备={0}/{1} 重载={2:F0}ms 解码={3:F1}ms({4}) 切块={5:F1}ms 预筛={6:F1}ms 推理={7:F1}ms({8}/{9}块,b={10}) NMS={11:F1}ms 可视化={12:F1}ms Py总={13:F1}ms",
-                        t.device ?? "?", t.fp16 ? "FP16" : "FP32", t.reload_ms,
-                        t.decode_ms, t.decode_backend ?? (t.cache_hit ? "cache" : "cold"),
-                        t.tile_ms, t.filter_ms, t.infer_ms, t.tiles_run, t.tiles_total, t.batch,
-                        t.nms_ms, t.vis_ms, t.total_ms)
-                    : "无Python明细";
-                string fb = viaFallback ? " 兜底原因=" + (fallbackReason ?? "未知") : "";
-                string line = string.Format(CultureInfo.InvariantCulture,
-                    "{0} | {1} | {2} | [{3}/{4}] 总={5:F0}ms (等服务={6:F0}ms 往返={7:F0}ms UI={8:F0}ms) | {9}{10}{11}",
-                    DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
-                    action, fileName, channel, preset ?? "balanced",
-                    wallMs, waitMs, ipcMs, uiMs, detail, fb, Environment.NewLine);
-
-                lock (_timingLogLock)
-                {
-                    FileInfo fi = new FileInfo(path);
-                    if (fi.Exists && fi.Length > 2 * 1024 * 1024)
-                    {
-                        string bak = path + ".old";
-                        if (File.Exists(bak)) File.Delete(bak);
-                        File.Move(path, bak);
-                    }
-                    File.AppendAllText(path, line, Encoding.UTF8);
-                }
+                bool hasRuntime = !string.IsNullOrEmpty(t.actual_device);
+                bool isFp16 = hasRuntime ? t.actual_fp16 : t.fp16;
+                string actualDev = hasRuntime ? t.actual_device : (t.device ?? "?");
+                string pathTag = !string.IsNullOrEmpty(t.infer_path) ? t.infer_path : "legacy";
+                string batchTag = !string.IsNullOrEmpty(t.batches) ? t.batches : t.batch.ToString(CultureInfo.InvariantCulture);
+                double overheadMs = Math.Max(0.0, t.infer_ms - (t.prep_ms + t.fwd_ms + t.post_ms + t.d2h_ms));
+                string vramPart = t.vram_total_mb > 0
+                    ? string.Format(CultureInfo.InvariantCulture, " 显存={0}/{1}(余{2})MB", t.vram_used_mb, t.vram_total_mb, t.vram_free_mb)
+                    : "";
+                detail = string.Format(CultureInfo.InvariantCulture,
+                    "设备={0}({1})/{2} 路径={3} 批={4}(b={5}){6} 重载={7:F0}ms 解码={8:F1}ms({9}) 预筛={10:F1}ms 切块={11:F1}ms " +
+                    "推理={12:F1}ms[预处理={13:F1}ms 前向={14:F1}ms 批后处理={15:F1}ms 搬运={16:F1}ms 调度={17:F1}ms]({18}/{19}块) " +
+                    "全局NMS={20:F1}ms 可视化={21:F1}ms Py总={22:F1}ms",
+                    t.device ?? "?", actualDev, isFp16 ? "FP16" : "FP32",
+                    pathTag, batchTag, t.batch, vramPart, t.reload_ms,
+                    t.decode_ms, t.decode_backend ?? (t.cache_hit ? "cache" : "cold"),
+                    t.filter_ms, t.tile_ms,
+                    t.infer_ms, t.prep_ms, t.fwd_ms, t.post_ms, t.d2h_ms, overheadMs,
+                    t.tiles_run, t.tiles_total, t.nms_ms, t.vis_ms, t.total_ms);
             }
-            catch { }
+            else
+            {
+                detail = "无Python明细";
+            }
+            string fb = viaFallback ? " 兜底原因=" + (fallbackReason ?? "未知") : "";
+            string line = string.Format(CultureInfo.InvariantCulture,
+                "{0} | {1} | {2} | [{3}/{4}] 总={5:F0}ms (等服务={6:F0}ms 往返={7:F0}ms UI={8:F0}ms) | {9}{10}{11}",
+                DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
+                action, fileName, channel, preset ?? "balanced",
+                wallMs, waitMs, ipcMs, uiMs, detail, fb, Environment.NewLine);
+            AppendTimingLogLine(line);
         }
 
         private static Tuple<List<DetImage>, string> RunDetectOnce(
@@ -4180,6 +4433,10 @@ namespace yolotest
         public double tile_ms { get; set; }
         public double filter_ms { get; set; }
         public double infer_ms { get; set; }
+        public double prep_ms { get; set; }
+        public double fwd_ms { get; set; }
+        public double post_ms { get; set; }
+        public double d2h_ms { get; set; }
         public double nms_ms { get; set; }
         public double vis_ms { get; set; }
         public double reload_ms { get; set; }
@@ -4189,8 +4446,15 @@ namespace yolotest
         public int tiles_total { get; set; }
         public bool cache_hit { get; set; }
         public int batch { get; set; }
+        public string batches { get; set; }
+        public string infer_path { get; set; }
         public bool fp16 { get; set; }
         public string device { get; set; }
+        public string actual_device { get; set; }
+        public bool actual_fp16 { get; set; }
+        public int vram_used_mb { get; set; }
+        public int vram_free_mb { get; set; }
+        public int vram_total_mb { get; set; }
     }
 
     public class DetImage

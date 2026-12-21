@@ -135,12 +135,18 @@ def main():
         cur_weights, None, batch_size=default_batch, fp16=True, retries=2
     )
     boot_ms = round((time.perf_counter() - t_boot0) * 1000.0, 1)
+    boot_rt = D._inspect_runtime(model, cur_device, weights=cur_weights)
 
     sys.stdout.write(json.dumps({
         "ready": True,
         "weights": cur_weights,
         "device": "CPU" if D.is_cpu_device(cur_device) else "GPU",
+        "actual_device": boot_rt["actual_device"],
         "fp16": not D.is_cpu_device(cur_device),
+        "actual_fp16": boot_rt["actual_fp16"],
+        "fast_gpu": bool(getattr(model, "_yolo_poc_fast_pt", False)),
+        "vram_free_mb": boot_rt["vram_free_mb"],
+        "vram_total_mb": boot_rt["vram_total_mb"],
         "batch": default_batch,
         "prefetch": True,
         "warmup_ms": boot_ms,

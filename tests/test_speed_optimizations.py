@@ -133,7 +133,7 @@ class TestSpeedOptimizations(unittest.TestCase):
 
         fast = TP.resolve_speed_preset("极速")
         self.assertEqual(fast["name"], "fast")
-        self.assertEqual(fast["batch_size"], 32)
+        self.assertEqual(fast["batch_size"], 16)
         self.assertTrue(fast["blank_filter"])
 
         rec = TP.resolve_speed_preset("高召回")

@@ -668,8 +668,10 @@ SPEED_PRESETS = {
         "fp16": True,
     },
     "fast": {
-        "label": "极速（跳过纯黑背景块 + batch=32）",
-        "batch_size": 32,
+        "label": "极速（跳过纯黑背景块 + 定形 batch=16）",
+        # 4070S 上 batch=16 已打满 yolo11n 算力且与启动预热桶 {4,8,16} 对齐；
+        # 避免 batch=32 触发未预热 cuDNN 9 计划构建与双倍显存 WDDM 换页卡顿
+        "batch_size": 16,
         "blank_filter": True,
         "merge_mode": "nms",
         "ios_thr": DEFAULT_IOS_THR,
@@ -688,6 +690,63 @@ SPEED_PRESETS = {
         "fp16": True,
     },
 }
+
+DEFAULT_WARM_BUCKETS = (4, 8, 16)
+
+
+def plan_fixed_batches(n_tiles, max_batch=16, buckets=DEFAULT_WARM_BUCKETS):
+    """将任意数量切片拆分为严格落入预热桶的固定批计划，避免随机尾批触发 cuDNN 9 重编译。
+
+    返回 [(start, valid_len, padded_batch), ...]：
+    - 满批直接按 max_batch 执行；
+    - 末批若小于 max_batch，向上对齐到最小的 >= valid_len 的预热桶（末批用黑块填充，
+      eval 模式下批内样本完全独立，丢弃填充槽输出，精度 100% 逐位无损）。
+    例：56 块 -> [(0,16,16), (16,16,16), (32,16,16), (48,8,8)]（零填充）；
+        100 块 -> 6×16 + 1×4（零填充）；
+        53 块 -> 3×16 + (valid=5, pad_to=8)（仅填 3 块，永不撞新形状）。
+    """
+    n_tiles = int(n_tiles)
+    if n_tiles <= 0:
+        return []
+    max_b = max(1, int(max_batch))
+    sorted_buckets = sorted({b for b in buckets if 1 <= int(b) <= max_b} | {max_b})
+
+    plan = []
+    start = 0
+    while start < n_tiles:
+        rem = n_tiles - start
+        if rem >= max_b:
+            plan.append((start, max_b, max_b))
+            start += max_b
+        else:
+            pad_b = max_b
+            for b in sorted_buckets:
+                if b >= rem:
+                    pad_b = b
+                    break
+            plan.append((start, rem, pad_b))
+            start += rem
+    return plan
+
+
+def format_batch_plan(plan):
+    """将批计划压缩为可读摘要，如 '16×3+8' 或 '16×3+5(→8)'。"""
+    if not plan:
+        return "0"
+    parts = []
+    idx = 0
+    while idx < len(plan):
+        _, valid, pad_b = plan[idx]
+        if valid == pad_b:
+            run = 1
+            while idx + run < len(plan) and plan[idx + run][1] == valid and plan[idx + run][2] == pad_b:
+                run += 1
+            parts.append(f"{pad_b}×{run}" if run > 1 else str(pad_b))
+            idx += run
+        else:
+            parts.append(f"{valid}(→{pad_b})")
+            idx += 1
+    return "+".join(parts)
 
 
 def resolve_speed_preset(preset_name=None):

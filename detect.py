@@ -55,6 +55,26 @@ OVERVIEW = 1600
 
 _VIS_EXECUTOR = None
 _VIS_FUTURES = []
+_PINNED_BUF_CACHE = {}
+_ZERO_TILE_CACHE = {}
+_NMS_FN = None
+
+
+def _get_nms_fn():
+    """兼容 Ultralytics 8.3/8.4：优先 ultralytics.utils.nms，回退 ultralytics.utils.ops。"""
+    global _NMS_FN
+    if _NMS_FN is not None:
+        return _NMS_FN
+    for mod_name in ("ultralytics.utils.nms", "ultralytics.utils.ops"):
+        try:
+            mod = __import__(mod_name, fromlist=["non_max_suppression"])
+            fn = getattr(mod, "non_max_suppression", None)
+            if callable(fn):
+                _NMS_FN = fn
+                return _NMS_FN
+        except Exception:
+            pass
+    raise ImportError("未在 ultralytics.utils.nms/ops 中找到 non_max_suppression")
 
 
 def cuda_ok():
@@ -288,21 +308,191 @@ def is_blank_tile(tile_bgr, std_thr=DEFAULT_BLANK_STD, edge_thr=DEFAULT_BLANK_ED
     return max(dx, dy) < edge_thr
 
 
+def _get_zero_tile(tile_sz):
+    arr = _ZERO_TILE_CACHE.get(tile_sz)
+    if arr is None:
+        arr = np.zeros((tile_sz, tile_sz, 3), dtype=np.uint8)
+        _ZERO_TILE_CACHE[tile_sz] = arr
+    return arr
+
+
+def _get_pinned_u8_buffer(batch_sz, tile_sz, pin=True):
+    """复用按 (batch, tile) 缓存的 uint8 主机缓冲（CUDA 下使用锁页内存加速 H2D DMA）。"""
+    key = (int(batch_sz), int(tile_sz), bool(pin))
+    buf = _PINNED_BUF_CACHE.get(key)
+    if buf is None:
+        t = torch.empty((batch_sz, tile_sz, tile_sz, 3), dtype=torch.uint8)
+        if pin and cuda_ok():
+            try:
+                t = t.pin_memory()
+            except Exception:
+                pass
+        if len(_PINNED_BUF_CACHE) > 8:
+            _PINNED_BUF_CACHE.clear()
+        _PINNED_BUF_CACHE[key] = t
+        buf = t
+    return buf
+
+
+def _inspect_runtime(model, device, weights=None):
+    """读取底层模型真实运行设备、真实 FP16 状态与当前 GPU 显存余量（MB）。"""
+    info = {
+        "actual_device": "cpu" if is_cpu_device(device) else f"cuda:{device}",
+        "actual_fp16": False,
+        "vram_used_mb": 0,
+        "vram_free_mb": 0,
+        "vram_total_mb": 0,
+    }
+    ab = getattr(getattr(model, "predictor", None), "model", None)
+    if ab is not None:
+        if hasattr(ab, "fp16"):
+            info["actual_fp16"] = bool(ab.fp16)
+        inner = getattr(ab, "model", None)
+        if inner is not None and hasattr(inner, "parameters"):
+            try:
+                p0 = next(inner.parameters())
+                info["actual_device"] = str(p0.device)
+                info["actual_fp16"] = (p0.dtype == torch.float16)
+            except Exception:
+                pass
+    elif is_engine_model(model, weights):
+        info["actual_fp16"] = True
+
+    if not is_cpu_device(device) and cuda_ok():
+        try:
+            dev_idx = int(device) if isinstance(device, int) else 0
+            free_b, total_b = torch.cuda.mem_get_info(dev_idx)
+            alloc_b = torch.cuda.memory_allocated(dev_idx)
+            info["vram_free_mb"] = int(round(free_b / (1024.0 * 1024.0)))
+            info["vram_total_mb"] = int(round(total_b / (1024.0 * 1024.0)))
+            info["vram_used_mb"] = int(round(alloc_b / (1024.0 * 1024.0)))
+        except Exception:
+            pass
+    return info
+
+
+def _can_use_fast_pt(model, device, weights, tile_sz):
+    """检查当前模型是否适合走直连 GPU 前向（仅标准 PyTorch .pt 非 end2end 检测头）。"""
+    if is_cpu_device(device) or not cuda_ok():
+        return False
+    if is_engine_model(model, weights):
+        return False
+    src = model_source_path(model, weights)
+    if src and not src.endswith(".pt"):
+        return False
+    ab = getattr(getattr(model, "predictor", None), "model", None)
+    if ab is None or not getattr(ab, "pt", False):
+        return False
+    if getattr(ab, "end2end", False) or getattr(getattr(ab, "model", None), "end2end", False):
+        return False
+    return int(tile_sz) > 0
+
+
+def _fast_pt_batch_forward(ab, batch_imgs, valid_len, pad_b, tile_sz, device, fp16, raw_conf):
+    """直连 PyTorch AutoBackend 批量推理（零 LetterBox / 锁页 DMA / GPU 侧归一化 / 精确子段计时）。
+
+    返回 (det_list_valid, prep_ms, fwd_ms, post_ms, d2h_ms)，det_list_valid 每项为 (K,6) ndarray。
+    """
+    nms_fn = _get_nms_fn()
+
+    use_fp16 = bool(fp16 and not is_cpu_device(device))
+    dev_obj = torch.device(f"cuda:{device}" if isinstance(device, int) else str(device))
+    if use_fp16 and not getattr(ab, "fp16", False):
+        try:
+            ab.model.half()
+            ab.fp16 = True
+        except Exception:
+            use_fp16 = False
+    elif (not use_fp16) and getattr(ab, "fp16", False):
+        ab.model.float()
+        ab.fp16 = False
+
+    # 1) 预处理：填充可复用锁页 uint8 缓冲 + 异步 H2D + GPU 上 BGR->RGB / HWC->CHW / FP16 归一化
+    t0 = time.perf_counter()
+    buf = _get_pinned_u8_buffer(pad_b, tile_sz, pin=True)
+    buf_np = buf.numpy()
+    for i in range(valid_len):
+        buf_np[i] = batch_imgs[i]
+    if valid_len < pad_b:
+        buf_np[valid_len:pad_b].fill(0)
+    x = buf.to(dev_obj, non_blocking=True)
+    x = x.flip(-1).permute(0, 3, 1, 2).contiguous()
+    x = x.half() if use_fp16 else x.float()
+    x /= 255.0
+    cuda_sync(device)
+    prep_ms = (time.perf_counter() - t0) * 1000.0
+
+    # 2) 纯 GPU 前向
+    t0 = time.perf_counter()
+    raw = ab(x)
+    cuda_sync(device)
+    fwd_ms = (time.perf_counter() - t0) * 1000.0
+
+    # 3) 批内 NMS（沿用 Ultralytics 标准 non_max_suppression，iou_thres=0.7, max_det=300）
+    t0 = time.perf_counter()
+    nms_out = nms_fn(raw, conf_thres=raw_conf, iou_thres=0.7, max_det=300)
+    cuda_sync(device)
+    post_ms = (time.perf_counter() - t0) * 1000.0
+
+    # 4) 结果搬回 CPU（仅搬有效切片且有框的结果）
+    t0 = time.perf_counter()
+    valid_dets = []
+    for i in range(valid_len):
+        det = nms_out[i]
+        if det is None or len(det) == 0:
+            valid_dets.append(None)
+        else:
+            arr = det.detach().cpu().numpy()
+            if arr.ndim != 2 or arr.shape[1] < 6:
+                raise RuntimeError(f"unexpected fast_pt NMS shape: {arr.shape}")
+            valid_dets.append(arr)
+    d2h_ms = (time.perf_counter() - t0) * 1000.0
+    return valid_dets, prep_ms, fwd_ms, post_ms, d2h_ms
+
+
 def warmup_model(model, device, batch_size=DEFAULT_BATCH, fp16=True, rounds=1, weights=None):
-    """按目标 batch 与常见尾批（4 / 1）预热模型，消除首张推理的 CUDA/cuDNN/TensorRT 分配开销。"""
+    """按固定预热桶（16 / 8 / 4）预热模型并自检直连 GPU 路径，彻底消除首图与变长尾批卡顿。"""
     wb = 1 if is_cpu_device(device) else max(1, int(batch_size))
     kw = fast_predict_kwargs(device, fp16=fp16, weights=weights, model=model)
-    infer_ctx = torch.inference_mode if hasattr(torch, "inference_mode") else contextlib.nullcontext
-    # 完整批 + 尾批（100 块 mod 16 = 4，单块 = 1）在启动期一次性热完，不让用户首张图买单
+
+    # 先通过一次标准 model.predict 初始化 Ultralytics predictor 与 AutoBackend（完成 fuse 与 fp16 转换）
+    dummy_init = [_get_zero_tile(TILE) for _ in range(wb)]
+    model.predict(dummy_init, device=device, verbose=False, imgsz=TILE, batch=wb, **kw)
+    cuda_sync(device)
+
     warm_batches = [wb]
     if not is_cpu_device(device):
-        for tail_b in (4, 1):
-            if tail_b < wb and tail_b not in warm_batches:
-                warm_batches.append(tail_b)
-    with infer_ctx():
+        for b in (16, 8, 4):
+            if b <= wb and b not in warm_batches:
+                warm_batches.append(b)
+
+    # 启动期自检直连 GPU 快速路径：通过则用直连路径热完 {16, 8, 4} 全部桶，失败则安全回退 Ultralytics
+    fast_ok = False
+    if _can_use_fast_pt(model, device, weights, TILE):
+        try:
+            ab = model.predictor.model
+            infer_ctx = torch.inference_mode if hasattr(torch, "inference_mode") else contextlib.nullcontext
+            with infer_ctx():
+                for _ in range(max(1, int(rounds))):
+                    for b in warm_batches:
+                        tiles_b = [_get_zero_tile(TILE) for _ in range(b)]
+                        dets, _, _, _, _ = _fast_pt_batch_forward(
+                            ab, tiles_b, b, b, TILE, device, fp16, 0.25
+                        )
+                        if not isinstance(dets, list) or len(dets) != b:
+                            raise RuntimeError("unexpected fast_pt output length")
+            fast_ok = True
+        except Exception as ex:
+            sys.stderr.write(f"[加速提示] 直连 GPU 路径自检未通过，安全回退标准 Ultralytics 路径: {ex}\n")
+            fast_ok = False
+    setattr(model, "_yolo_poc_fast_pt", fast_ok)
+
+    if not fast_ok:
         for _ in range(max(1, int(rounds))):
             for b in warm_batches:
-                dummy = [np.zeros((TILE, TILE, 3), dtype=np.uint8) for _ in range(b)]
+                if b == wb:
+                    continue
+                dummy = [_get_zero_tile(TILE) for _ in range(b)]
                 model.predict(dummy, device=device, verbose=False, imgsz=TILE, batch=b, **kw)
     cuda_sync(device)
 
@@ -382,11 +572,16 @@ def format_timing_line(timings, tag=""):
     backend = t.get("decode_backend") or ("cache" if t.get("cache_hit") else "")
     b_tag = f"[{backend}]" if backend else ""
     reload_part = f" | reload={t['reload_ms']:.1f}" if t.get("reload_ms") else ""
+    sub = ""
+    if "fwd_ms" in t:
+        sub = (f" [prep={t.get('prep_ms', 0):.1f}/fwd={t.get('fwd_ms', 0):.1f}/"
+               f"post={t.get('post_ms', 0):.1f}/d2h={t.get('d2h_ms', 0):.1f}"
+               f" via={t.get('infer_path', '?')} b={t.get('batches', '?')}]")
     return (f"{prefix}total={t['total_ms']:.1f}ms{b_tag} "
-            f"(decode={t['decode_ms']:.1f} | tile={t['tile_ms']:.1f} | "
-            f"filter={t['filter_ms']:.1f} | infer={t['infer_ms']:.1f} | "
-            f"nms={t['nms_ms']:.1f} | vis={t['vis_ms']:.1f}{reload_part}) | "
-            f"tiles={t['tiles_run']}/{t['tiles_total']}")
+            f"(decode={t['decode_ms']:.1f} | filter={t['filter_ms']:.1f} | tile={t['tile_ms']:.1f} | "
+            f"infer={t['infer_ms']:.1f}{sub} | nms={t['nms_ms']:.1f} | vis={t['vis_ms']:.1f}{reload_part}) | "
+            f"tiles={t['tiles_run']}/{t['tiles_total']} dev={t.get('actual_device', t.get('device', '?'))}/"
+            f"{'FP16' if t.get('actual_fp16', t.get('fp16')) else 'FP32'}")
 
 
 def summarize_timings(timing_list):
@@ -518,24 +713,93 @@ def detect_one(model, path, conf, out_dir=None, roi=None, device="cpu",
         blank_filter=blank_filter, blank_std=blank_std, blank_edge=blank_edge,
     )
 
-    # 4) 分批推理 + 可选翻转 TTA + 批量拉回检测框（启用 inference_mode 减少 PyTorch 调度开销）
+    # 4) 分批推理：定形分桶 {4, 8, 16} 彻底消除随机尾批 cuDNN 9 重编译；
+    #    标准 .pt 走直连 GPU 快速路径（零 LetterBox / 锁页 DMA / GPU 归一化），异常或特殊格式无缝回退 Ultralytics
     bs = max(1, int(batch_size))
     pred_kwargs = fast_predict_kwargs(device, fp16=fp16, weights=weights, model=model)
     raw_conf = _raw_floor_conf(conf, class_conf, consensus_boost)
     views = TP.parse_tta_views(tta)
     preds = []
-    infer_ctx = torch.inference_mode if hasattr(torch, "inference_mode") else contextlib.nullcontext
+
+    use_fixed_buckets = not is_cpu_device(device)
+    uniform_shape = (
+        len(active_tiles) > 0
+        and all(im.shape == (tile_sz, tile_sz, 3) and im.dtype == np.uint8 for im in active_tiles)
+    )
+    use_fast_pt = bool(
+        uniform_shape
+        and getattr(model, "_yolo_poc_fast_pt", False)
+        and _can_use_fast_pt(model, device, weights, tile_sz)
+    )
+    infer_path = "empty" if len(active_tiles) == 0 else ("fast_gpu" if use_fast_pt else "ultralytics")
+    prep_ms = fwd_ms = post_ms = d2h_ms = 0.0
+    plan_for_log = TP.plan_fixed_batches(len(active_tiles), max_batch=bs) if use_fixed_buckets else [
+        (s, min(bs, len(active_tiles) - s), min(bs, len(active_tiles) - s))
+        for s in range(0, len(active_tiles), bs)
+    ]
+    batches_desc = TP.format_batch_plan(plan_for_log)
+    zero_tile = _get_zero_tile(tile_sz) if (use_fixed_buckets and uniform_shape) else None
+
     cuda_sync(device)
     t0 = time.perf_counter()
-    with infer_ctx():
+    if use_fast_pt:
+        try:
+            ab = model.predictor.model
+            infer_ctx = torch.inference_mode if hasattr(torch, "inference_mode") else contextlib.nullcontext
+            with infer_ctx():
+                for view in views:
+                    view_tiles = active_tiles if view == "orig" else [TP.flip_tile(im, view) for im in active_tiles]
+                    for start, valid_len, pad_b in plan_for_log:
+                        batch_imgs = view_tiles[start:start + valid_len]
+                        batch_coords = active_coords[start:start + valid_len]
+                        dets, p_ms, f_ms, po_ms, dh_ms = _fast_pt_batch_forward(
+                            ab, batch_imgs, valid_len, pad_b, tile_sz, device, fp16, raw_conf
+                        )
+                        prep_ms += p_ms
+                        fwd_ms += f_ms
+                        post_ms += po_ms
+                        d2h_ms += dh_ms
+                        for det_np, (tx, ty) in zip(dets, batch_coords):
+                            if det_np is None or len(det_np) == 0:
+                                continue
+                            for j in range(len(det_np)):
+                                x1, y1, x2, y2 = TP.unflip_box_in_tile(
+                                    det_np[j][0], det_np[j][1], det_np[j][2], det_np[j][3], tile_sz, tile_sz, view
+                                )
+                                preds.append((
+                                    x1 + tx, y1 + ty, x2 + tx, y2 + ty,
+                                    float(det_np[j][4]), int(det_np[j][5]),
+                                    tx, ty, tile_sz, tile_sz, view,
+                                ))
+        except Exception as ex:
+            sys.stderr.write(f"[加速提示] 直连 GPU 前向运行异常，已无缝回退标准 Ultralytics: {ex}\n")
+            setattr(model, "_yolo_poc_fast_pt", False)
+            use_fast_pt = False
+            infer_path = "ultralytics_fallback"
+            preds = []
+            prep_ms = fwd_ms = post_ms = d2h_ms = 0.0
+
+    if not use_fast_pt:
         for view in views:
             view_tiles = active_tiles if view == "orig" else [TP.flip_tile(im, view) for im in active_tiles]
-            for start in range(0, len(view_tiles), bs):
-                batch_imgs = view_tiles[start:start + bs]
-                batch_coords = active_coords[start:start + bs]
-                res = model.predict(batch_imgs, conf=raw_conf, device=device, verbose=False,
-                                    imgsz=tile_sz, batch=len(batch_imgs), **pred_kwargs)
-                for r, im_arr, (tx, ty) in zip(res, batch_imgs, batch_coords):
+            for start, valid_len, pad_b in plan_for_log:
+                batch_imgs = view_tiles[start:start + valid_len]
+                batch_coords = active_coords[start:start + valid_len]
+                if pad_b > valid_len and zero_tile is not None:
+                    feed_imgs = list(batch_imgs) + [zero_tile] * (pad_b - valid_len)
+                else:
+                    feed_imgs = batch_imgs
+                res = model.predict(feed_imgs, conf=raw_conf, device=device, verbose=False,
+                                    imgsz=tile_sz, batch=len(feed_imgs), **pred_kwargs)
+                # 汇总 Ultralytics 自身统计的 preprocess / inference / postprocess 子段耗时
+                for r in res:
+                    spd = getattr(r, "speed", None)
+                    if isinstance(spd, dict):
+                        prep_ms += float(spd.get("preprocess") or 0.0)
+                        fwd_ms += float(spd.get("inference") or 0.0)
+                        post_ms += float(spd.get("postprocess") or 0.0)
+                t_dh0 = time.perf_counter()
+                for r, im_arr, (tx, ty) in zip(res[:valid_len], batch_imgs, batch_coords):
                     boxes_obj = r.boxes
                     if boxes_obj is None or len(boxes_obj) == 0:
                         continue
@@ -552,8 +816,10 @@ def detect_one(model, path, conf, out_dir=None, roi=None, device="cpu",
                             float(confs[j]), int(clss[j]),
                             tx, ty, tw, th, view,
                         ))
+                d2h_ms += (time.perf_counter() - t_dh0) * 1000.0
     cuda_sync(device)
     infer_ms = (time.perf_counter() - t0) * 1000.0
+    rt_info = _inspect_runtime(model, device, weights=weights)
 
     # 5) 跨切片边界感知合并 / 去重 / 框级 ROI 过滤（predict 之后取 names，确保 .engine 首次调用也能拿到类名）
     names = model_names(model)
@@ -609,6 +875,10 @@ def detect_one(model, path, conf, out_dir=None, roi=None, device="cpu",
         "tile_ms": round(tile_ms, 2),
         "filter_ms": round(filter_ms, 2),
         "infer_ms": round(infer_ms, 2),
+        "prep_ms": round(prep_ms, 2),
+        "fwd_ms": round(fwd_ms, 2),
+        "post_ms": round(post_ms, 2),
+        "d2h_ms": round(d2h_ms, 2),
         "nms_ms": round(nms_ms, 2),
         "vis_ms": round(vis_ms, 2),
         "total_ms": round(total_ms, 2),
@@ -616,8 +886,15 @@ def detect_one(model, path, conf, out_dir=None, roi=None, device="cpu",
         "tiles_total": total_tiles,
         "cache_hit": bool(cache_hit),
         "batch": bs,
+        "batches": batches_desc,
+        "infer_path": infer_path,
         "fp16": bool(fp16 and not is_cpu_device(device)),
         "device": "CPU" if is_cpu_device(device) else "GPU",
+        "actual_device": rt_info["actual_device"],
+        "actual_fp16": rt_info["actual_fp16"],
+        "vram_used_mb": rt_info["vram_used_mb"],
+        "vram_free_mb": rt_info["vram_free_mb"],
+        "vram_total_mb": rt_info["vram_total_mb"],
     }
     return {
         "file": path,
