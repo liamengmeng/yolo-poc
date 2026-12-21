@@ -57,6 +57,16 @@ def _as_float(val, default):
         return default
 
 
+def _same_weights_path(a, b):
+    """跨斜杠/盘符大小写安全比对权重路径，避免 Windows 下同一 best.pt 被误判切换模型触发重载。"""
+    if not a or not b:
+        return a == b
+    try:
+        return os.path.normcase(os.path.abspath(str(a))) == os.path.normcase(os.path.abspath(str(b)))
+    except Exception:
+        return str(a) == str(b)
+
+
 def _weights_stamp(path):
     """权重指纹：单文件取 (mtime_ns, size)；OpenVINO 等目录汇总内部主要权重文件，
     避免目录重写后 inode 不变导致未触发热重载。"""
@@ -120,9 +130,11 @@ def main():
 
     using_default_model = True
     cur_weights = D.pick_weights()
+    t_boot0 = time.perf_counter()
     model, cur_device, cur_stamp = _load_and_warmup_stable(
         cur_weights, None, batch_size=default_batch, fp16=True, retries=2
     )
+    boot_ms = round((time.perf_counter() - t_boot0) * 1000.0, 1)
 
     sys.stdout.write(json.dumps({
         "ready": True,
@@ -131,6 +143,7 @@ def main():
         "fp16": not D.is_cpu_device(cur_device),
         "batch": default_batch,
         "prefetch": True,
+        "warmup_ms": boot_ms,
     }, ensure_ascii=False) + "\n")
     sys.stdout.flush()
 
@@ -185,12 +198,16 @@ def main():
                     weights = D.pick_weights() if using_default_model else cur_weights
 
                 new_stamp = _weights_stamp(weights)
-                # 路径变了，或同一路径的 best.pt 被重新部署（修改时间/大小变了）→ 重载模型，
-                # 先防抖加载并同 batch 预热成功再替换，失败不影响旧模型。
-                if weights != cur_weights or (new_stamp is not None and new_stamp != cur_stamp):
+                # 路径规范化比对：同文件不同大小写/斜杠不重载；仅真正换权重或 best.pt 更新时才热重载
+                reloaded = False
+                reload_ms = 0.0
+                if (not _same_weights_path(weights, cur_weights)) or (new_stamp is not None and new_stamp != cur_stamp):
+                    t_rl0 = time.perf_counter()
                     new_model, new_device, stable_stamp = _load_and_warmup_stable(
                         weights, req_device, batch_size=batch_size, fp16=fp16, retries=3
                     )
+                    reload_ms = round((time.perf_counter() - t_rl0) * 1000.0, 2)
+                    reloaded = True
                     model, cur_weights, cur_device, cur_stamp = new_model, weights, new_device, stable_stamp
 
                 run_device = D.pick_device(model, req_device, weights=cur_weights) if req_device is not None else cur_device
@@ -221,8 +238,10 @@ def main():
                 )
                 elapsed = time.perf_counter() - t0
 
-                for r in results:
+                for idx_r, r in enumerate(results):
                     if "timings" in r:
+                        r["timings"]["reloaded"] = bool(reloaded and idx_r == 0)
+                        r["timings"]["reload_ms"] = reload_ms if idx_r == 0 else 0.0
                         sys.stderr.write(
                             f"{os.path.basename(r['file'])} {D.format_timing_line(r['timings'])}\n"
                         )
@@ -236,6 +255,8 @@ def main():
                     "out": out_dir,
                     "weights": cur_weights,
                     "preset": preset["name"],
+                    "reloaded": reloaded,
+                    "reload_ms": reload_ms,
                     "device": "CPU" if D.is_cpu_device(run_device) else "GPU",
                     "fp16": bool(fp16 and not D.is_cpu_device(run_device)),
                     "batch": batch_size,

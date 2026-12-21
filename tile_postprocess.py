@@ -914,8 +914,14 @@ class DecodePrefetcher:
                 queued += 1
         return queued
 
-    def get(self, path):
-        """获取解码后的 BGR 图像；返回 (arr_bgr, cache_hit, wait_ms)。"""
+    def get_with_source(self, path):
+        """获取解码后的 BGR 图像及来源标记；返回 (arr_bgr, source, wait_ms)。
+
+        source 取值：
+        - 'cache'    : 命中 LRU 缓存（如重检当前图，零等待）
+        - 'prefetch' : 命中后台预读在途任务（只需等待剩余尾段）
+        - 'cold'     : 未预读，本次同步冷解码
+        """
         t0 = time.perf_counter()
         key = self._file_key(path)
         fut = None
@@ -923,13 +929,13 @@ class DecodePrefetcher:
             if key in self._cache:
                 arr = self._cache[key]
                 self._cache.move_to_end(key)
-                return arr, True, (time.perf_counter() - t0) * 1000.0
+                return arr, "cache", (time.perf_counter() - t0) * 1000.0
             fut = self._inflight.get(key)
 
         if fut is not None:
             try:
                 arr = fut.result()
-                return arr, True, (time.perf_counter() - t0) * 1000.0
+                return arr, "prefetch", (time.perf_counter() - t0) * 1000.0
             except Exception:
                 with self._lock:
                     self._inflight.pop(key, None)
@@ -938,7 +944,12 @@ class DecodePrefetcher:
         with self._lock:
             if not self._closed:
                 self._put_locked(key, arr)
-        return arr, False, (time.perf_counter() - t0) * 1000.0
+        return arr, "cold", (time.perf_counter() - t0) * 1000.0
+
+    def get(self, path):
+        """获取解码后的 BGR 图像；返回 (arr_bgr, cache_hit, wait_ms)。"""
+        arr, src, wait_ms = self.get_with_source(path)
+        return arr, (src != "cold"), wait_ms
 
     def clear(self):
         with self._lock:

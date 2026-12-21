@@ -189,7 +189,13 @@ namespace yolotest
                 try
                 {
                     if (AppEnv.HasPython && File.Exists(Path.Combine(AppEnv.Root, "detect_server.py")))
+                    {
                         EnsureWorker(AppEnv.PythonExe, AppEnv.Root);
+                        if (!IsDisposed && IsHandleCreated)
+                        {
+                            try { BeginInvoke((Action)TriggerPrefetchPending); } catch { }
+                        }
+                    }
                 }
                 catch { }
             });
@@ -1438,10 +1444,18 @@ namespace yolotest
         private static Process _worker;
         private static StreamWriter _workerIn;
         private static StreamReader _workerOut;
+        private static volatile bool _workerReady;
         private static readonly object _workerLock = new object();
+        private static readonly object _timingLogLock = new object();
+
+        private static string TimingLogPath()
+        {
+            return Path.Combine(AppEnv.SettingsDir, "detect_timing.log");
+        }
 
         private static void KillWorker()
         {
+            _workerReady = false;
             try
             {
                 if (_workerIn != null) { _workerIn.Dispose(); _workerIn = null; }
@@ -1461,7 +1475,11 @@ namespace yolotest
         {
             lock (_workerLock)
             {
-                if (_worker != null && !_worker.HasExited) return;
+                if (_worker != null && !_worker.HasExited)
+                {
+                    _workerReady = true;
+                    return;
+                }
                 KillWorker();
                 string script = Path.Combine(scriptDir, "detect_server.py");
                 if (!File.Exists(script)) throw new Exception("找不到 detect_server.py：" + script);
@@ -1494,7 +1512,11 @@ namespace yolotest
                             Task<string> read = _workerOut.ReadLineAsync();
                             if (!read.Wait(180000)) { KillWorker(); throw new TimeoutException("检测服务启动超时"); }
                             if (read.Result == null) { KillWorker(); throw new Exception("检测服务意外退出"); }
-                            if (read.Result.StartsWith("{") && read.Result.Contains("\"ready\"")) return;
+                            if (read.Result.StartsWith("{") && read.Result.Contains("\"ready\""))
+                            {
+                                _workerReady = true;
+                                return;
+                            }
                         }
                     }
                     catch (TimeoutException) { KillWorker(); throw; }
@@ -1509,10 +1531,10 @@ namespace yolotest
             }
         }
 
-        /// <summary>向已就绪的常驻进程发送非阻塞预读指令（若服务未就绪或正在推理则直接跳过，绝不阻塞主流程）</summary>
+        /// <summary>向已就绪的常驻进程发送非阻塞预读指令（若服务未就绪或正在推理则直接跳过；一旦读超时立刻 KillWorker 防止流损坏）</summary>
         private static void TryRequestPrefetch(List<string> paths)
         {
-            if (paths == null || paths.Count == 0) return;
+            if (paths == null || paths.Count == 0 || !_workerReady) return;
             if (!Monitor.TryEnter(_workerLock, 0)) return;
             try
             {
@@ -1529,19 +1551,27 @@ namespace yolotest
                 while (true)
                 {
                     Task<string> read = _workerOut.ReadLineAsync();
-                    if (!read.Wait(3000)) return;
-                    if (read.Result == null) return;
+                    if (!read.Wait(5000))
+                    {
+                        // 绝不能遗留悬空 ReadLineAsync 占用 _workerOut，否则后续 RequestDetect 全部抛 InvalidOperationException 静默降级！
+                        KillWorker();
+                        return;
+                    }
+                    if (read.Result == null) { KillWorker(); return; }
                     if (!read.Result.StartsWith("{")) continue;
                     return;
                 }
             }
-            catch { }
+            catch
+            {
+                KillWorker();
+            }
             finally { Monitor.Exit(_workerLock); }
         }
 
         private void TriggerPrefetchPending()
         {
-            if (_detecting || _items.Count == 0) return;
+            if (_detecting || _items.Count == 0 || !_workerReady) return;
             List<string> paths = new List<string>();
             for (int i = 0; i < _items.Count && paths.Count < 2; i++)
             {
@@ -1554,34 +1584,63 @@ namespace yolotest
             ThreadPool.QueueUserWorkItem(_ => TryRequestPrefetch(paths));
         }
 
-        /// <summary>向常驻进程发一个检测请求（可附带接下来待检图路径供后台预读流水线并行解码）</summary>
-        private static string RequestDetect(string py, string scriptDir, string image, double conf, string outDir, float[] roi, string model, string preset, List<string> prefetchPaths)
+        private void TriggerPrefetchSingle(string imagePath)
         {
+            if (_detecting || !_workerReady || string.IsNullOrEmpty(imagePath) || !File.Exists(imagePath)) return;
+            List<string> paths = new List<string> { imagePath };
+            ThreadPool.QueueUserWorkItem(_ => TryRequestPrefetch(paths));
+        }
+
+        /// <summary>向常驻进程发一个检测请求，同时输出等锁/启动耗时 waitMs 与管道往返耗时 ipcMs</summary>
+        private static string RequestDetect(
+            string py, string scriptDir, string image, double conf, string outDir,
+            float[] roi, string model, string preset, List<string> prefetchPaths,
+            out double waitMs, out double ipcMs)
+        {
+            Stopwatch swWait = Stopwatch.StartNew();
             EnsureWorker(py, scriptDir);
             lock (_workerLock)
             {
-                Dictionary<string, object> req = new Dictionary<string, object>
-                {
-                    { "images", new List<string> { image } },
-                    { "conf", conf },
-                    { "out", outDir },
-                    { "model", string.IsNullOrEmpty(model) ? null : model },
-                    { "preset", string.IsNullOrEmpty(preset) ? "balanced" : preset },
-                    { "roi", roi == null ? null : (object)new List<double>
-                        { roi[0], roi[1], roi[2], roi[3] } },
-                };
-                if (prefetchPaths != null && prefetchPaths.Count > 0)
-                    req["prefetch"] = prefetchPaths;
-                _workerIn.WriteLine(new JavaScriptSerializer().Serialize(req));
-                _workerIn.Flush();
+                if (_worker == null || _worker.HasExited || _workerIn == null || _workerOut == null)
+                    EnsureWorker(py, scriptDir);
+                swWait.Stop();
+                waitMs = swWait.Elapsed.TotalMilliseconds;
 
-                while (true)
+                Stopwatch swIpc = Stopwatch.StartNew();
+                try
                 {
-                    Task<string> read = _workerOut.ReadLineAsync();
-                    if (!read.Wait(300000)) { KillWorker(); throw new TimeoutException("检测超时"); }
-                    if (read.Result == null) { KillWorker(); throw new Exception("检测服务意外退出"); }
-                    if (!read.Result.StartsWith("{")) continue;
-                    return read.Result;
+                    Dictionary<string, object> req = new Dictionary<string, object>
+                    {
+                        { "images", new List<string> { image } },
+                        { "conf", conf },
+                        { "out", outDir },
+                        { "model", string.IsNullOrEmpty(model) ? null : model },
+                        { "preset", string.IsNullOrEmpty(preset) ? "balanced" : preset },
+                        { "roi", roi == null ? null : (object)new List<double>
+                            { roi[0], roi[1], roi[2], roi[3] } },
+                    };
+                    if (prefetchPaths != null && prefetchPaths.Count > 0)
+                        req["prefetch"] = prefetchPaths;
+                    _workerIn.WriteLine(new JavaScriptSerializer().Serialize(req));
+                    _workerIn.Flush();
+
+                    while (true)
+                    {
+                        Task<string> read = _workerOut.ReadLineAsync();
+                        if (!read.Wait(300000)) { KillWorker(); throw new TimeoutException("检测超时"); }
+                        if (read.Result == null) { KillWorker(); throw new Exception("检测服务意外退出"); }
+                        if (!read.Result.StartsWith("{")) continue;
+                        swIpc.Stop();
+                        ipcMs = swIpc.Elapsed.TotalMilliseconds;
+                        return read.Result;
+                    }
+                }
+                catch
+                {
+                    swIpc.Stop();
+                    ipcMs = swIpc.Elapsed.TotalMilliseconds;
+                    KillWorker();
+                    throw;
                 }
             }
         }
@@ -2227,6 +2286,8 @@ namespace yolotest
                         item.ImageWidth = viewer.ImageSize.Width;
                         item.ImageHeight = viewer.ImageSize.Height;
                     }
+                    // 切到新图时顺手后台预读到常驻检测缓存，随后若点「重检当前图」即可 0ms 命中
+                    TriggerPrefetchSingle(item.FilePath);
                 }
                 catch (Exception ex)
                 {
@@ -3123,6 +3184,9 @@ namespace yolotest
             int total = _items.Count;
             double lastSeconds = 0;
             string lastDevice = "";
+            string lastTimingSummary = "";
+            int fallbackCount = 0;
+            string lastFallbackReason = null;
 
             for (int tIdx = 0; tIdx < targets.Count; tIdx++)
             {
@@ -3158,16 +3222,17 @@ namespace yolotest
 
                 if (!token.IsCancellationRequested)
                 {
+                    string bootTip = !_workerReady ? "（正在首次启动检测服务并预热显卡，仅首次需要几秒）" : "";
                     if (singleMode)
                     {
-                        SetStatus(string.Format("正在重检当前图（{0}），其余图片保持不变…", item.FileName));
+                        SetStatus(string.Format("正在重检当前图（{0}），其余图片保持不变…{1}", item.FileName, bootTip));
                     }
                     else
                     {
                         SetStatus(total == 1
-                            ? "正在检测缺陷，请稍候…"
-                            : string.Format("正在检测第 {0}/{1} 张：{2}（检测中可随时切图查看或标注已完成图，已改图受保护）",
-                                idx + 1, total, item.FileName));
+                            ? "正在检测缺陷，请稍候…" + bootTip
+                            : string.Format("正在检测第 {0}/{1} 张：{2}（检测中可随时切图查看或标注已完成图，已改图受保护）{3}",
+                                idx + 1, total, item.FileName, bootTip));
                     }
                 }
 
@@ -3199,51 +3264,89 @@ namespace yolotest
                 double imgSeconds = 0;
                 string imgDevice = "";
                 bool cancelledDuringFallback = false;
+                bool viaFallback = false;
+                string fallbackReason = null;
+                double waitMs = 0, ipcMs = 0;
+                DetTimings detTimings = null;
+                Stopwatch swItemWall = Stopwatch.StartNew();
 
-                try
+                // 随路预推接下来的 2 张未受保护待检图：后台线程解码与当前 GPU 推理并行重叠
+                List<string> nextPrefetch = null;
+                if (!singleMode && tIdx + 1 < targets.Count)
                 {
-                    string imagePath = item.FilePath;
-                    // 随路预推接下来的 2 张未受保护待检图：后台线程解码与当前 GPU 推理并行重叠
-                    List<string> nextPrefetch = null;
-                    if (!singleMode && tIdx + 1 < targets.Count)
+                    nextPrefetch = new List<string>(2);
+                    for (int k = tIdx + 1; k < targets.Count && nextPrefetch.Count < 2; k++)
                     {
-                        nextPrefetch = new List<string>(2);
-                        for (int k = tIdx + 1; k < targets.Count && nextPrefetch.Count < 2; k++)
+                        DetectImageItem nxt = _items[targets[k]];
+                        if (!nxt.IsAnnotationProtected && File.Exists(nxt.FilePath))
+                            nextPrefetch.Add(nxt.FilePath);
+                    }
+                }
+
+                string imagePath = item.FilePath;
+                Exception workerErr = null;
+                for (int workerTry = 0; workerTry < 2; workerTry++)
+                {
+                    try
+                    {
+                        double wMs = 0, iMs = 0;
+                        string line = await Task.Run(() => RequestDetect(py, scriptDir, imagePath, batchConf, outDir, roi, model, batchPreset, nextPrefetch, out wMs, out iMs));
+                        waitMs += wMs;
+                        ipcMs = iMs;
+                        DetResponse resp = new JavaScriptSerializer().Deserialize<DetResponse>(line);
+                        if (resp == null) throw new Exception("检测服务返回空响应");
+                        if (!resp.ok) throw new Exception(resp.error);
+                        result = Tuple.Create(resp.results ?? new List<DetImage>(), resp.@out);
+                        imgSeconds = resp.seconds;
+                        imgDevice = resp.device;
+                        if (resp.results != null && resp.results.Count > 0 && resp.results[0].timings != null)
+                            detTimings = resp.results[0].timings;
+                        else if (resp.timings != null)
+                            detTimings = resp.timings;
+                        workerErr = null;
+                        break;
+                    }
+                    catch (Exception ex)
+                    {
+                        workerErr = ex;
+                        if (token.IsCancellationRequested)
                         {
-                            DetectImageItem nxt = _items[targets[k]];
-                            if (!nxt.IsAnnotationProtected && File.Exists(nxt.FilePath))
-                                nextPrefetch.Add(nxt.FilePath);
+                            cancelledDuringFallback = true;
+                            break;
+                        }
+                        // 首次异常先自动重建常驻服务重试一次，避免偶发管道抖动直接掉进 4 秒单次冷启动
+                        KillWorker();
+                    }
+                }
+
+                if (workerErr != null && !cancelledDuringFallback)
+                {
+                    viaFallback = true;
+                    fallbackReason = workerErr.Message;
+                    fallbackCount++;
+                    lastFallbackReason = fallbackReason;
+                    try
+                    {
+                        SetStatus(string.Format("⚠ 常驻检测服务异常（{0}），正在回退单次模式检测 {1}（含冷启动会较慢）…",
+                            fallbackReason, item.FileName), true);
+                        Stopwatch swFb = Stopwatch.StartNew();
+                        result = await Task.Run(() => RunDetectOnce(py, script, imagePath, model, batchConf, roi, batchPreset, outDir, token));
+                        swFb.Stop();
+                        ipcMs = swFb.Elapsed.TotalMilliseconds;
+                        if (result != null && result.Item1 != null && result.Item1.Count > 0)
+                        {
+                            detTimings = result.Item1[0].timings;
+                            imgSeconds = swFb.Elapsed.TotalSeconds;
+                            imgDevice = result.Item1[0].device;
                         }
                     }
-                    string line = await Task.Run(() => RequestDetect(py, scriptDir, imagePath, batchConf, outDir, roi, model, batchPreset, nextPrefetch));
-                    DetResponse resp = new JavaScriptSerializer().Deserialize<DetResponse>(line);
-                    if (resp == null) throw new Exception("检测服务返回空响应");
-                    if (!resp.ok) throw new Exception(resp.error);
-                    result = Tuple.Create(resp.results ?? new List<DetImage>(), resp.@out);
-                    imgSeconds = resp.seconds;
-                    imgDevice = resp.device;
-                }
-                catch (Exception ex)
-                {
-                    if (token.IsCancellationRequested)
+                    catch (OperationCanceledException)
                     {
                         cancelledDuringFallback = true;
                     }
-                    else
+                    catch (Exception ex2)
                     {
-                        try
-                        {
-                            string imagePath = item.FilePath;
-                            result = await Task.Run(() => RunDetectOnce(py, script, imagePath, model, batchConf, roi, batchPreset, outDir, token));
-                        }
-                        catch (OperationCanceledException)
-                        {
-                            cancelledDuringFallback = true;
-                        }
-                        catch (Exception ex2)
-                        {
-                            error = ex.Message + "（回退亦失败：" + ex2.Message + "）";
-                        }
+                        error = workerErr.Message + "（回退亦失败：" + ex2.Message + "）";
                     }
                 }
 
@@ -3372,6 +3475,7 @@ namespace yolotest
                     }
                 }
 
+                Stopwatch swUi = Stopwatch.StartNew();
                 RefreshImageListItem(idx);
                 long nowUiMs = uiThrottleSw.ElapsedMilliseconds;
                 if (idx == _currentIndex || tIdx == targets.Count - 1 || nowUiMs - lastSummaryUiMs >= 80)
@@ -3391,6 +3495,17 @@ namespace yolotest
                     {
                         ShowImageAt(_currentIndex, false);
                     }
+                }
+                swUi.Stop();
+                swItemWall.Stop();
+
+                if (!cancelledDuringFallback && error == null)
+                {
+                    double wallMs = swItemWall.Elapsed.TotalMilliseconds;
+                    double uiMs = swUi.Elapsed.TotalMilliseconds;
+                    lastTimingSummary = FormatTimingBreakdown(detTimings, waitMs, ipcMs, uiMs, viaFallback, fallbackReason, item.Device);
+                    WriteTimingLog(item.FileName, singleMode ? "重检当前图" : (redetectAll ? "重新检测全部" : "开始检测"),
+                        batchPreset, detTimings, wallMs, waitMs, ipcMs, uiMs, viaFallback, fallbackReason);
                 }
             }
 
@@ -3461,12 +3576,13 @@ namespace yolotest
                     SetStatus(string.Format("重检当前图结束：检测期间你已手动编辑 {0}，已保留你的标注", sItem.FileName));
                     return;
                 }
-                string sTook = FormatCost(sItem.Seconds, sItem.Device);
+                string sTook = !string.IsNullOrEmpty(lastTimingSummary) ? lastTimingSummary : FormatCost(sItem.Seconds, sItem.Device);
                 string costPart = string.IsNullOrEmpty(sTook) ? "" : " · " + sTook;
                 int sCnt = sItem.EffectiveBoxCount;
                 SetStatus(sCnt == 0
-                    ? string.Format("✓ 当前图重检完成（{0}）：未发现缺陷{1}，其余图片保持不变", sItem.FileName, costPart)
-                    : string.Format("✓ 当前图重检完成（{0}）：共 {1} 处缺陷{2}，其余图片保持不变", sItem.FileName, sCnt, costPart));
+                    ? string.Format("✓ 当前图重检完成（{0}）：未发现缺陷{1}", sItem.FileName, costPart)
+                    : string.Format("✓ 当前图重检完成（{0}）：共 {1} 处缺陷{2}", sItem.FileName, sCnt, costPart),
+                    fallbackCount > 0);
                 return;
             }
 
@@ -3490,6 +3606,9 @@ namespace yolotest
                 ? string.Format("（当前过滤显示 {0}/{1} 张，已隐藏已标注 {2} 张）",
                     _visibleIndices.Count, total, total - _visibleIndices.Count)
                 : "";
+            string fbNote = fallbackCount > 0
+                ? string.Format(" · ⚠ {0}张回退单次冷启动({1})", fallbackCount, lastFallbackReason ?? "服务异常")
+                : "";
 
             if (stoppedByUser)
             {
@@ -3507,27 +3626,28 @@ namespace yolotest
                     SetStatus("检测失败：" + single.ErrorMessage, true);
                     return;
                 }
-                string tookTag = FormatCost(single.Seconds, single.Device);
+                string tookTag = !string.IsNullOrEmpty(lastTimingSummary) ? lastTimingSummary : FormatCost(single.Seconds, single.Device);
                 int cnt = single.EffectiveBoxCount;
                 SetStatus(cnt == 0
-                    ? string.Format("检测完成：未发现缺陷 · {0}（可直接在左图补框或点「标为正常」）", tookTag)
-                    : string.Format("检测完成：共 {0} 处缺陷 · {1}。可点击右侧定位，或直接拖改框并保存为 YOLO .txt", cnt, tookTag));
+                    ? string.Format("检测完成：未发现缺陷 · {0}", tookTag)
+                    : string.Format("检测完成：共 {0} 处缺陷 · {1}", cnt, tookTag),
+                    fallbackCount > 0);
             }
             else
             {
-                string lastTag = FormatCost(lastSeconds, lastDevice);
+                string lastTag = !string.IsNullOrEmpty(lastTimingSummary) ? lastTimingSummary : FormatCost(lastSeconds, lastDevice);
                 string costNote = string.IsNullOrEmpty(lastTag) ? "" : " · 末张 " + lastTag;
                 if (failedCount > 0)
                 {
                     SetStatus(string.Format(
-                        "批量检测完成：完成 {0}/{1} 张 · 共 {2} 处框 · {3} 张正常 · 失败 {4} 张{5}{6}{7}",
-                        doneCount, total, totalDefects, normalCount, failedCount, skipNote, costNote, filterNote), true);
+                        "批量检测完成：完成 {0}/{1} 张 · 共 {2} 处框 · {3} 张正常 · 失败 {4} 张{5}{6}{7}{8}",
+                        doneCount, total, totalDefects, normalCount, failedCount, skipNote, costNote, fbNote, filterNote), true);
                 }
                 else
                 {
                     SetStatus(string.Format(
-                        "批量检测全部完成：共 {0} 张 · 共 {1} 处框 · {2} 张正常{3}{4}。可直接边看边改框，切图自动保存{5}",
-                        total, totalDefects, normalCount, skipNote, costNote, filterNote));
+                        "批量检测全部完成：共 {0} 张 · 共 {1} 处框 · {2} 张正常{3}{4}{5}{6}",
+                        total, totalDefects, normalCount, skipNote, costNote, fbNote, filterNote), fallbackCount > 0);
                 }
             }
         }
@@ -3580,6 +3700,94 @@ namespace yolotest
             return (seconds > 0 ? seconds.ToString("F1", CultureInfo.InvariantCulture) + " 秒" : "") + dev;
         }
 
+        private static string FormatDecodeTag(DetTimings t)
+        {
+            if (t == null) return "";
+            string b = (t.decode_backend ?? "").Trim().ToLowerInvariant();
+            if (b == "cache") return "[缓存]";
+            if (b == "prefetch") return "[预读]";
+            if (b == "bmp_fast") return "[BMP直读]";
+            if (b == "pil") return "[PIL慢路径]";
+            if (b == "cv2") return "[cv2]";
+            return t.cache_hit ? "[缓存]" : "";
+        }
+
+        private static string FormatTimingBreakdown(
+            DetTimings t, double waitMs, double ipcMs, double uiMs,
+            bool viaFallback, string fallbackReason, string device)
+        {
+            if (viaFallback)
+            {
+                return string.Format(CultureInfo.InvariantCulture,
+                    "{0:F2}s [⚠回退单次进程(含冷启动): {1}]",
+                    ipcMs / 1000.0, fallbackReason ?? "常驻服务异常");
+            }
+            if (t == null)
+                return FormatCost(ipcMs / 1000.0, device);
+
+            string dev = !string.IsNullOrEmpty(t.device) ? t.device : (device ?? "");
+            string decTag = FormatDecodeTag(t);
+            List<string> segs = new List<string>
+            {
+                string.Format(CultureInfo.InvariantCulture, "解码{0:F0}ms{1}", t.decode_ms, decTag),
+                string.Format(CultureInfo.InvariantCulture, "切块{0:F0}ms", t.tile_ms + t.filter_ms),
+                string.Format(CultureInfo.InvariantCulture, "推理{0:F0}ms({1}块)", t.infer_ms, t.tiles_run),
+            };
+            if (t.vis_ms >= 5.0)
+                segs.Add(string.Format(CultureInfo.InvariantCulture, "写图{0:F0}ms", t.vis_ms));
+            if (t.reloaded || t.reload_ms >= 10.0)
+                segs.Add(string.Format(CultureInfo.InvariantCulture, "模型重载{0:F0}ms", t.reload_ms));
+            if (waitMs >= 100.0)
+                segs.Add(string.Format(CultureInfo.InvariantCulture, "等服务预热{0:F0}ms", waitMs));
+            if (uiMs >= 50.0)
+                segs.Add(string.Format(CultureInfo.InvariantCulture, "UI{0:F0}ms", uiMs));
+
+            double totalSec = (waitMs + ipcMs + uiMs) / 1000.0;
+            return string.Format(CultureInfo.InvariantCulture, "{0:F2}s（{1} · {2}）",
+                totalSec, string.Join(" · ", segs.ToArray()), dev);
+        }
+
+        private static void WriteTimingLog(
+            string fileName, string action, string preset, DetTimings t,
+            double wallMs, double waitMs, double ipcMs, double uiMs,
+            bool viaFallback, string fallbackReason)
+        {
+            try
+            {
+                string path = TimingLogPath();
+                string dir = Path.GetDirectoryName(path);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                string channel = viaFallback ? "单次兜底" : "常驻服务";
+                string detail = t != null
+                    ? string.Format(CultureInfo.InvariantCulture,
+                        "设备={0}/{1} 重载={2:F0}ms 解码={3:F1}ms({4}) 切块={5:F1}ms 预筛={6:F1}ms 推理={7:F1}ms({8}/{9}块,b={10}) NMS={11:F1}ms 可视化={12:F1}ms Py总={13:F1}ms",
+                        t.device ?? "?", t.fp16 ? "FP16" : "FP32", t.reload_ms,
+                        t.decode_ms, t.decode_backend ?? (t.cache_hit ? "cache" : "cold"),
+                        t.tile_ms, t.filter_ms, t.infer_ms, t.tiles_run, t.tiles_total, t.batch,
+                        t.nms_ms, t.vis_ms, t.total_ms)
+                    : "无Python明细";
+                string fb = viaFallback ? " 兜底原因=" + (fallbackReason ?? "未知") : "";
+                string line = string.Format(CultureInfo.InvariantCulture,
+                    "{0} | {1} | {2} | [{3}/{4}] 总={5:F0}ms (等服务={6:F0}ms 往返={7:F0}ms UI={8:F0}ms) | {9}{10}{11}",
+                    DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
+                    action, fileName, channel, preset ?? "balanced",
+                    wallMs, waitMs, ipcMs, uiMs, detail, fb, Environment.NewLine);
+
+                lock (_timingLogLock)
+                {
+                    FileInfo fi = new FileInfo(path);
+                    if (fi.Exists && fi.Length > 2 * 1024 * 1024)
+                    {
+                        string bak = path + ".old";
+                        if (File.Exists(bak)) File.Delete(bak);
+                        File.Move(path, bak);
+                    }
+                    File.AppendAllText(path, line, Encoding.UTF8);
+                }
+            }
+            catch { }
+        }
+
         private static Tuple<List<DetImage>, string> RunDetectOnce(
             string py, string script, string image, string model, double conf, float[] roi, string preset, string outDir, CancellationToken token)
         {
@@ -3598,7 +3806,8 @@ namespace yolotest
             ProcessStartInfo psi = new ProcessStartInfo
             {
                 FileName = py,
-                Arguments = string.Format("-B \"{0}\" \"{1}\" --out \"{2}\" --json \"{3}\"{4}{5}{6}{7}",
+                // 工作台直接矢量叠框，兜底单次模式必须加 --no-vis 省去 0.5~1.5s 的总览/裁块 PNG 写盘阻塞
+                Arguments = string.Format("-B \"{0}\" \"{1}\" --no-vis --out \"{2}\" --json \"{3}\"{4}{5}{6}{7}",
                     script, image, outDir, json, weightsArg, confArg, presetArg, roiArg),
                 WorkingDirectory = scriptDir,
                 UseShellExecute = false,
@@ -3963,6 +4172,27 @@ namespace yolotest
         public string crop { get; set; }
     }
 
+    /// <summary>Python 端返回的全链路分段耗时（毫秒），供状态栏与 detect_timing.log 直接定位瓶颈</summary>
+    public class DetTimings
+    {
+        public double decode_ms { get; set; }
+        public string decode_backend { get; set; }
+        public double tile_ms { get; set; }
+        public double filter_ms { get; set; }
+        public double infer_ms { get; set; }
+        public double nms_ms { get; set; }
+        public double vis_ms { get; set; }
+        public double reload_ms { get; set; }
+        public bool reloaded { get; set; }
+        public double total_ms { get; set; }
+        public int tiles_run { get; set; }
+        public int tiles_total { get; set; }
+        public bool cache_hit { get; set; }
+        public int batch { get; set; }
+        public bool fp16 { get; set; }
+        public string device { get; set; }
+    }
+
     public class DetImage
     {
         public string file { get; set; }
@@ -3972,6 +4202,7 @@ namespace yolotest
         public List<DetBox> boxes { get; set; }
         public double seconds { get; set; }
         public string device { get; set; }
+        public DetTimings timings { get; set; }
         public DetImage() { boxes = new List<DetBox>(); }
     }
 
@@ -3983,6 +4214,9 @@ namespace yolotest
         public double seconds { get; set; }
         public string device { get; set; }
         public string @out { get; set; }
+        public bool reloaded { get; set; }
+        public double reload_ms { get; set; }
+        public DetTimings timings { get; set; }
         public List<DetImage> results { get; set; }
         public DetResponse() { results = new List<DetImage>(); }
     }

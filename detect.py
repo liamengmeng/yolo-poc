@@ -191,8 +191,9 @@ def load_model(weights):
     """加载模型权重：.engine / .onnx 显式指定 task='detect'，避免 Ultralytics 输出猜测任务警告。"""
     if cuda_ok():
         try:
-            # 滑窗输入固定为 640×640（或固定 tile），开启 cuDNN benchmark 可选出更优卷积核
-            torch.backends.cudnn.benchmark = True
+            # 滑窗推理存在变长尾批（如 100 块按 batch=16 分出尾批 4，ROI/空白预筛块数每图可变），
+            # 必须保持 cudnn.benchmark=False，避免遇到新尾批尺寸时触发 1.5~3.5 秒 cuDNN 全层算法重搜！
+            torch.backends.cudnn.benchmark = False
         except Exception:
             pass
     if str(weights or "").strip().lower().endswith((".engine", ".onnx")):
@@ -237,21 +238,27 @@ def positions(size, tile=TILE, stride=STRIDE):
     return TP.positions(size, tile=tile, stride=stride)
 
 
-def read_image_bgr(path):
-    """高速读图并原生支持 Windows 中文路径，输出 OpenCV/Ultralytics 标准 BGR ndarray。
-    无压缩 8-bit 灰度 / 24-bit BGR BMP 走零拷贝直读（实测 5120×5120 灰度 BMP 仅约 6ms）。"""
+def read_image_bgr_with_backend(path):
+    """高速读图并返回 (img_bgr, backend)，backend 为 'bmp_fast' / 'cv2' / 'pil'，便于计时埋点诊断。"""
     if not os.path.isfile(path):
         raise FileNotFoundError(f"图片不存在: {path}")
     if path.lower().endswith(".bmp"):
         fast = TP.fast_read_bmp_bgr(path)
         if fast is not None:
-            return fast
+            return fast, "bmp_fast"
     raw = np.fromfile(path, dtype=np.uint8)
     img = cv2.imdecode(raw, cv2.IMREAD_COLOR) if raw.size > 0 else None
-    if img is None:
-        with Image.open(path) as pil_img:
-            rgb = np.asarray(pil_img.convert("RGB"))
-        img = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+    if img is not None:
+        return img, "cv2"
+    with Image.open(path) as pil_img:
+        rgb = np.asarray(pil_img.convert("RGB"))
+    return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), "pil"
+
+
+def read_image_bgr(path):
+    """高速读图并原生支持 Windows 中文路径，输出 OpenCV/Ultralytics 标准 BGR ndarray。
+    无压缩 8-bit 灰度 / 24-bit BGR BMP 走零拷贝直读（实测 5120×5120 灰度 BMP 仅约 6ms）。"""
+    img, _ = read_image_bgr_with_backend(path)
     return img
 
 
@@ -282,12 +289,21 @@ def is_blank_tile(tile_bgr, std_thr=DEFAULT_BLANK_STD, edge_thr=DEFAULT_BLANK_ED
 
 
 def warmup_model(model, device, batch_size=DEFAULT_BATCH, fp16=True, rounds=1, weights=None):
-    """按目标 batch 预热模型，消除首次推理的 CUDA/cuDNN/TensorRT 分配与日志污染。"""
+    """按目标 batch 与常见尾批（4 / 1）预热模型，消除首张推理的 CUDA/cuDNN/TensorRT 分配开销。"""
     wb = 1 if is_cpu_device(device) else max(1, int(batch_size))
-    dummy = [np.zeros((TILE, TILE, 3), dtype=np.uint8) for _ in range(wb)]
     kw = fast_predict_kwargs(device, fp16=fp16, weights=weights, model=model)
-    for _ in range(max(1, int(rounds))):
-        model.predict(dummy, device=device, verbose=False, imgsz=TILE, batch=wb, **kw)
+    infer_ctx = torch.inference_mode if hasattr(torch, "inference_mode") else contextlib.nullcontext
+    # 完整批 + 尾批（100 块 mod 16 = 4，单块 = 1）在启动期一次性热完，不让用户首张图买单
+    warm_batches = [wb]
+    if not is_cpu_device(device):
+        for tail_b in (4, 1):
+            if tail_b < wb and tail_b not in warm_batches:
+                warm_batches.append(tail_b)
+    with infer_ctx():
+        for _ in range(max(1, int(rounds))):
+            for b in warm_batches:
+                dummy = [np.zeros((TILE, TILE, 3), dtype=np.uint8) for _ in range(b)]
+                model.predict(dummy, device=device, verbose=False, imgsz=TILE, batch=b, **kw)
     cuda_sync(device)
 
 
@@ -363,11 +379,13 @@ def _render_and_save_vis(arr_bgr, merged, names, W, H, overview_path, crop_entri
 def format_timing_line(timings, tag=""):
     t = timings
     prefix = f"[计时]{tag} " if tag else "[计时] "
-    hit = " [预读命中]" if t.get("cache_hit") else ""
-    return (f"{prefix}total={t['total_ms']:.1f}ms{hit} "
+    backend = t.get("decode_backend") or ("cache" if t.get("cache_hit") else "")
+    b_tag = f"[{backend}]" if backend else ""
+    reload_part = f" | reload={t['reload_ms']:.1f}" if t.get("reload_ms") else ""
+    return (f"{prefix}total={t['total_ms']:.1f}ms{b_tag} "
             f"(decode={t['decode_ms']:.1f} | tile={t['tile_ms']:.1f} | "
             f"filter={t['filter_ms']:.1f} | infer={t['infer_ms']:.1f} | "
-            f"nms={t['nms_ms']:.1f} | vis={t['vis_ms']:.1f}) | "
+            f"nms={t['nms_ms']:.1f} | vis={t['vis_ms']:.1f}{reload_part}) | "
             f"tiles={t['tiles_run']}/{t['tiles_total']}")
 
 
@@ -464,7 +482,7 @@ def detect_one(model, path, conf, out_dir=None, roi=None, device="cpu",
                edge_penalty=TP.DEFAULT_EDGE_PENALTY, stitch_edge=True, merge_mode="nms",
                class_conf=None, tta=None, consensus_boost=False,
                roi_strict=True, roi_mode="center",
-               preloaded_bgr=None, cache_hit=False, decode_wait_ms=None):
+               preloaded_bgr=None, cache_hit=False, decode_wait_ms=None, decode_backend=None):
     t_total_0 = time.perf_counter()
     base = os.path.splitext(os.path.basename(path))[0]
     tile_sz = max(64, int(tile or TILE))
@@ -474,9 +492,10 @@ def detect_one(model, path, conf, out_dir=None, roi=None, device="cpu",
     if preloaded_bgr is not None:
         arr_bgr = preloaded_bgr
         decode_ms = float(decode_wait_ms) if decode_wait_ms is not None else 0.0
+        backend = decode_backend or ("cache" if cache_hit else "preloaded")
     else:
         t0 = time.perf_counter()
-        arr_bgr = read_image_bgr(path)
+        arr_bgr, backend = read_image_bgr_with_backend(path)
         decode_ms = (time.perf_counter() - t0) * 1000.0
     H, W = arr_bgr.shape[:2]
 
@@ -586,6 +605,7 @@ def detect_one(model, path, conf, out_dir=None, roi=None, device="cpu",
     total_ms = (time.perf_counter() - t_total_0) * 1000.0
     timings = {
         "decode_ms": round(decode_ms, 2),
+        "decode_backend": backend,
         "tile_ms": round(tile_ms, 2),
         "filter_ms": round(filter_ms, 2),
         "infer_ms": round(infer_ms, 2),
@@ -595,6 +615,9 @@ def detect_one(model, path, conf, out_dir=None, roi=None, device="cpu",
         "tiles_run": len(active_tiles),
         "tiles_total": total_tiles,
         "cache_hit": bool(cache_hit),
+        "batch": bs,
+        "fp16": bool(fp16 and not is_cpu_device(device)),
+        "device": "CPU" if is_cpu_device(device) else "GPU",
     }
     return {
         "file": path,
@@ -643,10 +666,17 @@ def detect_files(files, conf, out_dir, model=None, roi=None, weights=None, devic
             preloaded = None
             hit = False
             wait_ms = None
+            dec_backend = None
             if active_pf is not None:
                 if idx + 1 < len(files):
                     active_pf.prefetch(files[idx + 1:idx + 3])
-                preloaded, hit, wait_ms = active_pf.get(f)
+                if hasattr(active_pf, "get_with_source"):
+                    preloaded, src_tag, wait_ms = active_pf.get_with_source(f)
+                    hit = (src_tag != "cold")
+                    dec_backend = src_tag
+                else:
+                    preloaded, hit, wait_ms = active_pf.get(f)
+                    dec_backend = "cache" if hit else "cold"
             results.append(
                 detect_one(
                     model, f, conf, out_dir, roi=roi, device=dev,
@@ -658,6 +688,7 @@ def detect_files(files, conf, out_dir, model=None, roi=None, weights=None, devic
                     class_conf=class_conf, tta=tta, consensus_boost=consensus_boost,
                     roi_strict=roi_strict, roi_mode=roi_mode,
                     preloaded_bgr=preloaded, cache_hit=hit, decode_wait_ms=wait_ms,
+                    decode_backend=dec_backend,
                 )
             )
     finally:
