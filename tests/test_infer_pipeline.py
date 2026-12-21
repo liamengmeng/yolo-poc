@@ -174,17 +174,38 @@ class TestInferPipelineFixes(unittest.TestCase):
         self.assertNotIn("btnRedetectAll.Enabled = anyRedetectable;", upd_body)
         self.assertNotIn("btnRedetectAll.Enabled = _items.Any(", upd_body)
 
-        # 3) btnRedetectAll_Click / TriggerRedetectAll 必有明确反馈（空列表/检测中/全受保护弹窗且默认取消）
+        # 3) btnRedetectAll_Click / TriggerRedetectAll: 全部强制重检（含已标注/混合），确认默认按钮必须为 Button1（确定）
         self.assertIn("private void btnRedetectAll_Click(object sender, EventArgs e)", cs)
         self.assertIn("TriggerRedetectAll();", cs)
         m_trig = re.search(r"private void TriggerRedetectAll\(\)(.*?)\n        private void btnRedetectCurrent_Click", cs, re.S)
         self.assertIsNotNone(m_trig)
         trig_body = m_trig.group(1)
-        self.assertIn("MessageBoxDefaultButton.Button2", trig_body)
+        self.assertIn("MessageBoxDefaultButton.Button1", trig_body)
+        self.assertNotIn("MessageBoxDefaultButton.Button2", trig_body)
         self.assertIn("viewer.CancelActiveEdit();", trig_body)
-        self.assertIn("StartBatchDetect(true, -1, false);", trig_body)
-        self.assertIn("StartBatchDetect(true, -1, true);", trig_body)
-        self.assertIn("已取消重新检测全部", trig_body)
+        self.assertIn("StartBatchDetect(true);", trig_body)
+        self.assertNotIn("StartBatchDetect(true, -1, false)", trig_body)
+        self.assertIn("不会删除、也不会覆写", trig_body)
+        self.assertIn("自动还原为原标注快照", trig_body)
+
+        # 3b) StartBatchDetect 中 redetectAll 分支必须 targets == 全部（0.._items.Count-1），严禁因 IsAnnotationProtected continue 跳过
+        m_redet = re.search(r"else if \(redetectAll\)\s*\{(.*?)\n            \}\s*\n            else\s*\{", cs, re.S)
+        self.assertIsNotNone(m_redet, "未找到 StartBatchDetect 的 redetectAll 分支")
+        redet_body = m_redet.group(1)
+        self.assertNotIn("continue;", redet_body, "redetectAll 严禁跳过已标注/受保护图")
+        self.assertNotIn("protectedSkipped", redet_body, "redetectAll 不应计入 protectedSkipped")
+        self.assertIn("protectedSnapshots[i] = CaptureItemSnapshot(_items[i]);", redet_body)
+        self.assertIn("_items[i].HasSavedLabel = false;", redet_body)
+        self.assertIn("_items[i].AnnotationsModified = false;", redet_body)
+        self.assertIn("_items[i].MarkedAsNormal = false;", redet_body)
+        self.assertIn("targets.Add(i);", redet_body)
+
+        # 3c) 三按钮语义隔离：「开始检测」保持只检待检（else 分支仍按 NeedsDetect 跳过已标注），「重检当前图」不变
+        m_else = re.search(r"else if \(redetectAll\)\s*\{.*?\n            \}\s*\n            else\s*\{(.*?)\n            \}", cs, re.S)
+        self.assertIsNotNone(m_else)
+        self.assertIn("if (_items[i].NeedsDetect) targets.Add(i);", m_else.group(1))
+        self.assertIn("else if (_items[i].IsAnnotationProtected) protectedSkipped++;", m_else.group(1))
+        self.assertIn("正在重新检测全部 第 {0}/共 {1} 张", cs)
 
         # 4) StartBatchDetect 必须有 try/catch/finally 保证 _detecting=false 与 UpdateActionButtons() 永不卡死
         m_start = re.search(r"private async void StartBatchDetect\(.*?(?=\n        private async Task<bool> RunBatchDetectCoreAsync)", cs, re.S)

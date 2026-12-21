@@ -392,7 +392,7 @@ namespace yolotest
             tip.SetToolTip(btnDetect, "逐张检测待检图片并实时出结果；已有标注或已编辑过的图片会自动受保护跳过，不会被覆盖。");
             tip.SetToolTip(btnStop, "停止当前批量检测（等待当前这一张完成后停下，已完成的结果和你的标注修改会保留）。");
             tip.SetToolTip(btnRedetectCurrent, "只用当前模型与检测区域重新检测当前界面这一张图，其余图片保持不变；若当前图已有人工标注会先弹窗确认。");
-            tip.SetToolTip(btnRedetectAll, "重新检测全部未受人工标注保护的图片（若全部图都已有人工标注，会弹窗询问是否仅替换界面框重检，不删磁盘 .txt）。");
+            tip.SetToolTip(btnRedetectAll, "对当前列表全部图片强制重新检测（包含已有标注的图片，不跳过；界面框会替换为新结果，磁盘 .txt 在你保存前不会删除或覆写）。");
             tip.SetToolTip(chkHideAnnotated, "开启后右侧清单和翻页只显示尚未在「数据集/标注」中标注的图片；批量检测和「合并到训练集」仍按全部图片处理。");
             tip.SetToolTip(lstImages, "显示每张图片的检测与标注状态；点击任意一行可切换查看（切走前会自动保存改动）。");
             tip.SetToolTip(lstDetections, "点击任意一条缺陷记录，左侧大图会自动放大定位到该缺陷处。");
@@ -3014,7 +3014,8 @@ namespace yolotest
             }
             else
             {
-                btnDetect.Text = "重新检测";
+                bool anyUnprotected = _items.Any(x => !x.IsAnnotationProtected);
+                btnDetect.Text = anyUnprotected ? "重新检测" : "开始检测缺陷";
                 btnDetect.Enabled = true;
             }
         }
@@ -3036,6 +3037,13 @@ namespace yolotest
             bool anyNeedsDetect = _items.Any(x => x.NeedsDetect);
             if (!anyNeedsDetect)
             {
+                // 「开始检测」只检待检图，绝不擅自覆盖全部已标注图；仅当存在非保护已完成图时才允许重测
+                bool anyUnprotected = _items.Any(x => !x.IsAnnotationProtected);
+                if (!anyUnprotected)
+                {
+                    SetStatus(string.Format("全部 {0} 张图片均已有人工标注，无需待检；如需强制重检全部请点「重新检测全部」", _items.Count));
+                    return;
+                }
                 TriggerRedetectAll();
                 return;
             }
@@ -3061,43 +3069,42 @@ namespace yolotest
                 return;
             }
 
+            int total = _items.Count;
             int protectedCount = 0;
-            int unprotectedCount = 0;
-            for (int i = 0; i < _items.Count; i++)
+            for (int i = 0; i < total; i++)
             {
                 if (_items[i].IsAnnotationProtected) protectedCount++;
-                else unprotectedCount++;
             }
 
-            if (unprotectedCount > 0)
+            // 存在已有标注/受保护图时弹一次明确确认（默认按钮为「确定」，不拦截正常重检），混合与全已标注批次统一全部强制重检
+            if (protectedCount > 0)
             {
-                viewer.CancelActiveEdit();
-                StartBatchDetect(true, -1, false);
-                return;
-            }
-
-            SetStatus(string.Format("全部 {0} 张图片均已有人工标注或已修改（默认受保护），请确认是否仍要按当前模型重检全部…", protectedCount));
-            DialogResult ans = MessageBox.Show(
-                this,
-                string.Format(
-                    "当前列表中的全部 {0} 张图片均已有人工标注（或已编辑/标正常），默认受保护不会被自动覆盖。\n\n" +
-                    "是否仍要使用当前模型与参数重新检测全部 {0} 张？\n\n" +
-                    "说明：\n" +
-                    "· 点「确定」：用新检测结果替换界面上的框，便于对比新模型/新模式效果（不会删除磁盘上已有的标注 .txt 文件，除非你之后再次保存）；\n" +
-                    "· 点「取消」：不做任何改动，保留全部现有标注。",
-                    protectedCount),
-                "重新检测全部",
-                MessageBoxButtons.OKCancel,
-                MessageBoxIcon.Warning,
-                MessageBoxDefaultButton.Button2);
-            if (ans != DialogResult.OK)
-            {
-                SetStatus(string.Format("已取消重新检测全部：保留全部 {0} 张现有人工标注（如需只测一张可点「重检当前图」）", protectedCount));
-                return;
+                string scopeDesc = protectedCount == total
+                    ? string.Format("当前列表全部 {0} 张图片均已有标注", total)
+                    : string.Format("当前列表共 {0} 张图片（其中 {1} 张已有标注）", total, protectedCount);
+                SetStatus(string.Format("{0}，等待确认强制重新检测全部 {1} 张…", scopeDesc, total));
+                DialogResult ans = MessageBox.Show(
+                    this,
+                    string.Format(
+                        "{0}，点「确定」将对列表全部 {1} 张图片强制重新检测（不跳过已标注图）。\n\n" +
+                        "安全说明：\n" +
+                        "· 界面上的检测框会被新检测结果替换；\n" +
+                        "· 磁盘上已有的标注 .txt 在你主动保存前不会删除、也不会覆写；\n" +
+                        "· 若中途点「停止检测」或单图失败，未完成/失败的已标注图会自动还原为原标注快照。",
+                        scopeDesc, total),
+                    "确认重新检测全部",
+                    MessageBoxButtons.OKCancel,
+                    MessageBoxIcon.Question,
+                    MessageBoxDefaultButton.Button1);
+                if (ans != DialogResult.OK)
+                {
+                    SetStatus(string.Format("已取消重新检测全部（保留列表全部 {0} 张当前状态）", total));
+                    return;
+                }
             }
 
             viewer.CancelActiveEdit();
-            StartBatchDetect(true, -1, true);
+            StartBatchDetect(true);
         }
 
         private void btnRedetectCurrent_Click(object sender, EventArgs e)
@@ -3144,7 +3151,7 @@ namespace yolotest
             return true;
         }
 
-        private async void StartBatchDetect(bool redetectAll, int singleTargetIndex = -1, bool includeProtected = false)
+        private async void StartBatchDetect(bool redetectAll, int singleTargetIndex = -1)
         {
             if (_detecting)
             {
@@ -3191,17 +3198,12 @@ namespace yolotest
             }
             else if (redetectAll)
             {
-                if (includeProtected)
-                    protectedSnapshots = new Dictionary<int, DetectItemSnapshot>();
+                // 「重新检测全部」强制重检列表全部图片（包含已标注/受保护图，绝不跳过），仅记录原快照用于中途停止/失败还原
+                protectedSnapshots = new Dictionary<int, DetectItemSnapshot>();
                 for (int i = 0; i < _items.Count; i++)
                 {
                     if (_items[i].IsAnnotationProtected)
                     {
-                        if (!includeProtected)
-                        {
-                            protectedSkipped++;
-                            continue;
-                        }
                         protectedSnapshots[i] = CaptureItemSnapshot(_items[i]);
                         _items[i].HasSavedLabel = false;
                         _items[i].SavedLabelPath = null;
@@ -3218,12 +3220,22 @@ namespace yolotest
                     _items[i].MarkedAsNormal = false;
                     targets.Add(i);
                 }
-                lstImages.Invalidate();
-                if (_currentIndex >= 0 && !viewer.IsEditingBox && CurrentItem != null && !CurrentItem.IsAnnotationProtected)
-                    ShowImageAt(_currentIndex, false);
+                if (protectedSnapshots.Count == 0)
+                    protectedSnapshots = null;
+                if (_hideAnnotated)
+                {
+                    RebuildVisibleList(true, false);
+                }
+                else
+                {
+                    lstImages.Invalidate();
+                    if (_currentIndex >= 0 && !viewer.IsEditingBox && CurrentItem != null)
+                        ShowImageAt(_currentIndex, false);
+                }
             }
             else
             {
+                // 「开始检测 / 补检未完成」仅检尚未完成的非保护图，保持原有人工标注保护跳过规则
                 for (int i = 0; i < _items.Count; i++)
                 {
                     if (_items[i].NeedsDetect) targets.Add(i);
@@ -3234,7 +3246,7 @@ namespace yolotest
             if (targets.Count == 0)
             {
                 SetStatus(protectedSkipped > 0
-                    ? string.Format("全部 {0} 张均已有人工标注或已修改，已受保护跳过，不会被检测覆盖（点「重新检测全部」可确认强制重检）", protectedSkipped)
+                    ? string.Format("全部 {0} 张均已有人工标注或已修改，已受保护跳过；如需强制全部重检请点「重新检测全部」", protectedSkipped)
                     : "所有图片都已检测完成，如需重测请点「重新检测全部」");
                 UpdateActionButtons();
                 return;
@@ -3255,9 +3267,15 @@ namespace yolotest
 
             if (!singleMode)
             {
-                string skipPreview = protectedSkipped > 0 ? string.Format("，自动跳过已标注保护 {0} 张", protectedSkipped) : "";
-                SetStatus(string.Format("已开始{0}：待检测 {1} 张{2}…",
-                    redetectAll ? "重新检测全部" : "检测", targets.Count, skipPreview));
+                if (redetectAll)
+                {
+                    SetStatus(string.Format("已开始重新检测全部：第 0/共 {0} 张…", targets.Count));
+                }
+                else
+                {
+                    string skipPreview = protectedSkipped > 0 ? string.Format("，自动跳过已标注保护 {0} 张", protectedSkipped) : "";
+                    SetStatus(string.Format("已开始检测：共 {0} 张{1}…", targets.Count, skipPreview));
+                }
             }
 
             try
@@ -3349,6 +3367,8 @@ namespace yolotest
             string lastTimingSummary = "";
             int fallbackCount = 0;
             string lastFallbackReason = null;
+            int executedCount = 0;
+            int restoredOnStopCount = 0;
 
             for (int tIdx = 0; tIdx < targets.Count; tIdx++)
             {
@@ -3389,12 +3409,17 @@ namespace yolotest
                     {
                         SetStatus(string.Format("正在重检当前图（{0}），其余图片保持不变…{1}", item.FileName, bootTip));
                     }
+                    else if (redetectAll)
+                    {
+                        SetStatus(string.Format("正在重新检测全部 第 {0}/共 {1} 张：{2}（检测中可随时切图，运行期间手动改框仍受保护）{3}",
+                            tIdx + 1, targets.Count, item.FileName, bootTip));
+                    }
                     else
                     {
-                        SetStatus(total == 1
+                        SetStatus(targets.Count == 1 && total == 1
                             ? "正在检测缺陷，请稍候…" + bootTip
-                            : string.Format("正在检测第 {0}/{1} 张：{2}（检测中可随时切图查看或标注已完成图，已改图受保护）{3}",
-                                idx + 1, total, item.FileName, bootTip));
+                            : string.Format("正在检测 第 {0}/共 {1} 张：{2}（检测中可随时切图查看或标注已完成图，已改图受保护）{3}",
+                                tIdx + 1, targets.Count, item.FileName, bootTip));
                     }
                 }
 
@@ -3537,7 +3562,11 @@ namespace yolotest
                     }
                     else if (!userTookOver)
                     {
-                        if (!TryRestoreProtectedSnapshot(protectedSnapshots, idx, item))
+                        if (TryRestoreProtectedSnapshot(protectedSnapshots, idx, item))
+                        {
+                            restoredOnStopCount++;
+                        }
+                        else
                         {
                             item.Status = DetectItemStatus.Stopped;
                             item.ErrorMessage = null;
@@ -3682,6 +3711,7 @@ namespace yolotest
 
                 if (!cancelledDuringFallback && error == null)
                 {
+                    executedCount++;
                     double wallMs = swItemWall.Elapsed.TotalMilliseconds;
                     double uiMs = swUi.Elapsed.TotalMilliseconds;
                     lastTimingSummary = FormatTimingBreakdown(detTimings, waitMs, ipcMs, uiMs, viaFallback, fallbackReason, item.Device);
@@ -3702,21 +3732,30 @@ namespace yolotest
                         (_items[i].Status == DetectItemStatus.Pending ||
                          _items[i].Status == DetectItemStatus.Detecting))
                     {
-                        if (!TryRestoreProtectedSnapshot(protectedSnapshots, i, _items[i]))
+                        if (TryRestoreProtectedSnapshot(protectedSnapshots, i, _items[i]))
+                            restoredOnStopCount++;
+                        else
                             _items[i].Status = DetectItemStatus.Stopped;
                     }
                 }
-                lstImages.Invalidate();
-                if (_currentIndex >= 0 && CurrentItem != null)
+                if (_hideAnnotated && restoredOnStopCount > 0)
                 {
-                    if (viewer.IsEditingBox || CurrentItem.IsAnnotationProtected)
+                    RebuildVisibleList(true, false);
+                }
+                else
+                {
+                    lstImages.Invalidate();
+                    if (_currentIndex >= 0 && CurrentItem != null)
                     {
-                        UpdateCurrentFileBanner(CurrentItem);
-                        UpdateAnnotControls();
-                    }
-                    else
-                    {
-                        ShowImageAt(_currentIndex, false);
+                        if (viewer.IsEditingBox || CurrentItem.IsAnnotationProtected)
+                        {
+                            UpdateCurrentFileBanner(CurrentItem);
+                            UpdateAnnotControls();
+                        }
+                        else
+                        {
+                            ShowImageAt(_currentIndex, false);
+                        }
                     }
                 }
             }
@@ -3789,9 +3828,21 @@ namespace yolotest
 
             if (stoppedByUser)
             {
-                SetStatus(string.Format(
-                    "检测已停止：完成 {0}/{1}（共 {2} 处框，{3} 张正常，失败 {4} 张，剩余 {5} 张可点「补检未完成」或「重新检测全部」{6}）{7}",
-                    doneCount, total, totalDefects, normalCount, failedCount, stoppedCount + failedCount, skipNote, filterNote));
+                if (redetectAll)
+                {
+                    string restoreNote = restoredOnStopCount > 0
+                        ? string.Format("，已还原原标注 {0} 张", restoredOnStopCount)
+                        : "";
+                    SetStatus(string.Format(
+                        "重新检测全部已停止：已重检 {0}/共 {1} 张{2}（剩余 {3} 张可随时再点「重新检测全部」）{4}",
+                        executedCount, targets.Count, restoreNote, Math.Max(0, targets.Count - executedCount), filterNote));
+                }
+                else
+                {
+                    SetStatus(string.Format(
+                        "检测已停止：完成 {0}/{1}（共 {2} 处框，{3} 张正常，失败 {4} 张，剩余 {5} 张可点「补检未完成」或「重新检测全部」{6}）{7}",
+                        doneCount, total, totalDefects, normalCount, failedCount, stoppedCount + failedCount, skipNote, filterNote));
+                }
                 return false;
             }
 
@@ -3805,26 +3856,29 @@ namespace yolotest
                 }
                 string tookTag = !string.IsNullOrEmpty(lastTimingSummary) ? lastTimingSummary : FormatCost(single.Seconds, single.Device);
                 int cnt = single.EffectiveBoxCount;
+                string head = redetectAll ? "重新检测全部完成（第 1/共 1 张）" : "检测完成";
                 SetStatus(cnt == 0
-                    ? string.Format("检测完成：未发现缺陷 · {0}", tookTag)
-                    : string.Format("检测完成：共 {0} 处缺陷 · {1}", cnt, tookTag),
+                    ? string.Format("{0}：未发现缺陷 · {1}", head, tookTag)
+                    : string.Format("{0}：共 {1} 处缺陷 · {2}", head, cnt, tookTag),
                     fallbackCount > 0);
             }
             else
             {
                 string lastTag = !string.IsNullOrEmpty(lastTimingSummary) ? lastTimingSummary : FormatCost(lastSeconds, lastDevice);
                 string costNote = string.IsNullOrEmpty(lastTag) ? "" : " · 末张 " + lastTag;
+                string donePrefix = redetectAll ? "重新检测全部完成" : "批量检测全部完成";
                 if (failedCount > 0)
                 {
                     SetStatus(string.Format(
-                        "批量检测完成：完成 {0}/{1} 张 · 共 {2} 处框 · {3} 张正常 · 失败 {4} 张{5}{6}{7}{8}",
+                        "{0}：完成 {1}/{2} 张 · 共 {3} 处框 · {4} 张正常 · 失败 {5} 张{6}{7}{8}{9}",
+                        redetectAll ? "重新检测全部结束" : "批量检测完成",
                         doneCount, total, totalDefects, normalCount, failedCount, skipNote, costNote, fbNote, filterNote), true);
                 }
                 else
                 {
                     SetStatus(string.Format(
-                        "批量检测全部完成：共 {0} 张 · 共 {1} 处框 · {2} 张正常{3}{4}{5}{6}",
-                        total, totalDefects, normalCount, skipNote, costNote, fbNote, filterNote), fallbackCount > 0);
+                        "{0}：共 {1} 张 · 共 {2} 处框 · {3} 张正常{4}{5}{6}{7}",
+                        donePrefix, total, totalDefects, normalCount, skipNote, costNote, fbNote, filterNote), fallbackCount > 0);
                 }
             }
             return false;
