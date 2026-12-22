@@ -82,6 +82,7 @@ namespace yolotest
             this.btnOpenWork = new yolotest.UiButton();
             this.btnExport = new yolotest.UiButton();
             this.btnDeploy = new yolotest.UiButton();
+            this.btnKmodel = new yolotest.UiButton();
             this.lblResult = new System.Windows.Forms.Label();
             this.btnStart = new yolotest.UiButton();
             this.btnCancel = new yolotest.UiButton();
@@ -370,7 +371,7 @@ namespace yolotest
             this.cboImgsz.Font = yolotest.Ui.Font(9F);
             this.cboImgsz.ForeColor = yolotest.Ui.Text;
             this.cboImgsz.FormattingEnabled = true;
-            this.cboImgsz.Items.AddRange(new object[] { "640", "960", "1280", "1920", "2560" });
+            this.cboImgsz.Items.AddRange(new object[] { "320", "640", "960", "1280", "1920", "2560" });
             this.cboImgsz.Location = new System.Drawing.Point(660, 40);
             this.cboImgsz.Name = "cboImgsz";
             this.cboImgsz.Size = new System.Drawing.Size(92, 25);
@@ -662,6 +663,16 @@ namespace yolotest
             this.btnDeploy.Text = "部署到检测页";
             this.btnDeploy.Click += new System.EventHandler(this.btnDeploy_Click);
             //
+            this.btnKmodel.Anchor = ((System.Windows.Forms.AnchorStyles)((System.Windows.Forms.AnchorStyles.Bottom | System.Windows.Forms.AnchorStyles.Left)));
+            this.btnKmodel.Enabled = false;
+            this.btnKmodel.Kind = yolotest.UiButtonKind.Secondary;
+            this.btnKmodel.Location = new System.Drawing.Point(456, 748);
+            this.btnKmodel.Name = "btnKmodel";
+            this.btnKmodel.Size = new System.Drawing.Size(168, 36);
+            this.btnKmodel.TabIndex = 22;
+            this.btnKmodel.Text = "生成 K230 kmodel";
+            this.btnKmodel.Click += new System.EventHandler(this.btnKmodel_Click);
+            //
             this.lblResult.Anchor = ((System.Windows.Forms.AnchorStyles)(((System.Windows.Forms.AnchorStyles.Bottom | System.Windows.Forms.AnchorStyles.Left)
             | System.Windows.Forms.AnchorStyles.Right)));
             this.lblResult.AutoEllipsis = true;
@@ -705,6 +716,7 @@ namespace yolotest
             this.Controls.Add(this.btnOpenWork);
             this.Controls.Add(this.btnExport);
             this.Controls.Add(this.btnDeploy);
+            this.Controls.Add(this.btnKmodel);
             this.Controls.Add(this.cardLog);
             this.Controls.Add(this.cardEpochs);
             this.Controls.Add(this.lblEta);
@@ -801,6 +813,7 @@ namespace yolotest
         private yolotest.UiButton btnOpenWork;
         private yolotest.UiButton btnExport;
         private yolotest.UiButton btnDeploy;
+        private yolotest.UiButton btnKmodel;
         private System.Windows.Forms.Label lblResult;
         private yolotest.UiButton btnStart;
         private yolotest.UiButton btnCancel;

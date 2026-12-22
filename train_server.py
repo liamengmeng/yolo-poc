@@ -384,6 +384,16 @@ def do_scan(req):
 
 def do_preset(req, hw):
     p = auto_preset(hw, req.get("model") or "yolov8n")
+    # 保留界面当前选择的尺寸（例如 K230 常用的 320），避免自动推荐把 320 改回 640
+    try:
+        req_imgsz = int(req.get("imgsz") or 0)
+    except Exception:
+        req_imgsz = 0
+    if 0 < req_imgsz <= 640 and req_imgsz % 32 == 0:
+        if req_imgsz != p.get("imgsz"):
+            p["imgsz"] = req_imgsz
+            reason = p.get("reason") or ""
+            p["reason"] = (reason + "；" if reason else "") + f"保留界面尺寸 {req_imgsz}"
     p["stage"] = "preset"
     p["model"] = req.get("model") or "yolov8n"
     emit(p)
@@ -399,9 +409,12 @@ def do_train(req, hw):
     hparams = resolve_hparams(req)
 
     model_name = req.get("model") or "yolov8n"
-    # 切块固定 640（tiling.py 默认 tile=640，推理 detect.py 也用 TILE=640），
-    # 训练 imgsz 超过 640 只是把 640 块上采样放大，既没新细节又多吃 9 倍显存，统一压回 640。
-    if imgsz != 640:
+    # 切块固定 640（tiling.py 默认 tile=640，推理 detect.py 也用 TILE=640）。
+    # 超过 640 只是把 640 块上采样放大，既没新细节又多吃显存，统一压回 640；
+    # 320 等小于 640 的合法尺寸要保留，供 K230 部署场景使用。
+    if imgsz > 640:
+        imgsz = 640
+    if imgsz <= 0 or imgsz % 32 != 0:
         imgsz = 640
     # 训练前显存预检：batch 太大就按预算自动降，避免一开训就 OOM
     if device != "cpu":

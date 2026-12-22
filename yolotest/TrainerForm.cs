@@ -23,6 +23,8 @@ namespace yolotest
         private StreamWriter _in;      // UTF-8 包装后的 stdin
         private readonly JavaScriptSerializer _json = new JavaScriptSerializer();
         private bool _running;
+        private Process _kmodelProc;   // 一键生成 kmodel 的转换进程
+        private bool _kmodelRunning;
         private string _best;          // 训练完成的 best.pt
         private string _onnx;
         private string _ov;
@@ -96,7 +98,7 @@ namespace yolotest
 
             // 下拉默认值（稍后可能被上次保存的设置覆盖）
             cboModel.SelectedItem = "yolo11n";
-            cboImgsz.SelectedIndex = 0;
+            cboImgsz.SelectedItem = "640";
             cboDevice.SelectedIndex = 0;
             cboOptimizer.SelectedIndex = 0;
 
@@ -298,7 +300,8 @@ namespace yolotest
                 "默认 60 轮适合多数场景；样本较少可适当加大，配合早停不会白跑。");
             _tip.SetToolTip(cboImgsz,
                 "尺寸 imgsz：模型每次看的单张图块边长（像素）。\n" +
-                "本项目会自动把大图切成 640×640 小块再训练，保持默认 640 即可。");
+                "640 = 默认，精度与速度均衡；320 = 更快、更省内存，适合 K230 实时场景（小目标精度可能下降）。\n" +
+                "本项目会自动把大图切成 640×640 小块再训练，新手保持 640 即可。");
             _tip.SetToolTip(cboDevice,
                 "计算设备：有 NVIDIA 独立显卡时选「自动（推荐）」或 GPU 0（比 CPU 快几十倍）。");
             _tip.SetToolTip(cboOptimizer,
@@ -334,6 +337,10 @@ namespace yolotest
             if (chkAutoDeploy != null)
                 _tip.SetToolTip(chkAutoDeploy, "勾上后：训练一结束就把 best.pt 自动部署到检测页，不用再手动点「部署到检测页」；\n取消勾选则训练完只保存权重，由你手动决定是否部署。");
             _tip.SetToolTip(btnExport, "把 best.pt 导出为 ONNX / OpenVINO 格式，供无独显电脑或工控机加速推理（常规在本机检测无需导出）");
+            _tip.SetToolTip(btnKmodel,
+                "一键把当前训练出的 best.pt 转成 K230 可运行的 kmodel：\n" +
+                "自动导出 ONNX → 量化校准 → 编译 kmodel，输入尺寸取上方「尺寸」当前选择（推荐 320 或 640）。\n" +
+                "需要已安装 nncase 与 nncase-kpu 2.11.0。");
             _tip.SetToolTip(btnOpenWork, "打开本次训练结果文件夹（内含最佳权重 best.pt、曲线图 results.png 与日志）");
             _tip.SetToolTip(btnStart, "自动拆分训练集与验证集、切块并开始训练，完成后生成最优权重 best.pt");
             _tip.SetToolTip(btnCancel, "立即终止当前正在运行的训练任务");
@@ -539,7 +546,7 @@ namespace yolotest
 
         private void UpdateStartEnabled()
         {
-            btnStart.Enabled = _serviceReady && !_running;
+            btnStart.Enabled = _serviceReady && !_running && !_kmodelRunning;
         }
 
         private static void Dbg(string s)
@@ -825,6 +832,7 @@ namespace yolotest
                     _best = S(m["best"]);
                     btnExport.Enabled = true;
                     btnDeploy.Enabled = true;
+                    btnKmodel.Enabled = !_kmodelRunning && !string.IsNullOrEmpty(_best) && File.Exists(_best);
                     btnOpenWork.Enabled = !string.IsNullOrEmpty(_workDir);
 
                     double totalSec = (DateTime.Now - _t0).TotalSeconds;
@@ -1136,11 +1144,13 @@ namespace yolotest
 
         private void SetBusy(bool busy)
         {
-            btnStart.Enabled = !busy && _serviceReady;
+            btnStart.Enabled = !busy && _serviceReady && !_kmodelRunning;
             btnScan.Enabled = !busy;
             btnCancel.Enabled = busy;
             btnPickImages.Enabled = !busy;
             btnPickLabels.Enabled = !busy;
+            if (btnKmodel != null)
+                btnKmodel.Enabled = !busy && !_kmodelRunning && !string.IsNullOrEmpty(_best) && File.Exists(_best);
             if (btnUseDataset != null)
                 btnUseDataset.Enabled = !busy && _usingCustomDirs && DatasetManager.IsRootReady;
             numEpochs.Enabled = !busy;
@@ -1395,22 +1405,25 @@ namespace yolotest
             _presetTimer.Start();
         }
 
-        private void RequestPreset()
+        private void RequestPreset(bool resetImgsz = false)
         {
             if (_running) return;
             if (!EnsureProc()) return;
             _presetSeq++;
             AppendLog("根据当前硬件和模型重新计算推荐参数…");
+            // 自动推荐时保留界面已选尺寸；点「恢复硬件推荐参数」时才重置为 640
+            int curImgsz = I(cboImgsz.SelectedItem);
             Send(new Dictionary<string, object>
             {
                 { "cmd", "preset" },
                 { "model", S(cboModel.SelectedItem) },
+                { "imgsz", resetImgsz ? 640 : curImgsz },
             });
         }
 
         private void btnPreset_Click(object sender, EventArgs e)
         {
-            RequestPreset();
+            RequestPreset(true);
         }
 
         private void btnClearLog_Click(object sender, EventArgs e)
@@ -1483,6 +1496,7 @@ namespace yolotest
             SetBusy(true);
             btnExport.Enabled = false;
             btnDeploy.Enabled = false;
+            btnKmodel.Enabled = false;
             btnOpenWork.Enabled = true;
             lblResult.Text = "";
             progressBar.Value = 0;
@@ -1555,6 +1569,218 @@ namespace yolotest
             AppendLog("开始导出 ONNX（动态 batch）与 OpenVINO，可能需要半分钟到两分钟…");
             lblEta.Text = "正在导出模型…";
             Send(new Dictionary<string, object> { { "cmd", "export" }, { "weights", _best }, { "imgsz", 640 } });
+        }
+
+        private string ResolveKmodelCalibDir()
+        {
+            // 优先用本次训练生成的验证集切片；没有则退回训练切片或原始图片目录
+            if (!string.IsNullOrEmpty(_workDir))
+            {
+                string val = Path.Combine(_workDir, "tiled", "images", "val");
+                if (Directory.Exists(val)) return val;
+                string train = Path.Combine(_workDir, "tiled", "images", "train");
+                if (Directory.Exists(train)) return train;
+            }
+            if (!string.IsNullOrEmpty(_best) && File.Exists(_best))
+            {
+                try
+                {
+                    DirectoryInfo weightsDir = new FileInfo(_best).Directory;
+                    if (weightsDir != null && weightsDir.Parent != null &&
+                        weightsDir.Parent.Parent != null && weightsDir.Parent.Parent.Parent != null)
+                    {
+                        string work = weightsDir.Parent.Parent.Parent.FullName;
+                        string val = Path.Combine(work, "tiled", "images", "val");
+                        if (Directory.Exists(val)) return val;
+                        string train = Path.Combine(work, "tiled", "images", "train");
+                        if (Directory.Exists(train)) return train;
+                    }
+                }
+                catch { }
+            }
+            if (!string.IsNullOrEmpty(txtImages.Text) && Directory.Exists(txtImages.Text))
+                return txtImages.Text;
+            return null;
+        }
+
+        private void SetKmodelBusy(bool busy)
+        {
+            _kmodelRunning = busy;
+            bool hasBest = !string.IsNullOrEmpty(_best) && File.Exists(_best);
+            btnKmodel.Enabled = !busy && !_running && hasBest;
+            btnExport.Enabled = !busy && !_running && hasBest;
+            btnDeploy.Enabled = !busy && !_running && hasBest;
+            btnStart.Enabled = !busy && !_running && _serviceReady;
+            btnCancel.Enabled = !busy && _running;
+            btnOpenWork.Enabled = !busy && !_running && !string.IsNullOrEmpty(_workDir);
+            cboImgsz.Enabled = !busy && !_running;
+            btnScan.Enabled = !busy && !_running;
+            btnPreset.Enabled = !busy && !_running;
+            btnPickImages.Enabled = !busy && !_running;
+            btnPickLabels.Enabled = !busy && !_running;
+            if (btnUseDataset != null)
+                btnUseDataset.Enabled = !busy && !_running && _usingCustomDirs && DatasetManager.IsRootReady;
+        }
+
+        private void KillKmodelProc()
+        {
+            try
+            {
+                Process p = _kmodelProc;
+                if (p != null && !p.HasExited)
+                {
+                    using (var k = Process.Start(new ProcessStartInfo(
+                        "taskkill", "/PID " + p.Id + " /T /F")
+                    {
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                    }))
+                    {
+                        if (k != null) k.WaitForExit(5000);
+                    }
+                    p.WaitForExit(3000);
+                }
+            }
+            catch { }
+        }
+
+        private void btnKmodel_Click(object sender, EventArgs e)
+        {
+            if (_kmodelRunning) return;
+            if (_running)
+            {
+                AppendLog("训练进行中，请等训练结束后再生成 kmodel");
+                return;
+            }
+            if (string.IsNullOrEmpty(_best) || !File.Exists(_best))
+            {
+                AppendLog("尚未找到训练好的 best.pt：请先完成一次训练");
+                return;
+            }
+
+            string py = Cfg("YoloPython", DefaultPython);
+            if (string.IsNullOrEmpty(py) || !File.Exists(py))
+            {
+                AppendLog("找不到 Python 解释器：" + py + "（请先到「0. 运行环境」检查）");
+                return;
+            }
+            string script = Path.Combine(AppEnv.Root, "export_kmodel.py");
+            if (!File.Exists(script))
+            {
+                AppendLog("找不到 kmodel 转换脚本：" + script);
+                return;
+            }
+
+            string imgszTxt = S(cboImgsz.SelectedItem);
+            int imgsz;
+            if (string.IsNullOrEmpty(imgszTxt) || !int.TryParse(imgszTxt, out imgsz) ||
+                imgsz <= 0 || imgsz % 32 != 0)
+            {
+                AppendLog("当前尺寸无效：" + imgszTxt + "（K230 要求输入边长为 32 的倍数，例如 320 或 640）");
+                return;
+            }
+            string calib = ResolveKmodelCalibDir();
+            if (string.IsNullOrEmpty(calib) || !Directory.Exists(calib))
+            {
+                AppendLog("找不到量化校准图片目录（需要本次训练生成的 tiled\\images\\val 或数据集图片目录）");
+                return;
+            }
+
+            var sb = new StringBuilder();
+            sb.Append("-B -u -X utf8 \"").Append(script).Append("\"");
+            sb.Append(" --weights \"").Append(_best).Append("\"");
+            sb.Append(" --imgsz ").Append(imgsz);
+            sb.Append(" --calib-dir \"").Append(calib).Append("\"");
+            // 不传 --skip-export：保证 ONNX 的输入尺寸与本次选择的 imgsz 一致
+
+            var psi = new ProcessStartInfo
+            {
+                FileName = py,
+                Arguments = sb.ToString(),
+                WorkingDirectory = AppEnv.Root,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8,
+            };
+            // nncase 需要 .NET 7 运行时；本机只装了更高版本时允许向上滚动
+            psi.EnvironmentVariables["DOTNET_ROLL_FORWARD"] = "Major";
+            AppEnv.ApplyPythonLaunch(psi, py);
+
+            var p = new Process { StartInfo = psi, EnableRaisingEvents = true };
+            p.OutputDataReceived += (s, ev) =>
+            {
+                if (ev.Data == null) return;
+                try { BeginInvoke((Action)(() => AppendLog("  [kmodel] " + ev.Data))); } catch { }
+            };
+            p.ErrorDataReceived += (s, ev) =>
+            {
+                if (string.IsNullOrEmpty(ev.Data)) return;
+                try { BeginInvoke((Action)(() => AppendLog("  [kmodel:err] " + ev.Data))); } catch { }
+            };
+            p.Exited += (s, ev) =>
+            {
+                try { p.WaitForExit(); } catch { }
+                int code = -1;
+                try { code = p.ExitCode; } catch { }
+                if (IsDisposed) return;
+                try
+                {
+                    BeginInvoke((Action)(() =>
+                    {
+                        if (_kmodelProc != p) return;
+                        _kmodelProc = null;
+                        SetKmodelBusy(false);
+                        if (code == 0)
+                        {
+                            string km = Path.ChangeExtension(_best, ".kmodel");
+                            if (File.Exists(km))
+                            {
+                                long bytes = new FileInfo(km).Length;
+                                AppendLog("════════ K230 kmodel 生成完成 ════════");
+                                AppendLog("kmodel 路径：" + km + "（" + (bytes / 1024.0).ToString("F1") + " KB）");
+                                lblEta.Text = "kmodel 已生成：" + km;
+                            }
+                            else
+                            {
+                                AppendLog("转换脚本已结束，但未找到 kmodel 输出：" + km);
+                                lblEta.Text = "kmodel 未找到，请看日志";
+                            }
+                        }
+                        else
+                        {
+                            AppendLog("✖ kmodel 生成失败（退出码 " + code +
+                                      "），请查看上方日志；常见原因：nncase / nncase-kpu 未安装或版本不一致" +
+                                      "；若卡在 onnxslim 崩溃（-1073741819），直接重新点击生成即可（新版已跳过 simplify）");
+                            lblEta.Text = "kmodel 生成失败，看日志末尾";
+                        }
+                    }));
+                }
+                catch { }
+            };
+
+            _kmodelProc = p;
+            SetKmodelBusy(true);
+            AppendLog("────────── 生成 K230 kmodel " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " ──────────");
+            AppendLog("权重：" + _best);
+            AppendLog("输入尺寸：" + imgsz + "×" + imgsz + " · 校准图目录：" + calib);
+            AppendLog("流程：best.pt → ONNX → 量化校准 → kmodel，可能需要 1~3 分钟…");
+            lblEta.Text = "正在生成 K230 kmodel（ONNX → 校准 → 编译）…";
+            try
+            {
+                p.Start();
+                p.BeginOutputReadLine();
+                p.BeginErrorReadLine();
+            }
+            catch (Exception ex)
+            {
+                _kmodelProc = null;
+                SetKmodelBusy(false);
+                AppendLog("✖ 启动 kmodel 转换失败：" + ex.Message);
+                lblEta.Text = "kmodel 转换启动失败";
+            }
         }
 
         private void btnDeploy_Click(object sender, EventArgs e)
@@ -1725,7 +1951,6 @@ namespace yolotest
 
         private void OnFormClosing(object sender, FormClosingEventArgs e)
         {
-            _closing = true;
             if (_running)
             {
                 if (MessageBox.Show(this, "训练仍在进行，关闭窗口会立即终止训练。确定关闭？",
@@ -1735,8 +1960,19 @@ namespace yolotest
                     return;
                 }
             }
+            if (_kmodelRunning)
+            {
+                if (MessageBox.Show(this, "kmodel 仍在生成，关闭窗口会立即终止转换。确定关闭？",
+                        "正在生成 kmodel", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK)
+                {
+                    e.Cancel = true;
+                    return;
+                }
+            }
+            _closing = true;
             SaveSettings();
             KillProc();
+            KillKmodelProc();
         }
 
         private static void CopyDir(string src, string dst)

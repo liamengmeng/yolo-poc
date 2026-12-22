@@ -3687,7 +3687,7 @@ namespace yolotest
 
                 Stopwatch swUi = Stopwatch.StartNew();
                 RefreshImageListItem(idx);
-                long nowUiMs = uiThrottleSw.ElapsedMilliseconds;
+                nowUiMs = uiThrottleSw.ElapsedMilliseconds;
                 if (idx == _currentIndex || tIdx == targets.Count - 1 || nowUiMs - lastSummaryUiMs >= 80)
                 {
                     UpdateSummaryBar();
