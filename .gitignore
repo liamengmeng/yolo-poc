@@ -65,3 +65,6 @@ server/data/
 # 仓库内随附的部署权重与训练快照（只放行这两处小文件）
 !weights/best.pt
 !docs/training/**/data.yaml
+
+# nncase/kmodel 转换临时目录
+tmp/
