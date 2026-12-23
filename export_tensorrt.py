@@ -342,7 +342,9 @@ def build_parser():
     ap.add_argument("--static-batch", action="store_true",
                     help="关闭动态 batch（不推荐；默认开启 dynamic=True 以兼容 1~batch 尾批）")
     ap.add_argument("--no-simplify", action="store_true",
-                    help="导出中间 ONNX 时关闭图简化（未安装 onnxslim 时可加此参数）")
+                    help="导出中间 ONNX 时关闭图简化（默认已关闭：Windows 上 onnxslim 可能崩溃）")
+    ap.add_argument("--simplify", action="store_true",
+                    help="导出中间 ONNX 时启用 onnxslim 图简化（部分 Windows 环境会 0xC0000005 崩溃）")
     ap.add_argument("--out", default=None,
                     help="可选：自定义输出 .engine 路径（默认生成在输入权重同目录）")
     ap.add_argument("--deploy", action="store_true",
@@ -394,7 +396,7 @@ def main():
         device=dev,
         fp16=not args.no_fp16,
         dynamic=not args.static_batch,
-        simplify=not args.no_simplify,
+        simplify=bool(args.simplify) and not args.no_simplify,
         out_path=args.out,
     )
     if args.deploy:
