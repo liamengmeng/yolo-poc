@@ -11,21 +11,21 @@ Windows 桌面版（C# WinForms）+ Python/YOLO 推理训练管线，用于光�
 | `detect.py` `detect_server.py` | 单图检测与常驻检测服务（切块 640、FP16、batch、框级 ROI、空白预筛、防竞态热重载、分段计时） |
 | `infer_full.py` | 在人工真值集上做 GT 回归评估（gt/pred/matched/fp/missed，支持 WBF/TTA/ROI 对比） |
 | `tiling.py` `train_server.py` `auto_pseudo_label.py` | 精确切片（含难负样本增强）、暗场小缺陷训练服务、伪标签质量门槛与合并 |
-| `export_tensorrt.py` `env_check.py` | TensorRT 导出（Windows 暂不可用）、环境检查 |
+| `export_tensorrt.py` `env_check.py` | TensorRT 导出（FP16、动态 batch，Windows 已实测可用）、环境检查 |
 | `server/` | FastAPI 账号服务（环境变量邀请码 / 设备码一次性登录 / 令牌过期与吊销 / 上传校验与限流） |
 | `tests/` | Python 自动化单元测试（跨切片合并、切片裁切、验证集隔离、服务端安全） |
 | `PLAN.md` `使用说明.md` | 原始加速方案与新手使用说明 |
 | `docs/优化方案与工作纪要_2026-12-18.md` | 优化改动、实测数据、下一步路线 |
 | `docs/聊天记录_2026-12-17_18.md` | 2026-12-17 ～ 12-18 会话记录 |
 | `docs/training/ui_opt_20261217_yolo11n/` | yolo11n 训练参数、results.csv、PR 曲线、混淆矩阵、服务端日志 |
-| `weights/best.pt` | 随仓附带的 yolo11n 部署权重（5.5 MB；`runs/poc/weights/best.pt` 缺失时自动兜底） |
+| `weights/best_<日期>_<时间>.pt` / `.kmodel` / `.engine` | 随仓附带的版本化权重（文件名含产出时间）：`best_20261218_1621.pt`（旧 640 版）、`best_20261221_2353.pt`（320 训练版，当前部署）、`best_20261221_2353.kmodel`（K230 320 版）、`best_20261223_1612.engine`（TensorRT FP16 引擎，绑定 4070 Super/CUDA12/TRT11.5）；`runs/poc/weights/best.pt` 缺失时自动兜底最新 `.pt` |
 | `dataset/` | 标注快照（118 个 .txt / 756 框 / 单类 class0）与图片清单 |
 
 ## 快速使用与常用命令
 
 - **启动工作台**：运行 `启动工作台.bat`（或编译后运行 `yolotest/bin/Debug/yolotest.exe`）。首次在顶部点击「选择数据集」即可四页共用 `图片 / 标注 / 待检`。
 - **单图/批量检测与高召回模式**：
-  - 标准检测（克隆即用，自动兜底 `weights/best.pt`）：`python detect.py 待检目录 --conf 0.40`
+  - 标准检测（克隆即用，自动兜底 `weights/best_*.pt` 最新一份）：`python detect.py 待检目录 --conf 0.40`
   - 框级 ROI + WBF + 翻转 TTA / 共识召回对比：`python infer_full.py --img-dir <原图目录> --lbl-dir data/标注-样品 --conf 0.40 --merge-mode wbf --tta h --consensus --no-vis`
 - **启动账号服务端**：设置 `YOLO_INVITE_CODE` 后运行 `启动服务端.bat`（未设置时启动会自动生成临时随机邀请码并打印在终端；公网 HTTPS 隧道部署请设置 `YOLO_COOKIE_SECURE=1`）。
 - **运行单元测试**：`python -m unittest discover -s tests -v`

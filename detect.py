@@ -40,7 +40,20 @@ import tile_postprocess as TP
 WEIGHTS_DIR = os.path.join(HERE, "runs", "poc", "weights")
 ENGINE_WEIGHTS = os.path.join(WEIGHTS_DIR, "best.engine")
 WEIGHTS = os.path.join(WEIGHTS_DIR, "best.pt")
-FALLBACK_WEIGHTS = os.path.join(HERE, "weights", "best.pt")
+def _fallback_weights():
+    """仓库随附权重：weights/best_YYYYMMDD_HHMM.pt 取最新一份，兼容旧版 weights/best.pt。"""
+    d = os.path.join(HERE, "weights")
+    try:
+        dated = sorted(f for f in os.listdir(d)
+                       if f.startswith("best_") and f.endswith(".pt"))
+    except OSError:
+        dated = []
+    if dated:
+        return os.path.join(d, dated[-1])
+    return os.path.join(d, "best.pt")
+
+
+FALLBACK_WEIGHTS = _fallback_weights()
 
 NAMES = ["defect0", "defect1"]   # 仅当模型自身没带类别名时兜底
 TILE = 640

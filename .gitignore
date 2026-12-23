@@ -62,8 +62,10 @@ Thumbs.db
 # 服务端运行时数据（用户/令牌/检测结果）
 server/data/
 
-# 仓库内随附的部署权重与训练快照（只放行这两处小文件）
-!weights/best.pt
+# 仓库内随附的部署权重与训练快照（weights/ 下带日期时间的版本化权重放行）
+!weights/best_*.pt
+!weights/best_*.kmodel
+!weights/best_*.engine
 !docs/training/**/data.yaml
 
 # nncase/kmodel 转换临时目录

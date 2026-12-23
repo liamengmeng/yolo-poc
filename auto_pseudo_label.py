@@ -260,7 +260,7 @@ def merge_for_training(labeled_dir, out_dir, merge_dir):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--weights", default=None, help="模型权重路径（留空自动选 runs/poc/weights/best.pt 或 weights/best.pt）")
+    ap.add_argument("--weights", default=None, help="模型权重路径（留空自动选 runs/poc/weights/best.pt 或 weights/best_*.pt）")
     ap.add_argument("--img-dir", default=os.path.join(WS, "样品20261207"))
     ap.add_argument("--labeled-dir", default=os.path.join(WS, "标注-样品"))
     ap.add_argument("--out-dir", default=os.path.join(WS, "标注-伪标签"))
@@ -330,7 +330,7 @@ def main():
 
     if not os.path.exists(weights):
         print("[中止] 找不到模型权重: %s" % weights)
-        print("        伪标签必须依赖初版模型。请先部署 runs/poc/weights/best.pt 或放入 weights/best.pt，")
+        print("        伪标签必须依赖初版模型。请先部署 runs/poc/weights/best.pt 或放入 weights/best_*.pt，")
         print("        或用 --weights 指定其它权重路径。")
         return
 
