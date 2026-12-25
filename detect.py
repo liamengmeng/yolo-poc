@@ -103,7 +103,7 @@ def is_cpu_device(device):
 
 def cuda_sync(device):
     """CUDA 核函数异步执行：分段计时起止点必须同步才能拿到真实耗时。"""
-    if not is_cpu_device(device) and cuda_ok():
+    if isinstance(device, int) and cuda_ok():
         try:
             torch.cuda.synchronize()
         except Exception:
@@ -195,7 +195,7 @@ def fast_predict_kwargs(device, fp16=True, weights=None, model=None):
     """GPU 上默认启用 FP16 半精度推理（Ada sm_89 吞吐约为 FP32 的 4×）。
     TensorRT .engine 的精度在导出时已固化，直接沿用引擎原生精度；
     CPU 不启用半精度；--no-fp16 时在 GPU 显式关闭 half 以作 FP32 基线对照。"""
-    if is_cpu_device(device):
+    if not isinstance(device, int):
         return {}
     if is_engine_model(model, weights):
         return {}
@@ -210,13 +210,24 @@ def fast_predict_kwargs(device, fp16=True, weights=None, model=None):
     return {"half": True}
 
 
+def openvino_xpu_ok():
+    """本机 OpenVINO 是否有可用的 Intel GPU（核显/独显）"""
+    try:
+        import openvino as ov
+        return any(str(d).upper().startswith("GPU") for d in ov.Core().available_devices)
+    except Exception:
+        return False
+
+
 def pick_device(model, device=None, weights=None):
-    """.engine / .pt 模型且 CUDA 可用 → GPU 0；onnx / openvino 默认 CPU。"""
+    """.engine / .pt 模型且 CUDA 可用 → GPU 0；openvino 模型优先 Intel GPU（xpu），没有则 CPU；onnx 默认 CPU。"""
     if device is not None:
         return normalize_device(device)
     p = model_source_path(model, weights)
     if (p.endswith(".engine") or p.endswith(".pt")) and cuda_ok():
         return 0
+    if "_openvino_model" in p.lower() and openvino_xpu_ok():
+        return "xpu"
     return "cpu"
 
 
@@ -349,8 +360,14 @@ def _get_pinned_u8_buffer(batch_sz, tile_sz, pin=True):
 
 def _inspect_runtime(model, device, weights=None):
     """读取底层模型真实运行设备、真实 FP16 状态与当前 GPU 显存余量（MB）。"""
+    if is_cpu_device(device):
+        _dev_str = "cpu"
+    elif isinstance(device, int):
+        _dev_str = f"cuda:{device}"
+    else:
+        _dev_str = str(device)
     info = {
-        "actual_device": "cpu" if is_cpu_device(device) else f"cuda:{device}",
+        "actual_device": _dev_str,
         "actual_fp16": False,
         "vram_used_mb": 0,
         "vram_free_mb": 0,
@@ -371,7 +388,7 @@ def _inspect_runtime(model, device, weights=None):
     elif is_engine_model(model, weights):
         info["actual_fp16"] = True
 
-    if not is_cpu_device(device) and cuda_ok():
+    if isinstance(device, int) and cuda_ok():
         try:
             dev_idx = int(device) if isinstance(device, int) else 0
             free_b, total_b = torch.cuda.mem_get_info(dev_idx)
@@ -465,7 +482,7 @@ def _fast_pt_batch_forward(ab, batch_imgs, valid_len, pad_b, tile_sz, device, fp
 
 def warmup_model(model, device, batch_size=DEFAULT_BATCH, fp16=True, rounds=1, weights=None):
     """按固定预热桶（16 / 8 / 4）预热模型并自检直连 GPU 路径，彻底消除首图与变长尾批卡顿。"""
-    wb = 1 if is_cpu_device(device) else max(1, int(batch_size))
+    wb = max(1, int(batch_size)) if isinstance(device, int) else 1
     kw = fast_predict_kwargs(device, fp16=fp16, weights=weights, model=model)
 
     # 先通过一次标准 model.predict 初始化 Ultralytics predictor 与 AutoBackend（完成 fuse 与 fp16 转换）
@@ -474,7 +491,7 @@ def warmup_model(model, device, batch_size=DEFAULT_BATCH, fp16=True, rounds=1, w
     cuda_sync(device)
 
     warm_batches = [wb]
-    if not is_cpu_device(device):
+    if isinstance(device, int):
         for b in (16, 8, 4):
             if b <= wb and b not in warm_batches:
                 warm_batches.append(b)
@@ -734,7 +751,7 @@ def detect_one(model, path, conf, out_dir=None, roi=None, device="cpu",
     views = TP.parse_tta_views(tta)
     preds = []
 
-    use_fixed_buckets = not is_cpu_device(device)
+    use_fixed_buckets = isinstance(device, int)
     uniform_shape = (
         len(active_tiles) > 0
         and all(im.shape == (tile_sz, tile_sz, 3) and im.dtype == np.uint8 for im in active_tiles)

@@ -1148,6 +1148,8 @@ namespace yolotest
             for (int i = 0; i < subDirs.Length; i++)
             {
                 string name = Path.GetFileName(subDirs[i]);
+                // OpenVINO 模型是目录（*_openvino_model），直接把目录作为可选项，不再向下递归
+                if (name.EndsWith("_openvino_model", StringComparison.OrdinalIgnoreCase)) { files.Add(subDirs[i]); continue; }
                 bool skip = false;
                 for (int k = 0; k < ModelSkipDirs.Length; k++)
                     if (string.Equals(name, ModelSkipDirs[k], StringComparison.OrdinalIgnoreCase)) { skip = true; break; }
@@ -1236,12 +1238,12 @@ namespace yolotest
             bool savedMissing = false;
             if (!string.IsNullOrEmpty(keepPath))
             {
-                if (File.Exists(keepPath)) AddModelItem(keepPath, keepPath);
+                if (ModelExists(keepPath)) AddModelItem(keepPath, keepPath);
                 SelectModel(keepPath);
             }
             else if (!string.IsNullOrEmpty(saved))
             {
-                if (File.Exists(saved)) AddModelItem(saved, saved);
+                if (ModelExists(saved)) AddModelItem(saved, saved);
                 else savedMissing = true;
                 SelectModel(saved);
             }
@@ -1263,6 +1265,12 @@ namespace yolotest
         /// <summary>文件 MD5（缓存结果）：用于识别内容完全相同的重复权重</summary>
         private static string FileMd5(string path)
         {
+            if (Directory.Exists(path))
+            {
+                // OpenVINO 模型目录：不读内容，用路径做唯一键（避免与同名 .pt 互相去重）
+                try { return "dir|" + path.ToLowerInvariant() + "|" + Directory.GetLastWriteTimeUtc(path).Ticks; }
+                catch { return "dir|" + path.ToLowerInvariant(); }
+            }
             FileInfo fi = new FileInfo(path);
             string key = path + "|" + fi.Length + "|" + fi.LastWriteTimeUtc.Ticks;
             string val;
@@ -1282,6 +1290,12 @@ namespace yolotest
             catch { val = key; }
             lock (_md5Cache) { _md5Cache[key] = val; }
             return val;
+        }
+
+        /// <summary>模型路径存在性：.pt/.onnx 是文件，OpenVINO 模型是目录</summary>
+        private static bool ModelExists(string path)
+        {
+            return !string.IsNullOrEmpty(path) && (File.Exists(path) || Directory.Exists(path));
         }
 
         /// <summary>位于 runs\poc\weights 下的权重 = 检测页默认使用的部署模型</summary>
@@ -1384,8 +1398,8 @@ namespace yolotest
                 dlg.Description = "选择模型所在文件夹（自动查找其中的 best.pt 等模型文件）";
                 dlg.ShowNewFolderButton = false;
                 ModelItem cur = cboModel.SelectedItem as ModelItem;
-                if (cur != null && !string.IsNullOrEmpty(cur.Path) && File.Exists(cur.Path))
-                    dlg.SelectedPath = Path.GetDirectoryName(cur.Path);
+                if (cur != null && !string.IsNullOrEmpty(cur.Path) && ModelExists(cur.Path))
+                    dlg.SelectedPath = Directory.Exists(cur.Path) ? cur.Path : Path.GetDirectoryName(cur.Path);
                 if (dlg.ShowDialog(this) != DialogResult.OK) return;
 
                 string path = FindModelInFolder(dlg.SelectedPath);

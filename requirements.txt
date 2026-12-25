@@ -1,0 +1,28 @@
+# 核心训练与推理（PyTorch / Ultralytics）
+# 注：CUDA 版 PyTorch 请按本机显卡驱动通过 pytorch.org 对应命令安装；CPU 版直接 pip 安装即可
+ultralytics>=8.4.231
+torch>=2.4.0
+torchvision>=0.19.0
+
+# 图像与数值计算
+opencv-python>=4.10.0
+numpy>=1.26.0
+Pillow>=10.0.0
+
+# OpenVINO 多后端推理（CPU / Intel 核显 xpu）
+openvino>=2025.1.0
+
+# ONNX 导出与简化
+onnx>=1.16.0
+onnxslim>=0.1.0
+
+# FastAPI 账号服务端（与 server/requirements.txt 一致）
+fastapi>=0.110.0
+uvicorn>=0.29.0
+python-multipart>=0.0.9
+bcrypt>=4.0.0
+
+# 可选：TensorRT 加速（Windows/Linux 独立安装源）
+# pip install tensorrt-cu12 --extra-index-url https://pypi.nvidia.com
+
+# 可选：K230 kmodel 转换使用 nncase（仅 export_kmodel.py 需要，建议在 Linux 环境安装对应版本）

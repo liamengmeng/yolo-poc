@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""训练服务：供 YoloTrainer 界面调用。stdin 收一行 JSON 请求，stdout 回多行 JSON 进度。
+"""训练服务：供 yolotest 工作台界面调用。stdin 收一行 JSON 请求，stdout 回多行 JSON 进度。
 
 协议（stdout 每行一个 JSON，其余日志全部吞掉，保证协议干净）：
   <- {"cmd":"scan",  "images":..., "labels":...}
@@ -465,8 +465,8 @@ def do_train(req, hw):
     model_name = req.get("model") or "yolov8n"
     weights = os.path.join(HERE, model_name + ".pt")
     if not os.path.exists(weights):
-        # GUI 的 exe 在 YoloTrainer/bin/Debug 下，权重也可能下载到那里
-        alt = os.path.join(HERE, "YoloTrainer", "bin", "Debug", model_name + ".pt")
+        # GUI 的 exe 在 yolotest/bin/Debug 下，权重也可能下载到那里
+        alt = os.path.join(HERE, "yolotest", "bin", "Debug", model_name + ".pt")
         if os.path.exists(alt):
             weights = alt
         else:
