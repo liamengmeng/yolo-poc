@@ -23,7 +23,6 @@ namespace yolotest
 
         private readonly Label _lblMark = new Label();
         private readonly Label _lblBrand = new Label();
-        private readonly Label _lblBrandSub = new Label();
         private readonly Label _lblGuideTitle = new Label();
         private readonly Label _lblGuide = new Label();
         private readonly Label _lblFoot = new Label();
@@ -182,7 +181,7 @@ namespace yolotest
                 _sidebar.Invalidate();
             };
 
-            // 品牌区：左侧 3px NVIDIA 绿竖条 + 清晰双层标题
+            // 品牌区：左侧 3px NVIDIA 绿竖条 + 品牌标题
             _lblMark.BackColor = Ui.Accent;
             _sidebar.Controls.Add(_lblMark);
 
@@ -192,13 +191,6 @@ namespace yolotest
             _lblBrand.BackColor = Color.Transparent;
             _lblBrand.AutoSize = true;
             _sidebar.Controls.Add(_lblBrand);
-
-            _lblBrandSub.Text = "光纤缺陷检测工作台";
-            _lblBrandSub.Font = Ui.Font(8F);
-            _lblBrandSub.ForeColor = Ui.Muted;
-            _lblBrandSub.BackColor = Color.Transparent;
-            _lblBrandSub.AutoSize = true;
-            _sidebar.Controls.Add(_lblBrandSub);
 
             _nav = new NavItem[NavTitles.Length];
             for (int row = 0; row < NavOrder.Length; row++)
@@ -538,9 +530,8 @@ namespace yolotest
 
         private void LayoutSidebar()
         {
-            _lblMark.SetBounds(20, 24, 3, 36);
-            _lblBrand.Location = new Point(33, 21);
-            _lblBrandSub.Location = new Point(34, 47);
+            _lblMark.SetBounds(20, 28, 3, 22);
+            _lblBrand.Location = new Point(32, 26);
             _lblFoot.Location = new Point(32, Math.Max(522, _sidebar.Height - 72));
             _lblFoot.Size = new Size(SidebarW - 46, 52);
         }
